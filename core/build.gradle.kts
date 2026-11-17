@@ -18,6 +18,16 @@ dependencies {
     api("org.mp4parser:muxer:1.9.56") {
         exclude(group = "junit", module = "junit")
     }
+
+    testImplementation(kotlin("test"))
+}
+
+tasks.test {
+    useJUnitPlatform()
+    // ★ 测试绝不写真实数据目录（~/.yunx-desktop 是原版 Compose 的真数据；~/.yunx-wails 是本应用真数据）：
+    //   core 的 Log 落日志到 <dataDir>/files，定向到 build 下的隔离目录（FileKeyValueStore 只在
+    //   测试里被读取、不会写入——AppContext 的 init() 不在测试路径上）。
+    environment("YUNX_DESKTOP_DATA_DIR", layout.buildDirectory.dir("test-data").get().asFile.absolutePath)
 }
 
 // ---- 版本号常量：与桌面模块原 generateAppVersion 相同来源（仓库根 version.txt），生成位置改到核心 ----

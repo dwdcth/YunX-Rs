@@ -306,8 +306,13 @@ object DashMuxer {
                             if ((flags and 0x01) != 0) { baseDataOffset = moof.i64(i); i += 8 }
                             if ((flags and 0x02) != 0) i += 4
                             if ((flags and 0x08) != 0) { defaultDuration = moof.u32(i); i += 4 }
-                            if ((flags and 0x10) != 0) { defaultFlags = moof.i32(i); i += 4 }
-                            if ((flags and 0x20) != 0) { defaultSize = moof.u32(i); i += 4 }
+                            // ★ ISO 14496-12 §8.8.7 字段顺序：duration → size(0x10) → flags(0x20)。
+                            //   原实现把两位写反（0x10 当 flags、0x20 当 size 且顺序颠倒）：当 moof 只带
+                            //   default-sample-flags(0x20) 时，flags 值（如关键帧标志 0x02000000）被当成
+                            //   每样本 33MB 的 size → 样本偏移一路累计飞出文件尾（「样本读取越界」）。
+                            //   实证：BV1UQTJ69EK8 音轨 8289386B，错误语义下样本总量 29.9 亿字节。
+                            if ((flags and 0x10) != 0) { defaultSize = moof.u32(i); i += 4 }
+                            if ((flags and 0x20) != 0) { defaultFlags = moof.i32(i); i += 4 }
                         }
                         "tfdt" -> Unit // 片段的 decode time 已在各样本时长里连续累计，无需另记
                     }
