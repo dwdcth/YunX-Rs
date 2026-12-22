@@ -130,8 +130,11 @@ cargo build --release
 # 3. 无界面冒烟自检（全程临时目录隔离）
 cargo run -p yunx-cli -- smoke
 
-# 4. 运行完整测试矩阵（258 项：核心单测 + 回环下载 + 引擎集成 + Axum 路由 + 真 Chromium 无头 + FTP/FTPS）
+# 4. 运行完整测试矩阵（259 项：核心单测 + 回环下载 + 引擎集成 + Axum 路由 + 真 Chromium 无头 + FTP/FTPS + 内置 aria2 探测）
 cargo test --workspace
+
+# 5. 使用 Zig 在单台 Linux 上交叉编译龙芯 LoongArch64 版 aria2-next（零 sysroot、零 libstdc++ 依赖）
+bash scripts/build-aria2-next-loong64.sh --version v3.1.5 --glibc 2.38
 ```
 
 ---
