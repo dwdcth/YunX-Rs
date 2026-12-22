@@ -11,7 +11,22 @@ use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::db::{Db, ENGINE_ARIA2, STATUS_ACTIVE, STATUS_DONE, STATUS_ERROR, STATUS_PAUSED, STATUS_PENDING};
+use crate::db::{Db, Task, STATUS_ACTIVE, STATUS_DONE, STATUS_ERROR, STATUS_PAUSED, STATUS_PENDING};
+
+/// aria2 bin 路径探测缓存 TTL：高频 status() 不再反复扫描 $PATH，路径设置变更最迟 30s 后生效
+const BIN_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// 批量轮询 tellStatus 只取所需字段，减小 RPC 响应体积
+const STATUS_KEYS: &[&str] = &[
+    "gid",
+    "status",
+    "totalLength",
+    "completedLength",
+    "downloadSpeed",
+    "errorCode",
+    "errorMessage",
+    "files",
+];
 
 pub type KvGetFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 pub type DefaultDirFn = Arc<dyn Fn() -> String + Send + Sync>;
@@ -59,6 +74,10 @@ struct RuntimeState {
     secret: String,
     bin_path: String,
     found: bool,
+    /// 运行期版本号缓存：进程拉起就绪后写入，status() 运行中零额外 RPC
+    version: String,
+    /// (bin 路径, 是否找到, 采样时间)：TTL 缓存避免高频 status() 反复扫 PATH
+    bin_cache: Option<(String, bool, Instant)>,
 }
 
 pub struct Aria2 {
@@ -101,6 +120,8 @@ impl Aria2 {
                 secret: String::new(),
                 bin_path: String::new(),
                 found: false,
+                version: String::new(),
+                bin_cache: None,
             })),
             db,
             data_dir,
@@ -173,17 +194,21 @@ impl Aria2 {
     }
 
     pub fn status(&self) -> (bool, u16, String, String, bool) {
-        let (running, port) = {
+        let now = Instant::now();
+        {
+            // 快路径：bin 缓存未过期时直接返回（含运行期 version 缓存，零 RPC、零 PATH 扫描）
             let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            (g.running, g.port)
-        };
+            if let Some((bin, found, at)) = g.bin_cache.as_ref()
+                && now.duration_since(*at) < BIN_CACHE_TTL
+            {
+                return (g.running, g.port, g.version.clone(), bin.clone(), *found);
+            }
+        }
+        // 缓存未命中/过期：真实探测一次并回填
         let (bin, found) = self.find_binary();
-        let version = if running {
-            self.get_version().unwrap_or_default()
-        } else {
-            String::new()
-        };
-        (running, port, version, bin, found)
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.bin_cache = Some((bin.clone(), found, now));
+        (g.running, g.port, g.version.clone(), bin, found)
     }
 
     pub fn ensure_running(&self) -> Result<(), String> {
@@ -204,6 +229,8 @@ impl Aria2 {
             let (bin, found) = self.find_binary();
             g.bin_path = bin.clone();
             g.found = found;
+            // 拉起进程时同步刷新路径缓存（KV 路径设置变更立即生效）
+            g.bin_cache = Some((bin.clone(), found, Instant::now()));
             if !found {
                 return Err("未找到 aria2-next / aria2c，请在设置中配置路径或安装到 PATH".to_string());
             }
@@ -280,7 +307,16 @@ impl Aria2 {
         let (url, secret) = self.rpc_target()?;
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if self.post_rpc(&url, &secret, "aria2.getVersion", vec![]).is_ok() {
+            if let Ok(res) = self.post_rpc(&url, &secret, "aria2.getVersion", vec![]) {
+                // 就绪探测成功即缓存版本号，运行期 status() 零额外 RPC
+                {
+                    let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    g.version = res
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                }
                 self.start_polling_once();
                 if let Some(cb) = self.on_ready.clone() {
                     std::thread::spawn(move || cb());
@@ -296,6 +332,7 @@ impl Aria2 {
             let _ = child.wait();
         }
         g.running = false;
+        g.version.clear();
         if let Some(ref cb) = self.on_exit {
             cb();
         }
@@ -308,6 +345,7 @@ impl Aria2 {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             g.stopped = true;
             g.running = false;
+            g.version.clear();
             g.child.take()
         };
         if let Some(mut child) = child_opt {
@@ -482,8 +520,10 @@ impl Aria2 {
             std::thread::Builder::new()
                 .name("yunx-aria2-poll".to_string())
                 .spawn(move || {
+                    // 有活动任务时 1s 轮询；空闲退避至 3s。首周期按 1s 起步让新增任务尽快出进度。
+                    let mut had_tasks = true;
                     while !quit.load(Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_secs(1));
+                        std::thread::sleep(Duration::from_secs(if had_tasks { 1 } else { 3 }));
                         let (running, port, secret) = {
                             let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(child) = g.child.as_mut()
@@ -491,6 +531,7 @@ impl Aria2 {
                             {
                                 g.running = false;
                                 g.child = None;
+                                g.version.clear();
                                 if let Some(ref cb) = on_exit {
                                     cb();
                                 }
@@ -500,72 +541,117 @@ impl Aria2 {
                         if !running {
                             continue;
                         }
-                        let Ok(tasks) = db.list_tasks() else { continue };
+                        // 只查非终态 aria2 任务（走 engine+status 索引），空闲时不再全表 list_tasks()
+                        let Ok(tasks) = db.list_active_aria2_tasks() else { continue };
+                        if tasks.is_empty() {
+                            had_tasks = false;
+                            continue;
+                        }
+                        had_tasks = true;
                         let url = format!("http://127.0.0.1:{port}/jsonrpc");
-                        for t in tasks {
-                            if t.engine != ENGINE_ARIA2 || t.gid.is_empty() || t.is_terminal() {
-                                continue;
-                            }
-                            let body = json!({
-                                "jsonrpc": "2.0",
-                                "id": "poll",
-                                "method": "aria2.tellStatus",
-                                "params": [format!("token:{secret}"), t.gid],
-                            });
-                            let Ok(resp) = client.post(&url).json(&body).send() else { continue };
-                            let Ok(env) = resp.json::<Value>() else { continue };
-                            let Some(res) = env.get("result") else { continue };
-                            let Ok(st) = serde_json::from_value::<Aria2Status>(res.clone()) else {
-                                continue;
-                            };
-                            let status = match st.status.as_str() {
-                                "active" => STATUS_ACTIVE,
-                                "waiting" => STATUS_PENDING,
-                                "paused" => STATUS_PAUSED,
-                                "complete" => STATUS_DONE,
-                                "error" => STATUS_ERROR,
-                                "removed" => STATUS_PAUSED,
-                                _ => continue,
-                            };
-                            let size: i64 = st.total_length.parse().unwrap_or(t.size);
-                            let done: i64 = st.completed_length.parse().unwrap_or(t.downloaded);
-                            let speed: i64 = st.download_speed.parse().unwrap_or(0);
-                            let save_path = st
-                                .files
-                                .first()
-                                .map(|f| f.path.clone())
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or_else(|| t.save_path.clone());
-                            let name = if t.name.is_empty() && !save_path.is_empty() {
-                                Path::new(&save_path)
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .map(ToOwned::to_owned)
-                            } else {
-                                None
-                            };
-                            let _ = db.update_progress(
-                                t.id,
-                                done,
-                                size,
-                                if status == STATUS_ACTIVE { speed } else { 0 },
-                                status,
-                                &save_path,
-                                name.as_deref(),
-                            );
-                            if status == STATUS_ERROR {
-                                let msg = if st.error_message.is_empty() {
-                                    format!("errorCode={}", st.error_code)
-                                } else {
-                                    st.error_message
-                                };
-                                let _ = db.set_status(t.id, STATUS_ERROR, &msg);
+                        // 单次 system.multicall 批量拉取全部任务状态，替代逐任务 HTTP RPC
+                        let gids: Vec<&str> = tasks.iter().map(|t| t.gid.as_str()).collect();
+                        let body = build_status_multicall(&secret, &gids);
+                        let Ok(resp) = client.post(&url).json(&body).send() else { continue };
+                        let Ok(env) = resp.json::<Value>() else { continue };
+                        let Some(per_task) = extract_multicall_statuses(&env) else { continue };
+                        for (t, st) in tasks.iter().zip(per_task) {
+                            if let Some(st) = st {
+                                apply_aria2_status(&db, t, &st);
                             }
                         }
                     }
                 })
                 .ok();
         });
+    }
+}
+
+/// 组装 system.multicall 批量 tellStatus 请求体（纯函数，便于单测）。
+/// 协议：params = [token, [{methodName:"aria2.tellStatus", params:[gid, keys]}, ...]]，
+/// 响应 result 为与请求同序的 [{result}|{error}] 数组。
+fn build_status_multicall(secret: &str, gids: &[&str]) -> Value {
+    let keys: Vec<&str> = STATUS_KEYS.to_vec();
+    let calls: Vec<Value> = gids
+        .iter()
+        .map(|gid| {
+            json!({
+                "methodName": "aria2.tellStatus",
+                // ★ aria2/aria2-next 规范：token:<secret> 必须放在**每个子调用**的 params 首位
+                "params": [format!("token:{secret}"), gid, keys.clone()],
+            })
+        })
+        .collect();
+    json!({
+        "jsonrpc": "2.0",
+        "id": "poll",
+        "method": "system.multicall",
+        // ★ 外层 params 只接受 [calls] 单元素数组（放 token 会被 aria2 拒绝）
+        "params": [calls],
+    })
+}
+
+/// 解析 system.multicall 响应：按请求顺序返回各项 tellStatus。
+/// ★ aria2 规范：成功项是**单元素数组** `[{ "gid": ... }]`（不是 `{"result": {...}}`）；
+///   失败项是 `{"code": 1, "message": "..."}`（非数组 → 按跳过处理）。
+/// 单项出错（如 gid 已被 aria2 移除）对应位置为 None；整体缺少 result 时返回 None。
+fn extract_multicall_statuses(env: &Value) -> Option<Vec<Option<Aria2Status>>> {
+    let arr = env.get("result")?.as_array()?;
+    arr.iter()
+        .map(|item| {
+            Some(
+                item.as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|r| serde_json::from_value::<Aria2Status>(r.clone()).ok()),
+            )
+        })
+        .collect()
+}
+
+/// 将单条 aria2 任务状态落库（进度/保存路径/任务名/错误信息），从轮询线程抽出便于复用。
+fn apply_aria2_status(db: &Db, t: &Task, st: &Aria2Status) {
+    let status = match st.status.as_str() {
+        "active" => STATUS_ACTIVE,
+        "waiting" => STATUS_PENDING,
+        "paused" => STATUS_PAUSED,
+        "complete" => STATUS_DONE,
+        "error" => STATUS_ERROR,
+        "removed" => STATUS_PAUSED,
+        _ => return,
+    };
+    let size: i64 = st.total_length.parse().unwrap_or(t.size);
+    let done: i64 = st.completed_length.parse().unwrap_or(t.downloaded);
+    let speed: i64 = st.download_speed.parse().unwrap_or(0);
+    let save_path = st
+        .files
+        .first()
+        .map(|f| f.path.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| t.save_path.clone());
+    let name = if t.name.is_empty() && !save_path.is_empty() {
+        Path::new(&save_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(ToOwned::to_owned)
+    } else {
+        None
+    };
+    let _ = db.update_progress(
+        t.id,
+        done,
+        size,
+        if status == STATUS_ACTIVE { speed } else { 0 },
+        status,
+        &save_path,
+        name.as_deref(),
+    );
+    if status == STATUS_ERROR {
+        let msg = if st.error_message.is_empty() {
+            format!("errorCode={}", st.error_code)
+        } else {
+            st.error_message.clone()
+        };
+        let _ = db.set_status(t.id, STATUS_ERROR, &msg);
     }
 }
 
@@ -638,6 +724,7 @@ fn pick_free_port(lo: u16, hi: u16) -> Result<u16, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn bundled_binary_discovery_checks_sibling_and_subdirs() {
@@ -653,5 +740,140 @@ mod tests {
         let direct = tmp.path().join(aria2_exe_name());
         std::fs::write(&direct, b"stub").unwrap();
         assert_eq!(find_bundled_in_dir(tmp.path()).as_deref(), Some(direct.as_path()));
+    }
+
+    #[test]
+    fn status_multicall_body_structure() {
+        // ★ 按 aria2 JSON-RPC 2.0 真实规范校验：外层 params 只能是 [calls]；
+        //   token:<secret> 在每个子调用的 params 首位
+        let body = build_status_multicall("s3cret", &["gid1", "gid2"]);
+        assert_eq!(body["jsonrpc"], "2.0");
+        assert_eq!(body["method"], "system.multicall");
+        let params = body["params"].as_array().unwrap();
+        assert_eq!(params.len(), 1, "外层 params 只能是 [calls] 单元素数组");
+        let calls = params[0].as_array().unwrap();
+        assert_eq!(calls.len(), 2);
+        for (i, gid) in ["gid1", "gid2"].iter().enumerate() {
+            assert_eq!(calls[i]["methodName"], "aria2.tellStatus");
+            let p = calls[i]["params"].as_array().unwrap();
+            assert_eq!(p[0], json!("token:s3cret"), "token 必须在子调用 params 首位");
+            assert_eq!(p[1], json!(*gid));
+            let keys = p[2].as_array().unwrap();
+            for k in STATUS_KEYS {
+                assert!(keys.contains(&json!(*k)), "缺少字段 {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn status_multicall_extract_skips_error_items() {
+        // ★ 真实 aria2 响应格式：成功项是单元素数组 [{...}]；失败项是 {"code":..,"message":..}
+        let env = json!({
+            "jsonrpc": "2.0",
+            "id": "poll",
+            "result": [
+                [ { "gid": "g1", "status": "active", "totalLength": "100",
+                    "completedLength": "40", "downloadSpeed": "10" } ],
+                { "code": 1, "message": "GID g2 is not found" },
+            ]
+        });
+        let out = extract_multicall_statuses(&env).unwrap();
+        assert_eq!(out.len(), 2);
+        let first = out[0].as_ref().unwrap();
+        assert_eq!(first.gid, "g1");
+        assert_eq!(first.completed_length, "40");
+        // 未在 keys 中的字段走 serde 默认值
+        assert_eq!(first.info_hash, "");
+        assert!(out[1].is_none(), "单项 error 应跳过");
+
+        // 整体 error / 缺 result / 非数组 result → None
+        assert!(extract_multicall_statuses(&json!({"error": {"message": "x"}})).is_none());
+        assert!(extract_multicall_statuses(&json!({"result": "ok"})).is_none());
+    }
+
+    #[test]
+    fn status_bin_cache_hits_within_ttl_and_refreshes_after_expiry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_a = tmp.path().join("aria2-next");
+        std::fs::write(&bin_a, b"stub").unwrap();
+        let bin_b = tmp.path().join("aria2-next-b");
+        std::fs::write(&bin_b, b"stub").unwrap();
+        let probe_count = Arc::new(AtomicUsize::new(0));
+        let path_cell = Arc::new(Mutex::new(bin_a.to_string_lossy().into_owned()));
+        let counter = probe_count.clone();
+        let cell = path_cell.clone();
+        let kv: KvGetFn = Arc::new(move |key| {
+            if key == "settings.aria2Path" {
+                counter.fetch_add(1, Ordering::SeqCst);
+                return Some(cell.lock().unwrap().clone());
+            }
+            None
+        });
+        let a2 = Aria2::new(
+            Arc::new(Db::open(tmp.path()).unwrap()),
+            tmp.path().to_path_buf(),
+            Some(kv),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        // 首次调用：真实探测一次
+        let (_, _, _, bin, found) = a2.status();
+        assert!(found);
+        assert_eq!(bin, bin_a.to_string_lossy());
+        assert_eq!(probe_count.load(Ordering::SeqCst), 1);
+
+        // TTL 内再调：命中缓存，零探测
+        let (_, _, _, bin2, found2) = a2.status();
+        assert!(found2);
+        assert_eq!(bin2, bin_a.to_string_lossy());
+        assert_eq!(probe_count.load(Ordering::SeqCst), 1);
+
+        // 切换路径设置并把缓存采样时间倒拨过 TTL：应重新探测并拿到新值
+        *path_cell.lock().unwrap() = bin_b.to_string_lossy().into_owned();
+        {
+            let mut g = a2.state.lock().unwrap();
+            let (_, _, at) = g.bin_cache.as_mut().unwrap();
+            *at = Instant::now() - BIN_CACHE_TTL - Duration::from_millis(50);
+        }
+        let (_, _, _, bin3, found3) = a2.status();
+        assert!(found3);
+        assert_eq!(bin3, bin_b.to_string_lossy());
+        assert_eq!(probe_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn status_returns_cached_version_without_rpc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a2 = Aria2::new(
+            Arc::new(Db::open(tmp.path()).unwrap()),
+            tmp.path().to_path_buf(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        {
+            let mut g = a2.state.lock().unwrap();
+            g.running = true;
+            g.port = 6901;
+            g.version = "1.37.0-test".to_string();
+        }
+        // 运行中直接读缓存版本号：无真实 aria2 进程也不会发起 RPC
+        let (running, port, version, _, _) = a2.status();
+        assert!(running);
+        assert_eq!(port, 6901);
+        assert_eq!(version, "1.37.0-test");
+
+        // 停止后版本缓存应清空
+        a2.shutdown();
+        let (running, _, version, _, _) = a2.status();
+        assert!(!running);
+        assert_eq!(version, "");
     }
 }

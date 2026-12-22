@@ -29,10 +29,13 @@ impl std::fmt::Debug for KeyValueStore {
     }
 }
 
-static STORE_CACHE: OnceLock<Mutex<std::collections::HashMap<String, Arc<KeyValueStore>>>> = OnceLock::new();
+/// 命名存储缓存：读多写少（每次 kv::named 都查）—— RwLock 读锁快速命中，
+/// 未命中才走 legacy/is_file 检测并写锁插入。
+static STORE_CACHE: OnceLock<std::sync::RwLock<std::collections::HashMap<String, Arc<KeyValueStore>>>> =
+    OnceLock::new();
 
-fn store_cache() -> &'static Mutex<std::collections::HashMap<String, Arc<KeyValueStore>>> {
-    STORE_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+fn store_cache() -> &'static std::sync::RwLock<std::collections::HashMap<String, Arc<KeyValueStore>>> {
+    STORE_CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
 }
 
 /// prefs 根目录：`YUNX_PREFS_USER_ROOT`（非空时）否则 `<data_dir>/prefs`。
@@ -61,13 +64,16 @@ pub fn store_path(name: &str) -> PathBuf {
 /// 按名取存储（同名全程同一实例）。
 pub fn named(name: &str) -> Arc<KeyValueStore> {
     let path = store_path(name);
-    // JSON 已存在时不做 legacy 导入（正常热路径）
-    let legacy = if path.is_file() {
-        None
-    } else {
-        legacy_prefs_xml(name)
-    };
-    named_at_path(path, legacy)
+    // ★ 缓存命中零 stat：legacy 检测只在缓存未命中（首次打开）时才做
+    let probe_path = path.clone();
+    named_at_path_lazy(path, move || {
+        // JSON 已存在时不做 legacy 导入（正常热路径）
+        if path_is_file(&probe_path) {
+            None
+        } else {
+            legacy_prefs_xml(name)
+        }
+    })
 }
 
 /// 按显式数据根目录取命名存储（不依赖全局 context 初始化；测试隔离用）。
@@ -78,26 +84,52 @@ pub fn named_at_data_dir(name: &str, data_dir: &std::path::Path) -> Arc<KeyValue
         .map(PathBuf::from)
         .unwrap_or_else(|| data_dir.join("prefs"));
     let path = root.join(node_prefix()).join(format!("{name}.json"));
-    let isolated = std::env::var("YUNX_PREFS_USER_ROOT").is_ok()
-        || std::env::var("YUNX_DESKTOP_DATA_DIR").is_ok();
-    let legacy = if path.is_file() || isolated {
-        None
-    } else {
-        legacy_prefs_xml(name)
-    };
-    named_at_path(path, legacy)
+    // ★ 缓存命中零 stat（同 named()）
+    let probe_path = path.clone();
+    named_at_path_lazy(path, move || {
+        let isolated = std::env::var("YUNX_PREFS_USER_ROOT").is_ok()
+            || std::env::var("YUNX_DESKTOP_DATA_DIR").is_ok();
+        if path_is_file(&probe_path) || isolated {
+            None
+        } else {
+            legacy_prefs_xml(name)
+        }
+    })
 }
 
 /// 按绝对路径取存储（同一路径全程同一实例，避免双实例互相看不到对方的写入）。
+/// 热路径：读锁命中直接返回；未命中（首次）才做磁盘 open 并写锁插入。
 pub fn named_at_path(path: PathBuf, legacy_xml: Option<PathBuf>) -> Arc<KeyValueStore> {
+    named_at_path_lazy(path, || legacy_xml)
+}
+
+/// 懒检测版：`legacy_probe` 仅在缓存未命中（真正要 open 磁盘）时才执行——
+/// 上层 named()/named_at_data_dir() 的 path.is_file() stat 从热路径上消失。
+pub fn named_at_path_lazy(
+    path: PathBuf,
+    legacy_probe: impl FnOnce() -> Option<PathBuf>,
+) -> Arc<KeyValueStore> {
     let key = format!("path:{}", path.display());
-    let mut cache = store_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(s) = cache.get(&key) {
+    if let Ok(cache) = store_cache().read()
+        && let Some(s) = cache.get(&key)
+    {
         return s.clone();
     }
+    let legacy_xml = legacy_probe();
     let store = Arc::new(KeyValueStore::open(path, legacy_xml));
-    cache.insert(key, store.clone());
+    if let Ok(mut cache) = store_cache().write() {
+        // 双重检查：并发首开时先到者的实例直接复用（保持「同一路径同一实例」语义）
+        if let Some(existing) = cache.get(&key) {
+            return existing.clone();
+        }
+        cache.insert(key, store.clone());
+    }
     store
+}
+
+/// path.is_file() 的薄封装（便于懒探测闭包借用 path）。
+fn path_is_file(path: &std::path::Path) -> bool {
+    path.is_file()
 }
 
 /// 旧 Java 偏好 XML 路径：`~/.java/.userPrefs/<node_prefix>/<name>/prefs.xml`。
@@ -284,6 +316,27 @@ mod tests {
         assert_eq!(store2.get_int("c", 0), 42);
         store.remove("a");
         assert_eq!(store.get("a"), None);
+    }
+
+    #[test]
+    fn store_cache_concurrent_same_path_single_instance() {
+        // 并发 16 路同名打开：必须拿到同一实例（双检写锁防并发双开）
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.json");
+        let first = named_at_path(path.clone(), None);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..16 {
+                let p = path.clone();
+                handles.push(scope.spawn(move || named_at_path(p, None)));
+            }
+            for h in handles {
+                assert!(Arc::ptr_eq(&first, &h.join().unwrap()));
+            }
+        });
+        // 隔离根 key 语义：不同 YUNX_PREFS_USER_ROOT 路径得到不同实例
+        let other = dir.path().join("other.json");
+        assert!(!Arc::ptr_eq(&first, &named_at_path(other, None)));
     }
 
     #[test]

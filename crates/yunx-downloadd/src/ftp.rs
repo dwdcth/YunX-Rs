@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +23,14 @@ const FTP_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 const FTPS_IMPLICIT_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const FTP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const FTP_TOTAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// 读缓冲 256KB：降低高频小读的系统调用开销
+const FTP_READ_BUF: usize = 256 * 1024;
+/// 写盘缓冲 256KB：所有退出路径统一 flush，保证断点续传字节精确
+const FTP_WRITE_BUF: usize = 256 * 1024;
+/// 限速值刷新间隔：热路径不逐块锁回调闭包，约每 250ms 取一次当前限速
+const SPEED_LIMIT_REFRESH: Duration = Duration::from_millis(250);
+/// 单次限速等待上限：保证暂停/取消信号的最大响应延迟
+const THROTTLE_MAX_SLEEP: Duration = Duration::from_secs(1);
 
 struct TaskCtl {
     cancel: Arc<AtomicBool>,
@@ -358,13 +366,15 @@ fn run_ftp_task(
         .get_ref()
         .set_read_timeout(Some(FTP_IDLE_TIMEOUT));
 
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .create(true)
         .write(true)
         .append(offset > 0)
         .truncate(offset == 0)
         .open(&save_path)
         .map_err(|e| format!("打开目标文件失败: {e}"))?;
+    // 写盘走 256KB BufWriter；暂停/中断/错误路径统一 flush 保证断点续传字节精确
+    let mut writer = BufWriter::with_capacity(FTP_WRITE_BUF, file);
 
     let mut downloaded = offset;
     db.update_progress(
@@ -380,7 +390,11 @@ fn run_ftp_task(
     let started = Instant::now();
     let mut last_report = Instant::now();
     let mut window_bytes = 0i64;
-    let mut buf = [0u8; 32 * 1024];
+    let mut buf = vec![0u8; FTP_READ_BUF];
+    // 限速回调引用只在循环外克隆一次；循环内每 ~250ms 刷新当前限速值
+    let speed_fn: Option<SpeedLimitFn> = speed_limit_fn.lock().ok().and_then(|g| g.clone());
+    let mut cur_limit: i64 = speed_fn.as_ref().map(|f| f()).unwrap_or(0);
+    let mut last_limit_at = Instant::now();
 
     let read_res: Result<(), String> = loop {
         if cancel.load(Ordering::Relaxed) {
@@ -392,23 +406,20 @@ fn run_ftp_task(
         match data_stream.read(&mut buf) {
             Ok(0) => break Ok(()),
             Ok(n) => {
-                if let Err(e) = file.write_all(&buf[..n]) {
+                if let Err(e) = writer.write_all(&buf[..n]) {
                     break Err(format!("写入文件失败: {e}"));
                 }
                 downloaded += n as i64;
                 window_bytes += n as i64;
 
-                let limit = speed_limit_fn
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .map(|f| f())
-                    .unwrap_or(0);
-                if limit > 0 {
-                    let expected_secs = n as f64 / limit as f64;
-                    if expected_secs > 0.001 {
-                        std::thread::sleep(Duration::from_secs_f64(expected_secs.min(0.2)));
-                    }
+                // 每 ~250ms 刷新一次限速值，避免每个数据块都 lock+clone 回调闭包
+                if last_limit_at.elapsed() >= SPEED_LIMIT_REFRESH {
+                    cur_limit = speed_fn.as_ref().map(|f| f()).unwrap_or(0);
+                    last_limit_at = Instant::now();
+                }
+                // 复用 1s 进度上报窗口做平滑节流：窗口内平均速率不超过当前限速
+                if let Some(wait) = throttle_wait(window_bytes, last_report.elapsed(), cur_limit) {
+                    std::thread::sleep(wait);
                 }
 
                 if last_report.elapsed() >= Duration::from_secs(1) {
@@ -430,7 +441,11 @@ fn run_ftp_task(
             Err(e) => break Err(format!("FTP 读取数据失败: {e}")),
         }
     };
-    let _ = file.flush();
+    // 显式落盘：正常结束与中断/错误路径都保证缓冲字节写入磁盘（断点续传字节精确）
+    let read_res = match writer.flush() {
+        Ok(()) => read_res,
+        Err(e) => read_res.and(Err(format!("刷新文件缓冲失败: {e}"))),
+    };
 
     if let Err(err) = read_res {
         let _ = ftp.abort(data_stream);
@@ -677,6 +692,29 @@ fn hex_val(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+/// 限速平滑窗口节流决策（纯函数，便于单测）：
+/// 给定当前 1s 窗口内已传输字节数、窗口时长与当前限速（字节/秒），
+/// 返回为不超速还需补足的睡眠时长（None 表示无需等待）；单次等待不超过 1s 以保持取消响应性。
+fn throttle_wait(window_bytes: i64, window_elapsed: Duration, limit: i64) -> Option<Duration> {
+    if limit <= 0 || window_bytes <= 0 {
+        return None;
+    }
+    let max_s = THROTTLE_MAX_SLEEP.as_secs_f64();
+    let elapsed_s = window_elapsed.as_secs_f64();
+    if elapsed_s <= 0.0 {
+        // 窗口刚开始就出现突发：按整窗字节计算等待
+        return Some(Duration::from_secs_f64(
+            (window_bytes as f64 / limit as f64).min(max_s),
+        ));
+    }
+    let allowed = limit as f64 * elapsed_s;
+    if (window_bytes as f64) <= allowed {
+        return None;
+    }
+    let wait = (window_bytes as f64 - allowed) / limit as f64;
+    Some(Duration::from_secs_f64(wait.min(max_s)))
 }
 
 #[cfg(test)]
@@ -1055,5 +1093,29 @@ FmxrlIOWD0k4YDcVYq7HuQdnngIpVLT+1iNIR6Q/rFqIBeYHxVyV57Dz
             err.contains("TLS") || err.contains("FTPS") || err.contains("cert"),
             "unexpected err: {err}"
         );
+    }
+
+    #[test]
+    fn throttle_wait_skips_when_unlimited_or_under_limit() {
+        // 未限速 / 窗口无字节 / 窗口均值未超限：不等待
+        assert_eq!(throttle_wait(1_000_000, Duration::from_secs(1), 0), None);
+        assert_eq!(throttle_wait(0, Duration::from_secs(1), 100), None);
+        assert_eq!(throttle_wait(100, Duration::from_secs(1), 200), None);
+        assert_eq!(throttle_wait(200, Duration::from_secs(1), 200), None);
+    }
+
+    #[test]
+    fn throttle_wait_sleeps_deficit_ratio_and_caps_wait() {
+        // 超出部分按限速折算补足时长
+        let w = throttle_wait(400, Duration::from_secs(1), 200).unwrap();
+        assert!((w.as_secs_f64() - 1.0).abs() < 1e-9);
+        let w = throttle_wait(300, Duration::from_secs(1), 200).unwrap();
+        assert!((w.as_secs_f64() - 0.5).abs() < 1e-9);
+        // 窗口刚开始（elapsed=0）的突发同样按 bytes/limit 等待
+        let w = throttle_wait(500, Duration::ZERO, 1000).unwrap();
+        assert!((w.as_secs_f64() - 0.5).abs() < 1e-9);
+        // 超长等待被截断为 1s，保证取消信号响应性
+        let w = throttle_wait(10_000_000, Duration::from_millis(100), 100).unwrap();
+        assert!((w.as_secs_f64() - 1.0).abs() < 1e-9);
     }
 }

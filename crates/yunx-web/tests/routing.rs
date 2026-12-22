@@ -68,6 +68,18 @@ async fn spawn_server(no_auth: bool, password: Option<&str>) -> (String, tokio::
 
 /// 裸 HTTP 请求：返回 (状态码, 响应体前若干字节)。
 async fn raw_request(base: &str, method: &str, path: &str, body: Option<&str>, content_type: Option<&str>) -> (u16, String) {
+    raw_request_extra(base, method, path, body, content_type, &[]).await
+}
+
+/// 裸 HTTP 请求（可附加请求头，如 If-None-Match 缓存协商用例）。
+async fn raw_request_extra(
+    base: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    content_type: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> (u16, String) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let url = url::Url::parse(base).unwrap();
     let host = url.host_str().unwrap().to_string();
@@ -77,6 +89,9 @@ async fn raw_request(base: &str, method: &str, path: &str, body: Option<&str>, c
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
     if let Some(ct) = content_type {
         req.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    for (name, value) in extra_headers {
+        req.push_str(&format!("{name}: {value}\r\n"));
     }
     if !body.is_empty() {
         req.push_str(&format!("Content-Length: {}\r\n", body.len()));
@@ -93,6 +108,26 @@ async fn raw_request(base: &str, method: &str, path: &str, body: Option<&str>, c
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
     (status, text)
+}
+
+/// 从原始 HTTP 响应文本中取首个同名响应头的值（头名大小写不敏感）。
+fn header_value_of(resp: &str, name: &str) -> Option<String> {
+    resp.split("\r\n\r\n")
+        .next()?
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case(name) {
+                Some(v.trim().to_string())
+            } else {
+                None
+            }
+        })
+}
+
+/// 响应体（头块之后的部分；304 应为空）。
+fn body_of(resp: &str) -> &str {
+    resp.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("")
 }
 
 #[tokio::test]
@@ -344,5 +379,51 @@ async fn settings_save_persists_baidu_engine() {
         yunx_core::kv::named("settings").get("baidu_engine").as_deref(),
         Some("baidupcs")
     );
+    server.abort();
+}
+
+/// #11：内嵌静态资源强缓存——首次 200 带 ETag + Cache-Control（immutable），
+/// 携带匹配的 If-None-Match 重发 → 304 空体。
+#[tokio::test]
+async fn static_assets_serve_etag_and_304_on_if_none_match() {
+    let (base, server) = spawn_server(true, None).await;
+    for path in [
+        "/assets/daisyui.min.css",
+        "/assets/app.css",
+        "/assets/htmx.min.js",
+        "/assets/alpine.min.js",
+        "/assets/app.js",
+    ] {
+        // 第一次请求：200 + 强缓存头 + ETag
+        let (status, resp) = raw_request(&base, "GET", path, None, None).await;
+        assert_eq!(status, 200, "{path} 首次请求应 200");
+        let etag = header_value_of(&resp, "etag").unwrap_or_else(|| panic!("{path} 应携带 ETag"));
+        assert!(etag.starts_with('"') && etag.ends_with('"'), "{path} ETag 应为引号包裹的强校验值：{etag}");
+        let cc = header_value_of(&resp, "cache-control")
+            .unwrap_or_else(|| panic!("{path} 应携带 Cache-Control"));
+        assert!(cc.contains("max-age=86400"), "{path} 应允许 1 天强缓存：{cc}");
+        assert!(cc.contains("immutable"), "{path} 应标记 immutable：{cc}");
+        assert!(!body_of(&resp).is_empty(), "{path} 首次响应应有资源体");
+
+        // 携带匹配 If-None-Match 重发 → 304 空体（仍带 ETag 供后续协商）
+        let (status, resp304) =
+            raw_request_extra(&base, "GET", path, None, None, &[("If-None-Match", etag.as_str())])
+                .await;
+        assert_eq!(status, 304, "{path} 命中 If-None-Match 应回 304");
+        assert_eq!(header_value_of(&resp304, "etag").as_deref(), Some(etag.as_str()), "{path} 304 应保留 ETag");
+        assert!(body_of(&resp304).is_empty(), "{path} 304 响应体应为空");
+
+        // 不匹配的 ETag 仍回 200 全量
+        let (status, _) = raw_request_extra(
+            &base,
+            "GET",
+            path,
+            None,
+            None,
+            &[("If-None-Match", "\"stale-opaque-value\"")],
+        )
+        .await;
+        assert_eq!(status, 200, "{path} 不匹配的 If-None-Match 应回 200");
+    }
     server.abort();
 }

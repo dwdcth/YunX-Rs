@@ -5,6 +5,51 @@ use crate::app::YunxApp;
 use crate::bus::ToastKind;
 use crate::theme::{CLOUD_PLATFORMS, card_style, empty_state, fmt_bytes, page_header};
 
+/// #10：网盘目录过滤缓存——键=(目录数据版本, 筛选词)，未变则整帧复用上次的
+/// 过滤结果（免每帧对全目录 to_ascii_lowercase + 克隆）。行 Vec 采用
+/// 「本帧借出、帧末归还」模式，渲染闭包内可自由 `&mut app`。
+#[derive(Default)]
+pub(crate) struct DriveViewCache {
+    built: bool,
+    /// 行已借出未归还（异常路径漏还时下帧自动重建，自愈）
+    leased: bool,
+    key: (u64, String),
+    pub(crate) rows: Vec<(usize, ShareFile)>,
+    /// 测试观测：缓存重建次数
+    pub(crate) rebuilds: u32,
+}
+
+/// #10：取本帧目录渲染行。键命中则零重建直接复用；帧末须 [`return_rows`] 归还。
+pub(crate) fn take_rows(app: &mut YunxApp) -> Vec<(usize, ShareFile)> {
+    let filter = app.drive_filter.trim().to_ascii_lowercase();
+    let key = (app.drive_files_version, filter.clone());
+    let cache = &app.drive_view_cache;
+    if !cache.built || cache.leased || cache.key != key {
+        let filtered: Vec<(usize, ShareFile)> = app
+            .drive_files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| {
+                filter.is_empty() || f.fname.to_ascii_lowercase().contains(&filter)
+            })
+            .map(|(i, f)| (i, f.clone()))
+            .collect();
+        let c = &mut app.drive_view_cache;
+        c.rows = filtered;
+        c.built = true;
+        c.rebuilds += 1;
+        app.drive_view_cache.key = key;
+    }
+    app.drive_view_cache.leased = true;
+    std::mem::take(&mut app.drive_view_cache.rows)
+}
+
+/// #10：归还本帧借出的目录渲染行（O(1) 指针交接，无克隆）
+pub(crate) fn return_rows(app: &mut YunxApp, rows: Vec<(usize, ShareFile)>) {
+    app.drive_view_cache.rows = rows;
+    app.drive_view_cache.leased = false;
+}
+
 pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
     let cur_plat = app.drive_platform.clone();
     let plat_meta = CLOUD_PLATFORMS
@@ -237,14 +282,9 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                 });
             });
 
-            let filter = app.drive_filter.trim().to_ascii_lowercase();
-            let filtered: Vec<(usize, ShareFile)> = app
-                .drive_files
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| filter.is_empty() || f.fname.to_ascii_lowercase().contains(&filter))
-                .map(|(i, f)| (i, f.clone()))
-                .collect();
+            // #10：目录过滤结果整帧缓存——键=(目录数据版本, 筛选词)未变则复用上次结果；
+            // 行 Vec 本帧借出（表格闭包内可自由 &mut app），渲染完归还
+            let filtered = take_rows(app);
 
             if app.drive_loading {
                 ui.row().w_fill().py(40).justify_center().gap(8).items_center().children(|ui| {
@@ -369,6 +409,9 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                     ui.open_dialog("drive_rename_modal");
                 }
             }
+
+            // #10：归还本帧借出的目录渲染行（后续弹窗渲染可正常 &mut app）
+            return_rows(app, filtered);
         });
     });
 
@@ -490,4 +533,53 @@ fn is_media_name(name: &str) -> bool {
     [".mp4", ".mkv", ".mov", ".webm", ".flv", ".mp3", ".flac", ".m4a", ".wav"]
         .iter()
         .any(|ext| l.ends_with(ext))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn demo_app_with_files() -> YunxApp {
+        let mut app = YunxApp::base_empty();
+        app.drive_files = vec![
+            ShareFile { fid: "1".into(), fname: "Movie.4K.mkv".into(), fsize: 100, ..Default::default() },
+            ShareFile { fid: "2".into(), fname: "文档.docx".into(), fsize: 1, ..Default::default() },
+        ];
+        app
+    }
+
+    /// #10：同键两次构建零重算
+    #[test]
+    fn same_key_reuses_cache_without_rebuild() {
+        let mut app = demo_app_with_files();
+        let rows = take_rows(&mut app);
+        assert_eq!(app.drive_view_cache.rebuilds, 1);
+        assert_eq!(rows.len(), 2);
+        return_rows(&mut app, rows);
+
+        let rows2 = take_rows(&mut app);
+        assert_eq!(app.drive_view_cache.rebuilds, 1, "键未变化不应重建");
+        assert_eq!(rows2.len(), 2);
+        return_rows(&mut app, rows2);
+    }
+
+    /// #10：目录数据版本 / 筛选词变化后重建
+    #[test]
+    fn version_or_filter_change_triggers_rebuild() {
+        let mut app = demo_app_with_files();
+        let rows = take_rows(&mut app);
+        return_rows(&mut app, rows);
+        // 数据版本变化（模拟 CloudListLoaded 替换目录）
+        app.drive_files_version += 1;
+        let rows2 = take_rows(&mut app);
+        assert_eq!(app.drive_view_cache.rebuilds, 2, "数据版本变化后应重建");
+        return_rows(&mut app, rows2);
+        // 筛选词变化：大小写不敏感子串过滤
+        app.drive_filter = "movie".into();
+        let rows3 = take_rows(&mut app);
+        assert_eq!(app.drive_view_cache.rebuilds, 3, "筛选词变化后应重建");
+        assert_eq!(rows3.len(), 1, "过滤应只命中 Movie.4K.mkv");
+        assert_eq!(rows3[0].1.fname, "Movie.4K.mkv");
+        return_rows(&mut app, rows3);
+    }
 }

@@ -78,7 +78,9 @@ impl Db {
         let db_path = data_dir.join("downloads.db");
         let conn = Connection::open(&db_path).map_err(|e| format!("打开任务库失败: {e}"))?;
         conn.execute_batch(
-            "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;",
+            // WAL 下 synchronous=NORMAL 兼顾持久性与写入吞吐；temp_store/cache_size 提升轮询热路径的读性能
+            "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; \
+             PRAGMA temp_store=MEMORY; PRAGMA cache_size=-8000; PRAGMA foreign_keys=ON;",
         )
         .map_err(|e| format!("配置 SQLite PRAGMA 失败: {e}"))?;
         conn.execute_batch(SCHEMA)
@@ -136,6 +138,28 @@ impl Db {
         let mut out = Vec::new();
         for r in rows {
             out.push(r.map_err(|e| format!("读取任务行失败: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    /// 仅取 engine=aria2、非终态（done/error）且已登记 gid 的任务行。
+    /// 走 `idx_normal_task_engine_status` 索引，供 aria2 轮询线程使用，替代空闲时的全表 list_tasks()。
+    pub fn list_active_aria2_tasks(&self) -> Result<Vec<Task>, String> {
+        let conn = self.conn.lock().map_err(|_| "DB 锁损坏".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, engine, gid, url, name, save_dir, save_path, size, downloaded, progress, speed, status, err, created_at, updated_at
+                 FROM normal_task
+                 WHERE engine = ?1 AND status NOT IN (?2, ?3) AND gid != ''
+                 ORDER BY created_at DESC, id DESC",
+            )
+            .map_err(|e| format!("准备活动任务查询失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![ENGINE_ARIA2, STATUS_DONE, STATUS_ERROR], row_to_task)
+            .map_err(|e| format!("执行活动任务查询失败: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("读取活动任务行失败: {e}"))?);
         }
         Ok(out)
     }
@@ -264,5 +288,51 @@ mod tests {
         assert_eq!(db.list_tasks().unwrap().len(), 1);
         db.delete_task(t.id).unwrap();
         assert!(db.get_task(t.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn active_aria2_query_returns_only_nonterminal_with_gid() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        let mk = |engine: &str, gid: &str, status: &str| Task {
+            engine: engine.into(),
+            gid: gid.into(),
+            url: "https://example.com/a".into(),
+            status: status.into(),
+            ..Default::default()
+        };
+        for t in [
+            mk(ENGINE_ARIA2, "g1", STATUS_ACTIVE),
+            mk(ENGINE_ARIA2, "g2", STATUS_PENDING),
+            mk(ENGINE_ARIA2, "g3", STATUS_PAUSED),
+            // 终态与无 gid 的行不应命中
+            mk(ENGINE_ARIA2, "g4", STATUS_DONE),
+            mk(ENGINE_ARIA2, "g5", STATUS_ERROR),
+            mk(ENGINE_ARIA2, "", STATUS_PENDING),
+            // 非 aria2 引擎不应命中
+            mk(ENGINE_FTP, "f1", STATUS_ACTIVE),
+        ] {
+            let mut t = t;
+            db.insert_task(&mut t).unwrap();
+        }
+        let got = db.list_active_aria2_tasks().unwrap();
+        let mut gids: Vec<&str> = got.iter().map(|t| t.gid.as_str()).collect();
+        gids.sort_unstable();
+        assert_eq!(gids, vec!["g1", "g2", "g3"]);
+    }
+
+    #[test]
+    fn pragmas_applied_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        let conn = db.conn.lock().unwrap();
+        let sync: i64 = conn.query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
+        assert_eq!(sync, 1, "synchronous 应为 NORMAL(1)");
+        let temp: i64 = conn.query_row("PRAGMA temp_store", [], |r| r.get(0)).unwrap();
+        assert_eq!(temp, 2, "temp_store 应为 MEMORY(2)");
+        let cache: i64 = conn.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
+        assert_eq!(cache, -8000, "cache_size 应为 -8000（8MB）");
+        let journal: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        assert_eq!(journal, "wal", "journal_mode 应保持 WAL");
     }
 }

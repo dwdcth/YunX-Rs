@@ -1008,20 +1008,23 @@ async fn chunk_attempt(
     if !content_range_matches(content_range.as_deref(), from, requested_end) {
         return (Ok(ChunkOutcome::Failed), false);
     }
-    // 写入分片，严格截断到预期区间
+    // 写入分片，严格截断到预期区间。
+    // ★ 写盘缓冲：高并发分片下小包直接 write 会产生海量 syscall；缓冲大小取
+    //   调优值并钳制在 64KB–1MB。所有提前返回路径（抢占/取消/错误）都必须先
+    //   flush——断点续传以磁盘真实长度为准，缓冲里未落盘的字节绝不能丢。
     let mut file = match std::fs::OpenOptions::new().create(true).write(true).open(part_file) {
-        Ok(file) => file,
+        Ok(file) => std::io::BufWriter::with_capacity(buffer_size.clamp(64 * 1024, 1024 * 1024), file),
         Err(_) => return (Err(()), false),
     };
     if file.seek(SeekFrom::Start(existing as u64)).is_err() {
         return (Err(()), false);
     }
     let mut response = response;
-    let _ = buffer_size;
     let mut written: i64 = 0;
     let expected = if unknown_total { -1 } else { end - from + 1 };
     loop {
         if progress.cancelled() {
+            let _ = file.flush();
             return (Err(()), false);
         }
         let chunk = match diag {
@@ -1029,7 +1032,8 @@ async fn chunk_attempt(
                 tokio::select! {
                     received = response.chunk() => received,
                     _ = d.notify.notified() => {
-                        // 抢占/手动重连：立即断开，已写字节保留
+                        // 抢占/手动重连：立即断开，已写字节保留（先落盘缓冲）
+                        let _ = file.flush();
                         return (Err(()), true);
                     }
                 }
@@ -1042,6 +1046,7 @@ async fn chunk_attempt(
             Err(_) => {
                 // 读错误：抢占导致的连接掐断按「换连接」处理
                 let preempted = diag.is_some_and(|d| d.preempt.load(Ordering::SeqCst));
+                let _ = file.flush();
                 return (Err(()), preempted);
             }
         };
@@ -1053,7 +1058,7 @@ async fn chunk_attempt(
         if allow <= 0 {
             break;
         }
-        // 写盘（阻塞极短；本地顺序写）
+        // 写盘（阻塞极短；本地顺序写，经缓冲合并 syscall）
         if file.write_all(&chunk[..allow as usize]).is_err() {
             return (Err(()), false);
         }
@@ -1062,18 +1067,24 @@ async fn chunk_attempt(
         }
         written += allow;
         if let Some(d) = diag {
-            d.bytes.fetch_add(allow, Ordering::SeqCst);
+            // 纯统计位：无同步语义，Relaxed 即可（热路径每 chunk 一次原子）
+            d.bytes.fetch_add(allow, Ordering::Relaxed);
         }
         if progress.on_bytes(allow).await.is_err() {
+            let _ = file.flush();
             return (Err(()), false);
         }
         // 慢连接抢占：读到检查点即停（配合 notify 已即时生效）
         if diag.is_some_and(|d| d.preempt.load(Ordering::SeqCst)) {
+            let _ = file.flush();
             return (Err(()), true);
         }
         if expected >= 0 && written >= expected {
             break;
         }
+    }
+    if file.flush().is_err() {
+        return (Err(()), false);
     }
     if diag.is_some_and(|d| d.preempt.load(Ordering::SeqCst)) {
         return (Err(()), true);
@@ -1117,8 +1128,9 @@ async fn download_full(
     if !response.status().is_success() {
         return Err(Cancelled { message: Some(format!("下载失败 HTTP {}", response.status().as_u16())) });
     }
+    // ★ 写盘缓冲（单流同样吃小包 syscall 放大；取消/错误路径先 flush 保字节）
     let mut file = match std::fs::File::create(part_file) {
-        Ok(file) => file,
+        Ok(file) => std::io::BufWriter::with_capacity(256 * 1024, file),
         Err(_) => return Ok(false),
     };
     let expected = if total > 0 { total } else { -1 };
@@ -1126,12 +1138,16 @@ async fn download_full(
     let mut written: i64 = 0;
     loop {
         if progress.cancelled() {
+            let _ = file.flush();
             return Err(Cancelled::default());
         }
         let chunk = match response.chunk().await {
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
-            Err(_) => return Ok(false),
+            Err(_) => {
+                let _ = file.flush();
+                return Ok(false);
+            }
         };
         let allow = if expected < 0 {
             chunk.len() as i64
@@ -1145,10 +1161,17 @@ async fn download_full(
             return Ok(false);
         }
         written += allow;
-        progress.on_bytes(allow).await?;
+        if let Err(cancelled) = progress.on_bytes(allow).await {
+            // ★ 用户暂停/取消：传播 Cancelled（误当 Ok(false) 会把「暂停」记成「失败」）
+            let _ = file.flush();
+            return Err(cancelled);
+        }
         if expected >= 0 && written >= expected {
             break;
         }
+    }
+    if file.flush().is_err() {
+        return Ok(false);
     }
     // 已知总大小：落盘必须恰好达到 total，否则视为失败（防空洞/截断损坏）
     if total > 0 && written < total {
@@ -1276,27 +1299,30 @@ async fn channel_attempt(
     if !content_range_matches(content_range.as_deref(), from, Some(end)) {
         return (Ok(ChunkOutcome::Failed), false);
     }
-    // 每个 worker 各自持有一个文件句柄（同一路径），按偏移写
+    // 每个 worker 各自持有一个文件句柄（同一路径），按偏移写；缓冲写盘（全 return 先 flush）
     let mut file = match std::fs::OpenOptions::new().write(true).create(true).open(target) {
-        Ok(file) => file,
+        Ok(file) => std::io::BufWriter::with_capacity(buffer_size.clamp(64 * 1024, 1024 * 1024), file),
         Err(_) => return (Err(()), false),
     };
     if file.seek(SeekFrom::Start(write_position as u64)).is_err() {
         return (Err(()), false);
     }
     let mut response = response;
-    let _ = buffer_size;
     let expected = end - from + 1;
     let mut local_written: i64 = 0;
     loop {
         if progress.cancelled() {
+            let _ = file.flush();
             return (Err(()), false);
         }
         let chunk = match diag {
             Some(d) => {
                 tokio::select! {
                     received = response.chunk() => received,
-                    _ = d.notify.notified() => return (Err(()), true),
+                    _ = d.notify.notified() => {
+                        let _ = file.flush();
+                        return (Err(()), true);
+                    }
                 }
             }
             None => response.chunk().await,
@@ -1306,6 +1332,7 @@ async fn channel_attempt(
             Ok(None) => break,
             Err(_) => {
                 let preempted = diag.is_some_and(|d| d.preempt.load(Ordering::SeqCst));
+                let _ = file.flush();
                 return (Err(()), preempted);
             }
         };
@@ -1322,17 +1349,23 @@ async fn channel_attempt(
         local_written += allow;
         *written += allow;
         if let Some(d) = diag {
-            d.bytes.fetch_add(allow, Ordering::SeqCst);
+            // 纯统计位（热路径）：Relaxed
+            d.bytes.fetch_add(allow, Ordering::Relaxed);
         }
         if progress.on_bytes(allow).await.is_err() {
+            let _ = file.flush();
             return (Err(()), false);
         }
         if diag.is_some_and(|d| d.preempt.load(Ordering::SeqCst)) {
+            let _ = file.flush();
             return (Err(()), true);
         }
         if local_written >= expected {
             break;
         }
+    }
+    if file.flush().is_err() {
+        return (Err(()), false);
     }
     if diag.is_some_and(|d| d.preempt.load(Ordering::SeqCst)) {
         return (Err(()), true);
@@ -1532,22 +1565,23 @@ impl ProgressHub {
     /// 每收到一段字节：限速 → 聚合计数 → 速度/剩余时间统计 → 节流落盘。
     async fn on_bytes(&self, n: i64) -> Result<(), Cancelled> {
         self.engine.speed_limiter.await_allow(n).await;
-        let total = self.total.load(Ordering::SeqCst);
-        let raw = self.downloaded.fetch_add(n, Ordering::SeqCst) + n;
+        // 统计位（进度显示）：Relaxed 足够；取消旗保持 SeqCst
+        let total = self.total.load(Ordering::Relaxed);
+        let raw = self.downloaded.fetch_add(n, Ordering::Relaxed) + n;
         let new = if total > 0 { raw.min(total) } else { raw };
         if self.cancelled() {
             return Err(Cancelled::default());
         }
         if let Ok(mut recorder) = self.speed_recorder.lock() {
             if let Some(speed) = recorder.on_bytes(new) {
-                self.recent_speed_bps.store(speed, Ordering::SeqCst);
+                self.recent_speed_bps.store(speed, Ordering::Relaxed);
                 let remain = if speed > 0 && total > new { (total - new) * 1000 / speed } else { -1 };
                 self.engine.set_stats(
                     self.task_id,
                     TaskStats {
                         speed,
                         remain_millis: remain,
-                        chunk_count: self.workers.load(Ordering::SeqCst),
+                        chunk_count: self.workers.load(Ordering::Relaxed),
                         merge_percent: -1,
                     },
                 );

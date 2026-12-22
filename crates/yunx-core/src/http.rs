@@ -96,12 +96,29 @@ fn build_client(download: bool, no_redirect: bool) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .user_agent(concat!("yunx-core/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
-        .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(8);
+        // 禁用 Nagle：下载分片是小包高频写，算法积压会人为增加延迟
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(60)));
     if download {
-        builder = builder.read_timeout(Duration::from_secs(60));
+        // 下载型客户端：默认 32 下载线程 × 多任务并发，空闲连接池必须够大，
+        // 否则分片反复重建 TCP/TLS（握手成本远高于保活）
+        builder = builder
+            .pool_max_idle_per_host(128)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .read_timeout(Duration::from_secs(60));
+        if cfg.http2_enabled {
+            builder = builder
+                .http2_adaptive_window(true)
+                .http2_initial_stream_window_size(Some(2 * 1024 * 1024))
+                .http2_initial_connection_window_size(Some(4 * 1024 * 1024));
+        }
     } else {
-        builder = builder.read_timeout(Duration::from_secs(30)).timeout(Duration::from_secs(45));
+        // API 型客户端：平台 API 并发度低（登录/解析/配额），小池足够
+        builder = builder
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .read_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(45));
     }
     if no_redirect {
         builder = builder.redirect(reqwest::redirect::Policy::none());

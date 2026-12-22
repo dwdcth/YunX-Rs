@@ -1,9 +1,84 @@
 use std::collections::BTreeSet;
 
 use cpui::{IconName, Sizing, Style, Ui};
+use yunx_core::BookmarkItem;
 
 use crate::app::{Tab, YunxApp};
 use crate::theme::{card_style, empty_state, fmt_ts, page_header, platform_display};
+
+/// #10：收藏过滤缓存——键=(收藏数据版本, 分类, 搜索词)，未变则整帧复用上次的
+/// 分类集合与过滤结果（免每帧克隆全部收藏 + 双字段 to_ascii_lowercase）。
+/// 行 Vec 采用「本帧借出、帧末归还」模式，渲染闭包内可自由 `&mut app`。
+#[derive(Default)]
+pub(crate) struct BmViewCache {
+    built: bool,
+    /// 行已借出未归还（异常路径漏还时下帧自动重建，自愈）
+    leased: bool,
+    key: (u64, String, String),
+    /// 分类按钮集合（BTreeSet 语义：去重 + 字典序）
+    pub(crate) cats: Vec<String>,
+    pub(crate) rows: Vec<BookmarkItem>,
+    /// 测试观测：缓存重建次数
+    pub(crate) rebuilds: u32,
+}
+
+/// #10：取本帧收藏渲染行（含分类按钮集合的轻量克隆）。
+/// 键命中则零重建直接复用；帧末须 [`return_rows`] 归还。
+pub(crate) fn take_rows(app: &mut YunxApp) -> (Vec<BookmarkItem>, Vec<String>) {
+    let q = app.bm_search.trim().to_ascii_lowercase();
+    let key = (app.bookmarks_version, app.bm_filter_cat.clone(), q.clone());
+    let cache = &app.bm_view_cache;
+    if !cache.built || cache.leased || cache.key != key {
+        let cats: Vec<String> = app
+            .bookmarks
+            .iter()
+            .map(|b| {
+                if b.category.trim().is_empty() {
+                    "默认".to_string()
+                } else {
+                    b.category.trim().to_string()
+                }
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let filter_cat = app.bm_filter_cat.clone();
+        let filtered: Vec<BookmarkItem> = app
+            .bookmarks
+            .iter()
+            .filter(|b| {
+                let bcat = if b.category.trim().is_empty() {
+                    "默认"
+                } else {
+                    b.category.trim()
+                };
+                if !filter_cat.is_empty() && bcat != filter_cat {
+                    return false;
+                }
+                q.is_empty()
+                    || b.title.to_ascii_lowercase().contains(&q)
+                    || b.link.to_ascii_lowercase().contains(&q)
+            })
+            .cloned()
+            .collect();
+        let c = &mut app.bm_view_cache;
+        c.cats = cats;
+        c.rows = filtered;
+        c.built = true;
+        c.rebuilds += 1;
+        app.bm_view_cache.key = key;
+    }
+    app.bm_view_cache.leased = true;
+    let rows = std::mem::take(&mut app.bm_view_cache.rows);
+    let cats = app.bm_view_cache.cats.clone();
+    (rows, cats)
+}
+
+/// #10：归还本帧借出的收藏渲染行（O(1) 指针交接，无克隆）
+pub(crate) fn return_rows(app: &mut YunxApp, rows: Vec<BookmarkItem>) {
+    app.bm_view_cache.rows = rows;
+    app.bm_view_cache.leased = false;
+}
 
 pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
     page_header(
@@ -25,17 +100,9 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
     );
 
     let t = ui.theme();
-    let cats: BTreeSet<String> = app
-        .bookmarks
-        .iter()
-        .map(|b| {
-            if b.category.trim().is_empty() {
-                "默认".to_string()
-            } else {
-                b.category.trim().to_string()
-            }
-        })
-        .collect();
+    // #10：分类集合 + 过滤结果整帧缓存——键=(数据版本, 分类, 搜索词)未变则复用上次结果；
+    // 行 Vec 本帧借出（列表闭包内可自由 &mut app），帧末归还
+    let (filtered, cats) = take_rows(app);
 
     ui.scroll().w_fill().h_fill().p(24).gap(14).children(|ui| {
         // Filter card
@@ -70,26 +137,6 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
             });
         });
 
-        let q = app.bm_search.trim().to_ascii_lowercase();
-        let filtered: Vec<_> = app
-            .bookmarks
-            .iter()
-            .filter(|b| {
-                let bcat = if b.category.trim().is_empty() {
-                    "默认"
-                } else {
-                    b.category.trim()
-                };
-                if !app.bm_filter_cat.is_empty() && bcat != app.bm_filter_cat {
-                    return false;
-                }
-                q.is_empty()
-                    || b.title.to_ascii_lowercase().contains(&q)
-                    || b.link.to_ascii_lowercase().contains(&q)
-            })
-            .cloned()
-            .collect();
-
         ui.container(card_style(&t)).children(|ui| {
             if filtered.is_empty() {
                 empty_state(
@@ -99,7 +146,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                     "可以在解析结果页点击「收藏」，或点击右上角手动添加",
                 );
             } else {
-                for (i, bm) in filtered.into_iter().enumerate() {
+                for (i, bm) in filtered.iter().enumerate() {
                     ui.key((bm.id, i), |ui| {
                         ui.row()
                             .w_fill()
@@ -158,6 +205,9 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
         });
     });
 
+    // #10：归还本帧借出的收藏渲染行（后续弹窗渲染可正常 &mut app）
+    return_rows(app, filtered);
+
     ui.dialog("add_bookmark_modal").title("添加收藏").children(|ui| {
         let r = ui.text_input(&mut app.bm_new_link)
             .placeholder("分享链接（必填）")
@@ -209,5 +259,90 @@ trait ButtonSelExt {
 impl<'a> ButtonSelExt for cpui::Element<'_, 'a, cpui::Button> {
     fn variant_if_selected(self, selected: bool) -> Self {
         if selected { self.primary() } else { self.outline() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yunx_core::BookmarkItem;
+
+    fn demo_app_with_bookmarks() -> YunxApp {
+        let mut app = YunxApp::base_empty();
+        app.bookmarks = vec![
+            BookmarkItem {
+                id: 1,
+                link: "https://pan.quark.cn/s/a".into(),
+                title: "Movie Pack".into(),
+                platform: "quark".into(),
+                pwd: String::new(),
+                category: "影视".into(),
+                create_time: 1,
+            },
+            BookmarkItem {
+                id: 2,
+                link: "https://pan.baidu.com/s/b".into(),
+                title: "Rust 书单".into(),
+                platform: "baidu".into(),
+                pwd: String::new(),
+                category: "学习".into(),
+                create_time: 2,
+            },
+            BookmarkItem {
+                id: 3,
+                link: "https://example.com/no-cat".into(),
+                title: "无分类条目".into(),
+                platform: String::new(),
+                pwd: String::new(),
+                category: "  ".into(),
+                create_time: 3,
+            },
+        ];
+        app
+    }
+
+    /// #10：同键两次构建零重算
+    #[test]
+    fn same_key_reuses_cache_without_rebuild() {
+        let mut app = demo_app_with_bookmarks();
+        let (rows, cats) = take_rows(&mut app);
+        assert_eq!(app.bm_view_cache.rebuilds, 1);
+        assert_eq!(rows.len(), 3);
+        // 空白分类归「默认」；BTreeSet 字典序（学 < 影 < 默）
+        assert_eq!(cats, vec!["学习".to_string(), "影视".to_string(), "默认".to_string()]);
+        return_rows(&mut app, rows);
+
+        let (rows2, cats2) = take_rows(&mut app);
+        assert_eq!(app.bm_view_cache.rebuilds, 1, "键未变化不应重建");
+        assert_eq!(rows2.len(), 3);
+        assert_eq!(cats2.len(), cats.len());
+        return_rows(&mut app, rows2);
+    }
+
+    /// #10：数据版本 / 分类 / 搜索词变化后重建
+    #[test]
+    fn version_category_or_search_change_triggers_rebuild() {
+        let mut app = demo_app_with_bookmarks();
+        let (rows, _) = take_rows(&mut app);
+        return_rows(&mut app, rows);
+        // 数据版本变化（模拟 BookmarksLoaded 替换列表）
+        app.bookmarks_version += 1;
+        let (rows2, _) = take_rows(&mut app);
+        assert_eq!(app.bm_view_cache.rebuilds, 2, "数据版本变化后应重建");
+        return_rows(&mut app, rows2);
+        // 分类过滤
+        app.bm_filter_cat = "影视".into();
+        let (rows3, _) = take_rows(&mut app);
+        assert_eq!(app.bm_view_cache.rebuilds, 3, "分类变化后应重建");
+        assert_eq!(rows3.len(), 1, "分类过滤应只留「影视」");
+        return_rows(&mut app, rows3);
+        // 搜索词（标题大小写不敏感 + 链接子串）
+        app.bm_filter_cat.clear();
+        app.bm_search = "rust".into();
+        let (rows4, _) = take_rows(&mut app);
+        assert_eq!(app.bm_view_cache.rebuilds, 4, "搜索词变化后应重建");
+        assert_eq!(rows4.len(), 1);
+        assert_eq!(rows4[0].title, "Rust 书单");
+        return_rows(&mut app, rows4);
     }
 }

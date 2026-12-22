@@ -8,7 +8,7 @@ use crate::theme::{
 };
 
 #[derive(Clone)]
-struct MergedRow {
+pub(crate) struct MergedRow {
     is_cloud: bool,
     id: i64,
     name: String,
@@ -35,48 +35,40 @@ fn group_order(g: u8) -> u8 {
     }
 }
 
-pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
-    let (active_count, done_count, fail_count, total_speed) = app.download_kpis();
-    let aria2_ok = app.aria2_status.found;
+/// #10：下载页视图缓存——键=(数据版本, 筛选, 搜索词)，三者未变则整帧复用上一次的
+/// 合并/排序/过滤/角标计数结果，渲染帧直接读缓存（免每帧克隆字符串、重复
+/// to_lowercase 与全量 sort_by）。行 Vec 采用「本帧借出、帧末归还」模式，
+/// 渲染闭包内可自由 `&mut app`（借出后的行是与 app 无借用关系的本地值）。
+pub(crate) struct DownloadViewCache {
+    /// 首次使用标记（区分「未构建」与「恰好等于默认键」）
+    built: bool,
+    /// 行已借出未归还（异常路径漏还时下帧自动重建，自愈）
+    leased: bool,
+    key: (u64, DownloadFilter, String),
+    pub(crate) rows: Vec<MergedRow>,
+    /// 筛选角标计数：[全部, 下载中(含暂停), 已完成, 失败]
+    pub(crate) cnt: [usize; 4],
+    /// 测试观测：缓存重建次数
+    pub(crate) rebuilds: u32,
+}
 
-    page_header(
-        ui,
-        "下载管理",
-        "统一调度云盘分块下载、aria2-next (HTTP/BT/磁力/Metalink) 与 FTP 任务",
-        |ui| {
-            if ui.button("新建下载").primary().icon(IconName::Plus).clicked() {
-                // 弹窗本体在 views/modals.rs 全局声明（任意页面 Cmd+N 亦可唤起）
-                app.prepare_add_download();
-                ui.open_dialog("add_normal_dl_modal");
-            }
-            if ui.button("全部暂停").outline().icon(IconName::Pause).clicked() {
-                app.pause_all_downloads();
-            }
-            if ui.button("全部开始").outline().icon(IconName::Play).clicked() {
-                app.resume_all_downloads();
-            }
-            if fail_count > 0
-                && ui
-                    .button(format!("重试失败 ({fail_count})"))
-                    .outline()
-                    .icon(IconName::Refresh)
-                    .clicked()
-            {
-                app.retry_failed_downloads();
-            }
-            if ui.button("清理已完成").ghost().icon(IconName::Trash).clicked() {
-                ui.open_dialog("clear_completed_dialog");
-            }
-        },
-    );
+impl Default for DownloadViewCache {
+    fn default() -> Self {
+        Self {
+            built: false,
+            leased: false,
+            key: (0, DownloadFilter::All, String::new()),
+            rows: Vec::new(),
+            cnt: [0; 4],
+            rebuilds: 0,
+        }
+    }
+}
 
-    let t = ui.theme();
-    let accent = t.accent;
-    let success = t.success;
-    let warning = t.warning;
-    let danger = t.danger;
-
-    // Build merged list
+/// #10：键未命中（数据版本 / 筛选 / 搜索词任一变化）时重建合并行缓存。
+/// 构建逻辑与旧「每帧现算」完全一致：合并云盘 + 普通任务 → 智能排序 →
+/// 角标计数 → 筛选 + 任务名模糊搜索。
+fn rebuild(app: &mut YunxApp, search: String) {
     let mut rows: Vec<MergedRow> = Vec::new();
     for c in &app.cloud_tasks {
         let group = match c.status {
@@ -173,10 +165,10 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
     let cnt_failed = rows.iter().filter(|r| r.status_group == 4).count();
 
     // #7：任务名模糊搜索（两类列表共用）
-    let search = app.download_search.trim().to_lowercase();
+    let filter = app.download_filter;
     let filtered: Vec<MergedRow> = rows
         .into_iter()
-        .filter(|r| match app.download_filter {
+        .filter(|r| match filter {
             DownloadFilter::All => true,
             DownloadFilter::Active => r.status_group == 1 || r.status_group == 2,
             DownloadFilter::Done => r.status_group == 3,
@@ -184,6 +176,80 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
         })
         .filter(|r| search.is_empty() || r.name.to_lowercase().contains(&search))
         .collect();
+
+    let c = &mut app.dl_view_cache;
+    c.rows = filtered;
+    c.cnt = [cnt_all, cnt_active, cnt_done, cnt_failed];
+    c.built = true;
+    c.rebuilds += 1;
+}
+
+/// #10：取本帧渲染行（含筛选角标计数）。键命中则零重建直接复用；
+/// 行 Vec 为缓存借出，帧末必须调用 [`return_rows`] 归还。
+pub(crate) fn take_rows(app: &mut YunxApp) -> (Vec<MergedRow>, [usize; 4]) {
+    let search = app.download_search.trim().to_lowercase();
+    let key = (app.downloads_cache_version, app.download_filter, search.clone());
+    let cache = &app.dl_view_cache;
+    if !cache.built || cache.leased || cache.key != key {
+        rebuild(app, search);
+        app.dl_view_cache.key = key;
+    }
+    app.dl_view_cache.leased = true;
+    let rows = std::mem::take(&mut app.dl_view_cache.rows);
+    (rows, app.dl_view_cache.cnt)
+}
+
+/// #10：归还本帧借出的渲染行（O(1) 指针交接，无克隆）
+pub(crate) fn return_rows(app: &mut YunxApp, rows: Vec<MergedRow>) {
+    app.dl_view_cache.rows = rows;
+    app.dl_view_cache.leased = false;
+}
+
+pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
+    let (active_count, done_count, fail_count, total_speed) = app.download_kpis();
+    let aria2_ok = app.aria2_status.found;
+
+    page_header(
+        ui,
+        "下载管理",
+        "统一调度云盘分块下载、aria2-next (HTTP/BT/磁力/Metalink) 与 FTP 任务",
+        |ui| {
+            if ui.button("新建下载").primary().icon(IconName::Plus).clicked() {
+                // 弹窗本体在 views/modals.rs 全局声明（任意页面 Cmd+N 亦可唤起）
+                app.prepare_add_download();
+                ui.open_dialog("add_normal_dl_modal");
+            }
+            if ui.button("全部暂停").outline().icon(IconName::Pause).clicked() {
+                app.pause_all_downloads();
+            }
+            if ui.button("全部开始").outline().icon(IconName::Play).clicked() {
+                app.resume_all_downloads();
+            }
+            if fail_count > 0
+                && ui
+                    .button(format!("重试失败 ({fail_count})"))
+                    .outline()
+                    .icon(IconName::Refresh)
+                    .clicked()
+            {
+                app.retry_failed_downloads();
+            }
+            if ui.button("清理已完成").ghost().icon(IconName::Trash).clicked() {
+                ui.open_dialog("clear_completed_dialog");
+            }
+        },
+    );
+
+    let t = ui.theme();
+    let accent = t.accent;
+    let success = t.success;
+    let warning = t.warning;
+    let danger = t.danger;
+
+    // #10：合并/排序/过滤整帧缓存——键=(数据版本, 筛选, 搜索词)未变则复用上次结果；
+    // 行 Vec 本帧借出（渲染闭包内可自由 &mut app），帧末归还
+    let (filtered, [cnt_all, cnt_active, cnt_done, cnt_failed]) = take_rows(app);
+    let has_search = !app.download_search.trim().is_empty();
 
     ui.scroll().w_fill().h_fill().p(24).gap(14).children(|ui| {
         // 4 KPI stat cards
@@ -303,7 +369,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                 empty_state(
                     ui,
                     IconName::Download,
-                    if search.is_empty() {
+                    if !has_search {
                         "当前筛选下没有任务"
                     } else {
                         "没有匹配搜索的任务"
@@ -519,6 +585,9 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
         });
     });
 
+    // #10：归还本帧借出的缓存行（后续弹窗渲染可正常 &mut app）
+    return_rows(app, filtered);
+
     // Clear completed dialog (supports deleting records only OR records + local files [PR #146])
     ui.dialog("clear_completed_dialog")
         .title("清理已完成任务")
@@ -627,4 +696,102 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
             }
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yunx_core::DownloadTask;
+    use yunx_downloadd::Task as NormalTask;
+
+    /// 桩数据：1 个云盘进行中 + 1 个云盘已完成 + 1 个普通失败任务
+    fn demo_app_with_tasks() -> YunxApp {
+        let mut app = YunxApp::base_empty();
+        app.cloud_tasks = vec![
+            DownloadTask {
+                task_id: 1,
+                file_name: "Report.PDF".into(),
+                status: 1,
+                total: 100,
+                downloaded: 40,
+                speed: 5,
+                platform: "quark".into(),
+                ..Default::default()
+            },
+            DownloadTask {
+                task_id: 2,
+                file_name: "done-file.zip".into(),
+                status: 3,
+                total: 10,
+                downloaded: 10,
+                platform: "github".into(),
+                ..Default::default()
+            },
+        ];
+        app.normal_tasks = vec![NormalTask {
+            id: 9,
+            engine: "aria2".into(),
+            name: "ISO".into(),
+            status: "error".into(),
+            err: "boom".into(),
+            ..Default::default()
+        }];
+        app
+    }
+
+    /// #10：同键两次构建零重算
+    #[test]
+    fn same_key_reuses_cache_without_rebuild() {
+        let mut app = demo_app_with_tasks();
+        let (rows, cnt) = take_rows(&mut app);
+        assert_eq!(app.dl_view_cache.rebuilds, 1, "首次取行应构建一次");
+        assert_eq!(rows.len(), 3, "默认筛选 All 应包含全部任务");
+        assert_eq!(cnt, [3, 1, 1, 1], "角标计数应为 [全部/下载中/已完成/失败]");
+        return_rows(&mut app, rows);
+
+        // 同键第二次取行：零重算，行与计数原样复用
+        let (rows2, cnt2) = take_rows(&mut app);
+        assert_eq!(app.dl_view_cache.rebuilds, 1, "键未变化不应重建");
+        assert_eq!(rows2.len(), 3);
+        assert_eq!(cnt2, cnt);
+        return_rows(&mut app, rows2);
+    }
+
+    /// #10：数据版本变化后重建
+    #[test]
+    fn data_version_change_triggers_rebuild() {
+        let mut app = demo_app_with_tasks();
+        let (rows, _) = take_rows(&mut app);
+        return_rows(&mut app, rows);
+        // 模拟 DownloadsLoaded 摘要变化后递增数据版本
+        app.cloud_tasks[0].downloaded = 60;
+        app.downloads_cache_version += 1;
+        let (rows2, _) = take_rows(&mut app);
+        assert_eq!(app.dl_view_cache.rebuilds, 2, "数据版本变化后应重建");
+        assert_eq!(rows2[0].downloaded, 60, "重建后应反映新进度");
+        return_rows(&mut app, rows2);
+    }
+
+    /// #10：搜索词 / 筛选变化后重建，且过滤结果正确
+    #[test]
+    fn search_and_filter_change_trigger_rebuild_and_filter() {
+        let mut app = demo_app_with_tasks();
+        let (rows, _) = take_rows(&mut app);
+        return_rows(&mut app, rows);
+        // 搜索词变化：大小写不敏感模糊匹配
+        app.download_search = "report".into();
+        let (rows2, _) = take_rows(&mut app);
+        assert_eq!(app.dl_view_cache.rebuilds, 2, "搜索词变化后应重建");
+        assert_eq!(rows2.len(), 1, "搜索应只命中 Report.PDF");
+        assert_eq!(rows2[0].name, "Report.PDF");
+        return_rows(&mut app, rows2);
+        // 筛选变化（先清搜索，筛选与搜索为 AND 关系）：Failed 只剩普通失败任务
+        app.download_search.clear();
+        app.download_filter = DownloadFilter::Failed;
+        let (rows3, _) = take_rows(&mut app);
+        assert_eq!(app.dl_view_cache.rebuilds, 3, "筛选变化后应重建");
+        assert_eq!(rows3.len(), 1);
+        assert_eq!(rows3[0].id, 9);
+        return_rows(&mut app, rows3);
+    }
 }

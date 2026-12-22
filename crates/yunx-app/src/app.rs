@@ -105,6 +105,69 @@ pub struct PendingTaskDelete {
     pub save_path: String,
 }
 
+/// #9：refresh_downloads 在飞标记的 panic 安全复位守卫（任务闭包任何退出路径都清标记）
+struct RefreshGuard(Arc<AtomicBool>);
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// #9：DownloadsLoaded 数据摘要——任务 id/status/进度/速度等 UI 可见字段的 64 位
+/// 指纹（DefaultHasher，仅进程内比较用）。摘要未变化则不递增缓存版本，
+/// 避免静止状态下的轮询回包引起视图缓存重建与 UI 状态抖动。
+fn downloads_digest(
+    cloud: &[DownloadTask],
+    normal: &[NormalTask],
+    merge_percent: i32,
+    aria2: &Aria2StatusInfo,
+    batches: &[BatchTask],
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    cloud.len().hash(&mut h);
+    for c in cloud {
+        (
+            c.task_id,
+            &c.file_name,
+            c.status,
+            &c.status_text,
+            c.total,
+            c.downloaded,
+            c.speed,
+            c.remain_millis,
+            &c.save_path,
+            &c.platform,
+            &c.error,
+        )
+            .hash(&mut h);
+    }
+    normal.len().hash(&mut h);
+    for n in normal {
+        (
+            n.id,
+            &n.engine,
+            &n.url,
+            &n.name,
+            &n.save_path,
+            n.size,
+            n.downloaded,
+            n.speed,
+            &n.status,
+            &n.err,
+        )
+            .hash(&mut h);
+    }
+    merge_percent.hash(&mut h);
+    (aria2.running, &aria2.version, aria2.port, &aria2.bin_path, aria2.found).hash(&mut h);
+    batches.len().hash(&mut h);
+    for b in batches {
+        (&b.id, &b.title, b.total, b.done, b.failed).hash(&mut h);
+    }
+    h.finish()
+}
+
 pub struct YunxApp {
     // Runtime handles (None in headless Offscreen demo mode)
     pub core: Option<CoreClient>,
@@ -124,6 +187,12 @@ pub struct YunxApp {
     last_refresh: Instant,
     last_countdown_tick: Instant,
     was_downloading: bool,
+
+    // ---- #9/#10 性能：轮询防重入 + 数据版本/视图缓存 ----
+    /// refresh_downloads 在飞标记（上一轮未回包前跳过新一轮，防重入堆积）
+    downloads_refresh_inflight: Arc<AtomicBool>,
+    /// 上一次 DownloadsLoaded 的数据摘要（64 位指纹），未变化则不递增缓存版本
+    downloads_digest: u64,
 
     // Navigation & UI state
     pub active_tab: Tab,
@@ -147,6 +216,10 @@ pub struct YunxApp {
     pub quotas: HashMap<String, Option<CloudQuota>>,
     pub video_accounts: Vec<VideoAccount>,
     pub plugins_list: Vec<Plugin>,
+    /// 插件列表数据版本：PluginsLoaded 替换列表时 +1（resolve 路由识别缓存键，#10）
+    pub plugins_version: u64,
+    /// 解析输入识别缓存（#10：键命中免每帧重跑 detect_route）
+    pub(crate) resolve_route_cache: views::resolve::RouteCache,
 
     // Resolve page state
     pub resolve_input: String,
@@ -173,6 +246,10 @@ pub struct YunxApp {
     pub drive_selected: HashSet<usize>,
     pub drive_filter: String,
     pub drive_loading: bool,
+    /// 网盘目录数据版本：CloudListLoaded 替换文件列表时 +1（视图过滤缓存键，#10）
+    pub drive_files_version: u64,
+    /// 网盘目录过滤结果缓存（#10：键命中整帧复用）
+    pub(crate) drive_view_cache: views::drive::DriveViewCache,
     pub mkdir_name: String,
     pub rename_target: Option<ShareFile>,
     pub rename_new_name: String,
@@ -195,6 +272,10 @@ pub struct YunxApp {
     pub merge_percent: i32,
     pub aria2_status: Aria2StatusInfo,
     pub batches: Vec<BatchTask>,
+    /// 下载数据版本：DownloadsLoaded 摘要变化时 +1（视图缓存键之一，#10）
+    pub downloads_cache_version: u64,
+    /// 下载页合并/排序/过滤结果缓存（#10：键命中整帧复用）
+    pub(crate) dl_view_cache: views::download::DownloadViewCache,
     pub normal_dl_input: String,
     pub normal_dl_dir: String,
     pub pending_normal_conflict: Option<PendingNormalSubmit>,
@@ -216,6 +297,10 @@ pub struct YunxApp {
     pub bm_new_title: String,
     pub bm_new_pwd: String,
     pub bm_new_cat: String,
+    /// 收藏数据版本：BookmarksLoaded 替换列表时 +1（视图过滤缓存键，#10）
+    pub bookmarks_version: u64,
+    /// 收藏分类/过滤结果缓存（#10：键命中整帧复用）
+    pub(crate) bm_view_cache: views::bookmarks::BmViewCache,
 
     // Settings draft state
     pub aria2_path_draft: String,
@@ -311,6 +396,9 @@ impl YunxApp {
             last_refresh: Instant::now() - Duration::from_secs(10),
             last_countdown_tick: Instant::now(),
             was_downloading: false,
+            downloads_refresh_inflight: Arc::new(AtomicBool::new(false)),
+            // 初值 MAX：保证首次 DownloadsLoaded 必然递增数据版本
+            downloads_digest: u64::MAX,
             active_tab: Tab::Resolve,
             settings_tab: SettingsTab::Appearance,
             compact_mode: false,
@@ -327,6 +415,8 @@ impl YunxApp {
             quotas: HashMap::new(),
             video_accounts: Vec::new(),
             plugins_list: Vec::new(),
+            plugins_version: 0,
+            resolve_route_cache: views::resolve::RouteCache::default(),
             resolve_input: String::new(),
             resolve_pwd: String::new(),
             clipboard_suggestion: None,
@@ -349,6 +439,8 @@ impl YunxApp {
             drive_selected: HashSet::new(),
             drive_filter: String::new(),
             drive_loading: false,
+            drive_files_version: 0,
+            drive_view_cache: views::drive::DriveViewCache::default(),
             mkdir_name: String::new(),
             rename_target: None,
             rename_new_name: String::new(),
@@ -367,6 +459,8 @@ impl YunxApp {
             merge_percent: 0,
             aria2_status: Aria2StatusInfo::default(),
             batches: Vec::new(),
+            downloads_cache_version: 0,
+            dl_view_cache: views::download::DownloadViewCache::default(),
             normal_dl_input: String::new(),
             normal_dl_dir: String::new(),
             pending_normal_conflict: None,
@@ -384,6 +478,8 @@ impl YunxApp {
             bm_new_title: String::new(),
             bm_new_pwd: String::new(),
             bm_new_cat: String::new(),
+            bookmarks_version: 0,
+            bm_view_cache: views::bookmarks::BmViewCache::default(),
             aria2_path_draft: String::new(),
             aria2_path_autofilled: false,
             ffmpeg_path_draft: String::new(),
@@ -708,6 +804,13 @@ impl YunxApp {
                     self.aria2_path_draft = aria2.bin_path.clone();
                     self.aria2_path_autofilled = true;
                 }
+                // #9：仅在任务列表/状态确实变化（id/status/进度/速度等摘要指纹改变）时
+                // 递增数据版本，减少下游视图缓存重建与 UI 状态抖动
+                let digest = downloads_digest(&cloud, &normal, merge_percent, &aria2, &batches);
+                if digest != self.downloads_digest {
+                    self.downloads_digest = digest;
+                    self.downloads_cache_version += 1;
+                }
                 self.cloud_tasks = cloud;
                 self.normal_tasks = normal;
                 self.merge_percent = merge_percent;
@@ -839,6 +942,8 @@ impl YunxApp {
             }
             AppMsg::PluginsLoaded { plugins, warnings } => {
                 self.plugins_list = plugins;
+                // #10：插件列表版本递增，resolve 输入识别缓存失效
+                self.plugins_version += 1;
                 for w in warnings {
                     self.push_toast(format!("插件警告：{w}"), ToastKind::Warning);
                 }
@@ -862,7 +967,11 @@ impl YunxApp {
                 Err(e) => self.push_toast(format!("提交失败：{e}"), ToastKind::Error),
             },
             AppMsg::HistoryLoaded(h) => self.history = h,
-            AppMsg::BookmarksLoaded(b) => self.bookmarks = b,
+            AppMsg::BookmarksLoaded(b) => {
+                self.bookmarks = b;
+                // #10：收藏数据版本递增，视图过滤缓存失效
+                self.bookmarks_version += 1;
+            }
             AppMsg::AccountsLoaded(a) => self.accounts = a,
             AppMsg::QuotasLoaded(q) => self.quotas = q,
             AppMsg::CloudListLoaded {
@@ -877,6 +986,8 @@ impl YunxApp {
                 match result {
                     Ok(r) if r.ok => {
                         self.drive_files = r.files;
+                        // #10：目录数据版本递增，视图过滤缓存失效
+                        self.drive_files_version += 1;
                         self.drive_dir_fid = r.dir_fid;
                         if let Some(c) = push_crumb {
                             self.drive_crumbs.push(c);
@@ -1112,7 +1223,18 @@ impl YunxApp {
             self.normal_dl.clone(),
             self.bus.clone(),
         ) {
+            // #9：在飞防重入——上一轮刷新未回包前跳过本轮（1s 级定时轮询与
+            // 用户操作触发的刷新共用此闸门，避免慢回包时任务堆积）
+            if self
+                .downloads_refresh_inflight
+                .swap(true, Ordering::AcqRel)
+            {
+                return;
+            }
+            let inflight = self.downloads_refresh_inflight.clone();
             b.spawn(move |b| {
+                // #9：闭包任何退出路径（含 panic 展开）都复位在飞标记
+                let _guard = RefreshGuard(inflight);
                 let (cloud, merge_percent) = c
                     .download_list()
                     .map(|r| (r.tasks, r.stats.merge_percent))
@@ -2453,7 +2575,9 @@ impl YunxApp {
         self.login_status = "正在启动系统浏览器…".to_string();
 
         let core = self.core.clone();
-        b.spawn(move |b| {
+        // #9：浏览器交互登录是分钟级长阻塞（等待用户在浏览器完成授权），
+        // 走独立线程避免占住共享任务池饿死高频短任务
+        b.spawn_dedicated(move |b| {
             let b_st = b.clone();
             let res = yunx_cdp::web_login(
                 custom_browser.map(PathBuf::from),
@@ -2786,7 +2910,8 @@ impl YunxApp {
     pub fn decide_legacy_import(&self, do_import: bool) {
         if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
             let gate = c.gate().clone();
-            b.spawn(move |b| {
+            // #9：原版数据导入可能涉及大批量文件复制，走独立线程不占共享池
+            b.spawn_dedicated(move |b| {
                 let res = yunx_host::legacy_import_decide(do_import, Some(&gate));
                 b.send(AppMsg::LegacyDecided(res));
             });
@@ -3208,6 +3333,8 @@ impl App for YunxApp {
                     app.open_window(Window::MAIN, Self::main_window_options());
                 }
                 app.focus_window_with_token(Window::MAIN, act.activation_token());
+                // #9：托盘期轮询暂停后，二次启动唤起主窗立即刷一轮最新状态
+                self.refresh_downloads();
             }
         }
 
@@ -3255,18 +3382,28 @@ impl App for YunxApp {
             self.main_closed_to_tray = false;
             app.open_window(Window::MAIN, Self::main_window_options());
             app.focus_window(Window::MAIN);
+            // #9：托盘期轮询暂停后，重开主窗立即刷一轮最新状态
+            self.refresh_downloads();
         }
 
-        // Periodic refresh (1s on Download tab, 5s otherwise)
+        // #9：自适应轮询——前台有活动任务 1s / 无活动任务退避 4s；
+        // 托盘态（主窗关闭驻留托盘）且无活动任务且无自动关机倒计时 → 暂停定时轮询。
+        // 判定基于最近一次回包快照：期间任何新任务回包（含操作触发路径）都会恢复轮询。
         if self.core.is_some() {
-            let interval = if self.active_tab == Tab::Download {
-                Duration::from_secs(1)
-            } else {
-                Duration::from_secs(5)
-            };
-            if self.last_refresh.elapsed() >= interval {
-                self.last_refresh = Instant::now();
-                self.refresh_downloads();
+            let (active_count, _, _, _) = self.download_kpis();
+            let tray_idle = self.main_closed_to_tray
+                && active_count == 0
+                && self.shutdown_countdown.is_none();
+            if !tray_idle {
+                let interval = if active_count > 0 {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_secs(4)
+                };
+                if self.last_refresh.elapsed() >= interval {
+                    self.last_refresh = Instant::now();
+                    self.refresh_downloads();
+                }
             }
         }
 
@@ -3603,5 +3740,53 @@ mod tests {
         ctx.frame(&mut target, &mut app);
         let snap = target.snapshot();
         save_snapshot_png(snap, &out_dir.join("login_modal_light.png"));
+    }
+
+    /// #9：DownloadsLoaded 摘要去抖——数据未变不递增缓存版本，变化才递增
+    #[test]
+    fn downloads_loaded_bumps_version_only_on_change() {
+        let mk_msg = |cloud: Vec<DownloadTask>, normal: Vec<NormalTask>| AppMsg::DownloadsLoaded {
+            cloud,
+            normal,
+            merge_percent: 0,
+            aria2: Aria2StatusInfo::default(),
+            batches: Vec::new(),
+        };
+        let cloud = vec![DownloadTask {
+            task_id: 1,
+            file_name: "a".into(),
+            status: 1,
+            total: 100,
+            downloaded: 10,
+            speed: 5,
+            ..Default::default()
+        }];
+        let normal = vec![NormalTask {
+            id: 7,
+            engine: "aria2".into(),
+            url: "ftp://x".into(),
+            name: "n".into(),
+            status: "active".into(),
+            size: 50,
+            downloaded: 5,
+            speed: 2,
+            ..Default::default()
+        }];
+        let mut app = YunxApp::base_empty();
+        app.handle_msg(mk_msg(cloud.clone(), normal.clone()));
+        assert_eq!(app.downloads_cache_version, 1, "首次回包必递增（摘要初值为 MAX）");
+        // 相同数据再次回包：版本不变（避免静止轮询引起视图缓存重建/UI 抖动）
+        app.handle_msg(mk_msg(cloud.clone(), normal.clone()));
+        assert_eq!(app.downloads_cache_version, 1, "数据未变化不应递增缓存版本");
+        // 进度变化：递增
+        let mut cloud2 = cloud.clone();
+        cloud2[0].downloaded = 20;
+        app.handle_msg(mk_msg(cloud2, normal.clone()));
+        assert_eq!(app.downloads_cache_version, 2, "进度变化应递增缓存版本");
+        // 速度变化（UI 可见字段）：递增
+        let mut cloud3 = cloud;
+        cloud3[0].speed = 0;
+        app.handle_msg(mk_msg(cloud3, normal));
+        assert_eq!(app.downloads_cache_version, 3, "速度变化应递增缓存版本");
     }
 }

@@ -7,7 +7,7 @@ use crate::bus::{AppMsg, ToastKind};
 use crate::theme::{card_style, empty_state, fmt_bytes, fmt_ts, page_header, platform_display};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum InputRoute {
+pub(crate) enum InputRoute {
     Empty,
     Share,
     Video,
@@ -17,9 +17,41 @@ enum InputRoute {
     Plugin(String),
 }
 
+/// #10：解析输入识别缓存——键=(输入文本, 插件列表版本)，未变则复用上次
+/// detect_route 结果（免每帧 to_ascii_lowercase + 插件 glob 匹配 + 域名探测）
+#[derive(Default)]
+pub(crate) struct RouteCache {
+    built: bool,
+    key: (String, u64),
+    pub(crate) route: Option<InputRoute>,
+    /// 测试观测：缓存重建（重识别）次数
+    pub(crate) rebuilds: u32,
+}
+
+/// #10：取当前输入识别路由（键命中则零重算）
+pub(crate) fn cached_route(app: &mut YunxApp) -> InputRoute {
+    let hit = {
+        let c = &app.resolve_route_cache;
+        c.built && c.key.0 == app.resolve_input && c.key.1 == app.plugins_version
+    };
+    if !hit {
+        let route = detect_route(app);
+        let key = (app.resolve_input.clone(), app.plugins_version);
+        let c = &mut app.resolve_route_cache;
+        c.route = Some(route);
+        c.key = key;
+        c.built = true;
+        c.rebuilds += 1;
+    }
+    app.resolve_route_cache
+        .route
+        .clone()
+        .unwrap_or(InputRoute::Empty)
+}
+
 pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
     let busy = app.busy;
-    let route = detect_route(app);
+    let route = cached_route(app);
 
     page_header(
         ui,
@@ -233,7 +265,9 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                 if app.share_files.is_empty() {
                     empty_state(ui, IconName::Folder, "目录为空", "当前分享目录下没有文件");
                 } else {
-                    let files = app.share_files.clone();
+                    // #10：表格借用原列表整帧渲染（帧末归还），免每帧全量克隆 share_files；
+                    // 借出后的 files 是本地值，表格闭包内可自由 &mut app
+                    let files = std::mem::take(&mut app.share_files);
                     let cols = [
                         TableColumn::new("选").w(44),
                         TableColumn::new("文件名").w_fill(),
@@ -316,6 +350,8 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                                 });
                             });
                         });
+                    // #10：归还整帧借出的分享文件列表
+                    app.share_files = files;
                     if let Some(dir) = enter_dir {
                         app.open_share_subdir(dir);
                     }
@@ -734,4 +770,37 @@ fn detect_route(app: &YunxApp) -> InputRoute {
         return InputRoute::HttpDirect;
     }
     InputRoute::Empty
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #10：同输入两次识别零重算
+    #[test]
+    fn same_input_reuses_route_cache_without_rebuild() {
+        let mut app = YunxApp::base_empty();
+        app.resolve_input = "magnet:?xt=urn:btih:abc".into();
+        assert_eq!(cached_route(&mut app), InputRoute::P2pOrDirect);
+        assert_eq!(app.resolve_route_cache.rebuilds, 1);
+        // 同输入第二次：零重算
+        assert_eq!(cached_route(&mut app), InputRoute::P2pOrDirect);
+        assert_eq!(app.resolve_route_cache.rebuilds, 1, "输入与插件列表未变不应重识别");
+    }
+
+    /// #10：输入文本 / 插件列表版本变化后重识别
+    #[test]
+    fn input_or_plugins_change_triggers_rebuild() {
+        let mut app = YunxApp::base_empty();
+        app.resolve_input = "https://pan.quark.cn/s/abc".into();
+        assert_eq!(cached_route(&mut app), InputRoute::Share);
+        // 输入变化 → 重识别
+        app.resolve_input = "https://github.com/o/r/releases".into();
+        assert_eq!(cached_route(&mut app), InputRoute::Github);
+        assert_eq!(app.resolve_route_cache.rebuilds, 2, "输入变化后应重识别");
+        // 插件列表版本变化（模拟 PluginsLoaded）→ 重识别
+        app.plugins_version += 1;
+        assert_eq!(cached_route(&mut app), InputRoute::Github);
+        assert_eq!(app.resolve_route_cache.rebuilds, 3, "插件列表版本变化后应重识别");
+    }
 }

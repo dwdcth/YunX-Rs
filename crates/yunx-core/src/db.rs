@@ -336,7 +336,11 @@ fn open_connection(path: &str) -> CipherResult<Connection> {
         "PRAGMA journal_mode=WAL;
          PRAGMA busy_timeout=5000;
          PRAGMA synchronous=NORMAL;
-         PRAGMA wal_autocheckpoint=1;",
+         -- ★ wal_autocheckpoint=1 会每写 1 个 4KB 页就全量 checkpoint（写放大数倍）；
+         --   1000 页（~4MB）才触发一次，StorageMigrator 拷贝前另有显式 TRUNCATE 兜底
+         PRAGMA wal_autocheckpoint=1000;
+         PRAGMA temp_store=MEMORY;
+         PRAGMA cache_size=-16000;",
     )
     .map_err(|e| format!("设置 PRAGMA 失败: {e}"))?;
     for sql in DDL {
@@ -1657,6 +1661,31 @@ mod db_tests {
         db.task_mark_interrupted_as_paused().unwrap();
         assert_eq!(db.task_get(id).unwrap().unwrap().status, 3);
         assert_eq!(db.task_get(pending_id).unwrap().unwrap().status, 2);
+    }
+
+    #[test]
+    fn connection_pragmas_effective() {
+        // 性能 PRAGMA 落库验证：wal_autocheckpoint 必须 ≥1000（防每页全量 checkpoint 写放大）
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_at(dir.path()).unwrap();
+        let read = |key: &str| -> String {
+            db.with_conn(|c| {
+                c.query_row(&format!("PRAGMA {key}"), [], |r| r.get::<_, i64>(0))
+                    .map(|v| v.to_string())
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap()
+        };
+        assert_eq!(read("busy_timeout"), "5000");
+        let wal = read("wal_autocheckpoint");
+        assert!(
+            wal.parse::<i64>().unwrap() >= 1000,
+            "wal_autocheckpoint 应 ≥1000，实际 {wal}"
+        );
+        assert_eq!(read("temp_store"), "2", "temp_store 应为 MEMORY(2)");
+        let cache = read("cache_size").parse::<i64>().unwrap();
+        assert!(cache <= -8000, "cache_size 应为负数 KB 形式 ≥8000KB，实际 {cache}");
+        assert_eq!(read("synchronous"), "1", "synchronous 应为 NORMAL(1)");
     }
 
     #[test]

@@ -41,9 +41,31 @@ fn fs_id_path_cache() -> &'static Mutex<HashMap<String, String>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// per-key 冷启动单飞锁：同一 (cookie, 代理, SSL) 的登录+预热只执行一次，
+/// 并发批量下载的其余协程在锁上等待并直接复用结果（防登录惊群）。
+fn init_locks() -> &'static Mutex<std::collections::HashMap<ClientCacheKey, Arc<tokio::sync::Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<std::collections::HashMap<ClientCacheKey, Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 取（或建）某 key 的初始化单飞锁。
+fn init_lock_for(key: &ClientCacheKey) -> Arc<tokio::sync::Mutex<()>> {
+    let mut guard = init_locks().lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key.clone())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
 /// 清空 BaiduPCS-Rust 客户端、分享会话与路径缓存（切换账号或引擎时调用）。
+/// 初始化锁一并清空（旧 key 的等待者已持有旧锁实例，不受影响）。
 pub(crate) fn clear_caches() {
     client_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    init_locks()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
@@ -100,6 +122,18 @@ pub(crate) fn download_headers(credential: &str) -> (String, String) {
 async fn client_for_cookie(cookie: &str) -> crate::ApiResult<Arc<NetdiskClient>> {
     let (proxy, ignore_ssl, proxy_cfg) = current_proxy_config();
     let key = (cookie.to_string(), proxy, ignore_ssl);
+    if let Some(cached) = client_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(cached);
+    }
+    // ★ 冷启动单飞：同一 key 的并发调用在此串行化，拿到锁后先双检缓存，
+    //   只有第一个真正执行 login_with_cookies + perform_web_warmup，其余直接复用
+    let init_lock = init_lock_for(&key);
+    let _single_flight = init_lock.lock().await;
     if let Some(cached) = client_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -715,5 +749,44 @@ mod tests {
         assert_eq!(canonical_share_id(ShareKind::Personal, "1AbCdEf"), "AbCdEf");
         assert_eq!(canonical_share_id(ShareKind::Personal, "AbCdEf"), "AbCdEf");
         assert_eq!(canonical_share_id(ShareKind::Apaas, "xyz123"), "apaas:xyz123");
+    }
+
+    #[test]
+    fn init_lock_single_flight_semantics() {
+        // 同 key 同一把单飞锁（并发调用串行化）；异 key 各自独立；clear 后重建新锁
+        let a1 = ("cookie-a".to_string(), None, false);
+        let a2 = a1.clone();
+        let b = ("cookie-b".to_string(), None, false);
+        let l1 = init_lock_for(&a1);
+        let l2 = init_lock_for(&a2);
+        let lb = init_lock_for(&b);
+        assert!(Arc::ptr_eq(&l1, &l2), "同 key 必须复用同一把锁");
+        assert!(!Arc::ptr_eq(&l1, &lb), "异 key 必须各自独立");
+        clear_caches();
+        let l3 = init_lock_for(&a1);
+        assert!(!Arc::ptr_eq(&l1, &l3), "clear 后应重建（旧锁等待者不受影响）");
+    }
+
+    #[tokio::test]
+    async fn single_flight_lock_serializes_concurrent_holders() {
+        // 真正的互斥语义：tokio Mutex 异步等待，持有期间他人不能进入
+        let key = ("sf-cookie".to_string(), None, false);
+        let lock = init_lock_for(&key);
+        let g1 = lock.lock().await;
+        let holder = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let h2 = {
+            let lock2 = lock.clone();
+            let holder = holder.clone();
+            tokio::spawn(async move {
+                let _g = lock2.lock().await;
+                // 进入临界区：此时 g1 必然已释放（计数验证互斥）
+                holder.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(holder.load(std::sync::atomic::Ordering::SeqCst), 0, "持锁期间他人不得进入");
+        drop(g1);
+        let _ = h2.await;
+        assert_eq!(holder.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

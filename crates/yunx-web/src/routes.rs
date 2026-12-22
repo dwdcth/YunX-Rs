@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
@@ -243,40 +243,101 @@ fn is_authed_or_token(state: &AppState, headers: &HeaderMap, token: Option<&str>
 
 // ---- Static assets ----
 
-async fn asset_daisyui() -> Response {
-    (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+/// #11：内嵌静态资源的内容指纹（FNV-1a 64 位 → 引号包裹的强 ETag）。
+/// 资源为编译期内嵌、内容不可变，指纹即缓存键；二进制重编译后内容变则 ETag 变。
+fn compute_asset_etag(body: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in body.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("\"yunx-{h:016x}\"")
+}
+
+/// #11：内嵌静态资源强缓存响应——`Cache-Control: public, max-age=86400, immutable`
+/// + ETag；请求带匹配的 If-None-Match（或 `*`）时直接回 304 空体，免重复传输。
+fn serve_cached_asset(
+    body: &'static str,
+    content_type: &'static str,
+    etag_cell: &'static OnceLock<String>,
+    headers: &HeaderMap,
+) -> Response {
+    let etag = etag_cell.get_or_init(|| compute_asset_etag(body));
+    let matched = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            v.split(',').any(|tag| {
+                let t = tag.trim();
+                t == "*" || t == etag.as_str() || t.strip_prefix("W/") == Some(etag.as_str())
+            })
+        })
+        .unwrap_or(false);
+    let mut resp = if matched {
+        (StatusCode::NOT_MODIFIED, "").into_response()
+    } else {
+        (
+            [(header::CONTENT_TYPE, content_type)],
+            body,
+        )
+            .into_response()
+    };
+    let h = resp.headers_mut();
+    if let Ok(hv) = HeaderValue::from_str(etag) {
+        h.insert(header::ETAG, hv);
+    }
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=86400, immutable"),
+    );
+    resp
+}
+
+static ETAG_DAISYUI: OnceLock<String> = OnceLock::new();
+static ETAG_APP_CSS: OnceLock<String> = OnceLock::new();
+static ETAG_HTMX: OnceLock<String> = OnceLock::new();
+static ETAG_ALPINE: OnceLock<String> = OnceLock::new();
+static ETAG_APP_JS: OnceLock<String> = OnceLock::new();
+
+async fn asset_daisyui(headers: HeaderMap) -> Response {
+    serve_cached_asset(
         ASSET_DAISYUI,
+        "text/css; charset=utf-8",
+        &ETAG_DAISYUI,
+        &headers,
     )
-        .into_response()
 }
-async fn asset_app_css() -> Response {
-    (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+async fn asset_app_css(headers: HeaderMap) -> Response {
+    serve_cached_asset(
         ASSET_APP_CSS,
+        "text/css; charset=utf-8",
+        &ETAG_APP_CSS,
+        &headers,
     )
-        .into_response()
 }
-async fn asset_htmx() -> Response {
-    (
-        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+async fn asset_htmx(headers: HeaderMap) -> Response {
+    serve_cached_asset(
         ASSET_HTMX,
+        "application/javascript; charset=utf-8",
+        &ETAG_HTMX,
+        &headers,
     )
-        .into_response()
 }
-async fn asset_alpine() -> Response {
-    (
-        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+async fn asset_alpine(headers: HeaderMap) -> Response {
+    serve_cached_asset(
         ASSET_ALPINE,
+        "application/javascript; charset=utf-8",
+        &ETAG_ALPINE,
+        &headers,
     )
-        .into_response()
 }
-async fn asset_app_js() -> Response {
-    (
-        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+async fn asset_app_js(headers: HeaderMap) -> Response {
+    serve_cached_asset(
         ASSET_APP_JS,
+        "application/javascript; charset=utf-8",
+        &ETAG_APP_JS,
+        &headers,
     )
-        .into_response()
 }
 
 // ---- Health & Auth ----
