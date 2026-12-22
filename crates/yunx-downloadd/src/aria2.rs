@@ -117,6 +117,7 @@ impl Aria2 {
     }
 
     pub fn find_binary(&self) -> (String, bool) {
+        let exe = aria2_exe_name();
         // 1. Explicit KV setting `settings.aria2Path`
         if let Some(ref kv) = self.kv_get
             && let Some(p) = kv("settings.aria2Path")
@@ -132,28 +133,32 @@ impl Aria2 {
         {
             return (p, true);
         }
-        // 3. PATH `aria2-next`
+        // 3. Bundled sibling `aria2-next` next to `yunx` / `yunx-web` executable
+        if let Some(p) = find_bundled_next_to_exe() {
+            return (p.to_string_lossy().into_owned(), true);
+        }
+        // 4. PATH `aria2-next`
         if let Some(p) = find_in_path("aria2-next") {
             return (p, true);
         }
-        // 4. Shared tools dir
+        // 5. Shared tools dir
         if let Some(home) = std::env::var_os("HOME") {
             let p = PathBuf::from(home)
                 .join(".local")
                 .join("share")
                 .join("yunx-desktop")
                 .join("tools")
-                .join("aria2-next");
+                .join(exe);
             if p.is_file() {
                 return (p.to_string_lossy().into_owned(), true);
             }
         }
-        // 5. Data dir tools
-        let p = self.data_dir.join("tools").join("aria2-next");
+        // 6. Data dir tools
+        let p = self.data_dir.join("tools").join(exe);
         if p.is_file() {
             return (p.to_string_lossy().into_owned(), true);
         }
-        // 6. Fallback hint: `aria2c` in PATH
+        // 7. Fallback hint: `aria2c` in PATH
         if let Some(p) = find_in_path("aria2c") {
             return (p, true);
         }
@@ -224,6 +229,12 @@ impl Aria2 {
                 .map_err(|e| format!("克隆 aria2 日志句柄失败: {e}"))?;
 
             let mut cmd = Command::new(&bin);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
             cmd.arg("--enable-rpc")
                 .arg(format!("--rpc-listen-port={port}"))
                 .arg("--rpc-listen-all=false")
@@ -555,6 +566,45 @@ impl Aria2 {
     }
 }
 
+fn aria2_exe_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "aria2-next.exe"
+    } else {
+        "aria2-next"
+    }
+}
+
+fn find_bundled_in_dir(dir: &Path) -> Option<PathBuf> {
+    let exe = aria2_exe_name();
+    for cand in [
+        dir.join(exe),
+        dir.join("bin").join(exe),
+        dir.join("tools").join(exe),
+    ] {
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn find_bundled_next_to_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    if let Some(dir) = exe.parent()
+        && let Some(found) = find_bundled_in_dir(dir)
+    {
+        return Some(found);
+    }
+    if let Ok(canon) = std::fs::canonicalize(&exe)
+        && canon != exe
+        && let Some(dir) = canon.parent()
+        && let Some(found) = find_bundled_in_dir(dir)
+    {
+        return Some(found);
+    }
+    None
+}
+
 fn find_in_path(name: &str) -> Option<String> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
@@ -580,4 +630,25 @@ fn pick_free_port(lo: u16, hi: u16) -> Result<u16, String> {
         }
     }
     Err(format!("端口 {lo}-{hi} 均被占用"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_binary_discovery_checks_sibling_and_subdirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(find_bundled_in_dir(tmp.path()).is_none());
+
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let nested = bin_dir.join(aria2_exe_name());
+        std::fs::write(&nested, b"stub").unwrap();
+        assert_eq!(find_bundled_in_dir(tmp.path()).as_deref(), Some(nested.as_path()));
+
+        let direct = tmp.path().join(aria2_exe_name());
+        std::fs::write(&direct, b"stub").unwrap();
+        assert_eq!(find_bundled_in_dir(tmp.path()).as_deref(), Some(direct.as_path()));
+    }
 }

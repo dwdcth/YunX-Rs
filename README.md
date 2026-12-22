@@ -28,8 +28,8 @@
 
 ### 4. 为什么普通下载采用 `aria2-next` + Rust 原生协议补全？
 - `aria2-next` 精简掉了 FTP/FTPS、Metalink 3 等老旧协议，而直接提示不支持会破坏用户体验。
-- 在 `crates/yunx-downloadd` 中做到**对用户完全透明的混合调度**：
-  - `http(s)://`、BT、磁力、`ed2k://`、`sftp://`、Metalink 走 `aria2-next` / `aria2c` JSON-RPC（自动把 Metalink 3 转为 Metalink 4）；
+- 在 `crates/yunx-downloadd` 中做到**对用户完全透明的混合调度**，并在全部 6 平台发布包中**开箱内置 `aria2-next v3.1.5`**（自动优先发现同级内置二进制，免手动安装配置）：
+  - `http(s)://`、BT、磁力、`ed2k://`、`sftp://`、Metalink 走内置 `aria2-next` JSON-RPC（自动把 Metalink 3 转为 Metalink 4；前 5 平台采用官方 `v3.1.5` 发布版，龙芯 LoongArch64 由本地 Zig 0.17 交叉编译，`GLIBC ≤ 2.36` 且零 `libstdc++` 依赖）；
   - `ftp://` 与 `ftps://`（自动识别显式 `AUTH TLS` 与隐式 TLS）直接在 Rust 侧用 `suppaftp` + `rustls` 下载，支持 `REST` 断点续传、限速与忽略证书错误选项；
   - `thunder://` / `flashget://` / `qqdl://` 迅雷/快车/旋风加密链接自动解码后投递。
 
@@ -80,9 +80,9 @@
 ## 快速使用
 
 ### 1. 直接下载预编译包
-前往 [Releases](https://github.com/dwdcth/YunX-Rs/releases) 下载对应平台压缩包（每个压缩包均含 `yunx`、`yunx-web`、`yunx-cli`），或单独下载 `yunx-cli-*`：
-- **桌面客户端**：直接运行 `./yunx`（Windows 双击 `yunx.exe`）。
-  - macOS 若首次运行提示无法验证/已损坏，请在解压目录执行：`xattr -dr com.apple.quarantine .`
+前往 [Releases](https://github.com/dwdcth/YunX-Rs/releases) 下载对应平台安装包（Linux 为 `.tar.gz`、Windows 为 `.zip`、macOS 为 `.dmg`；均已内置 `yunx`、`yunx-web`、`yunx-cli` 与 `aria2-next v3.1.5`，开箱即用），或单独下载 `yunx-cli-*`：
+- **桌面客户端**：Linux 运行 `./yunx`，Windows 双击 `yunx.exe`，macOS 打开 `.dmg` 将 `YunX.app` 拖入 `Applications`。
+  - macOS 若首次运行提示无法验证/已损坏，请在终端执行：`xattr -dr com.apple.quarantine /Applications/YunX.app`
 - **Wayland 桌面集成（Linux 可选）**：压缩包内 `share/` 提供 `.desktop` 与图标：
   ```bash
   mkdir -p ~/.local/share/applications ~/.local/share/icons/hicolor/128x128/apps
