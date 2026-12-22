@@ -118,13 +118,16 @@ impl Aria2 {
 
     pub fn find_binary(&self) -> (String, bool) {
         let exe = aria2_exe_name();
-        // 1. Explicit KV setting `settings.aria2Path`
-        if let Some(ref kv) = self.kv_get
-            && let Some(p) = kv("settings.aria2Path")
-            && !p.is_empty()
-            && Path::new(&p).is_file()
-        {
-            return (p, true);
+        // 1. Explicit KV setting `settings.aria2Path` (with legacy `aria2.binPath` fallback)
+        if let Some(ref kv) = self.kv_get {
+            for key in ["settings.aria2Path", "aria2.binPath"] {
+                if let Some(p) = kv(key)
+                    && !p.is_empty()
+                    && Path::new(&p).is_file()
+                {
+                    return (p, true);
+                }
+            }
         }
         // 2. Environment variable
         if let Ok(p) = std::env::var("YUNX_ARIA2_BIN")

@@ -325,12 +325,25 @@ pub fn set_ffmpeg(core: &CoreClient, path: &str) -> Result<Value, String> {
 pub fn host_status(core: &CoreClient) -> Value {
     let sys = resolve_system_proxy();
     let ffmpeg = core.kv_get("settings.ffmpegPath").unwrap_or_default();
+    let ffmpeg_auto_path = ffmpeg_auto();
+    let ffmpeg_detected = if !ffmpeg.trim().is_empty() && Path::new(ffmpeg.trim()).is_file() {
+        ffmpeg.trim().to_string()
+    } else if !ffmpeg_auto_path.is_empty() && Path::new(&ffmpeg_auto_path).is_file() {
+        ffmpeg_auto_path.clone()
+    } else {
+        yunx_core::download::ffmpeg_muxer::locate_ffmpeg()
+            .filter(|p| p.is_file())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
     let browser = yunx_cdp::find_chromium(core.kv_get("settings.browserPath").as_deref());
     json!({
         "systemProxyHost": sys.as_ref().map(|s| s.0.as_str()).unwrap_or(""),
         "systemProxyPort": sys.as_ref().map(|s| s.1).unwrap_or(0),
         "ffmpegPath": ffmpeg,
-        "ffmpegAuto": ffmpeg_auto(),
+        "ffmpegAuto": ffmpeg_auto_path,
+        "ffmpegDetected": ffmpeg_detected,
+        "ffmpegFound": !ffmpeg_detected.is_empty(),
         "ffplayAuto": ffplay_auto(),
         "browserPath": browser.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
         "machineIdAvailable": !machine_id().is_empty(),

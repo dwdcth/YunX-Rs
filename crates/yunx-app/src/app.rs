@@ -174,7 +174,9 @@ pub struct YunxApp {
 
     // Settings draft state
     pub aria2_path_draft: String,
+    pub aria2_path_autofilled: bool,
     pub ffmpeg_path_draft: String,
+    pub ffmpeg_path_autofilled: bool,
     pub browser_path_draft: String,
     pub migrate_target_dir: String,
     pub auth_backup_path: String,
@@ -323,7 +325,9 @@ impl YunxApp {
             bm_new_pwd: String::new(),
             bm_new_cat: String::new(),
             aria2_path_draft: String::new(),
+            aria2_path_autofilled: false,
             ffmpeg_path_draft: String::new(),
+            ffmpeg_path_autofilled: false,
             browser_path_draft: String::new(),
             migrate_target_dir: String::new(),
             auth_backup_path: String::new(),
@@ -562,7 +566,17 @@ impl YunxApp {
                 self.sync_ignore_ssl_to_subsystems(s.ignore_ssl_cert);
                 self.settings = s;
             }
-            AppMsg::HostStatusLoaded(v) => self.host_status = v,
+            AppMsg::HostStatusLoaded(v) => {
+                self.host_status = v;
+                let detected = self.detected_ffmpeg_path();
+                if !self.ffmpeg_path_autofilled
+                    && self.ffmpeg_path_draft.is_empty()
+                    && !detected.is_empty()
+                {
+                    self.ffmpeg_path_draft = detected;
+                    self.ffmpeg_path_autofilled = true;
+                }
+            }
             AppMsg::BridgePort(p) => self.bridge_port = p,
             AppMsg::DownloadsLoaded {
                 cloud,
@@ -571,6 +585,14 @@ impl YunxApp {
                 aria2,
                 batches,
             } => {
+                if !self.aria2_path_autofilled
+                    && self.aria2_path_draft.is_empty()
+                    && aria2.found
+                    && !aria2.bin_path.is_empty()
+                {
+                    self.aria2_path_draft = aria2.bin_path.clone();
+                    self.aria2_path_autofilled = true;
+                }
                 self.cloud_tasks = cloud;
                 self.normal_tasks = normal;
                 self.merge_percent = merge_percent;
@@ -1174,14 +1196,83 @@ impl YunxApp {
         self.load_host_status();
     }
 
-    pub fn apply_ffmpeg_path(&self, path: &str) {
+    pub fn detected_ffmpeg_path(&self) -> String {
+        for key in ["ffmpegDetected", "ffmpegPath", "ffmpegAuto"] {
+            if let Some(p) = self.host_status.get(key).and_then(|v| v.as_str()) {
+                let p = p.trim();
+                if !p.is_empty() {
+                    return p.to_string();
+                }
+            }
+        }
+        String::new()
+    }
+
+    pub fn save_aria2_path(&mut self, path: &str) {
+        let trimmed = path.trim().to_string();
+        if trimmed.is_empty() {
+            self.aria2_path_autofilled = false;
+        } else {
+            self.aria2_path_autofilled = true;
+        }
         if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
-            let p = path.to_string();
+            let nd = self.normal_dl.clone();
+            b.spawn(move |b| {
+                let res = c.kv_put("settings.aria2Path", &trimmed);
+                let _ = c.kv_put("aria2.binPath", "");
+                match res {
+                    Ok(()) => {
+                        if let Some(nd) = nd {
+                            let (cloud, merge_percent) = c
+                                .download_list()
+                                .map(|r| (r.tasks, r.stats.merge_percent))
+                                .unwrap_or_default();
+                            let batches = c.batch_list().unwrap_or_default();
+                            let normal = nd.list().unwrap_or_default();
+                            let aria2 = nd.aria2_status();
+                            b.send(AppMsg::DownloadsLoaded {
+                                cloud,
+                                normal,
+                                merge_percent,
+                                aria2,
+                                batches,
+                            });
+                        }
+                        b.send(AppMsg::Toast {
+                            text: if trimmed.is_empty() {
+                                "已恢复自动查找 aria2".into()
+                            } else {
+                                "aria2 路径已保存".into()
+                            },
+                            kind: ToastKind::Success,
+                        });
+                    }
+                    Err(e) => b.send(AppMsg::Toast {
+                        text: format!("保存 aria2 路径失败：{e}"),
+                        kind: ToastKind::Error,
+                    }),
+                }
+            });
+        }
+    }
+
+    pub fn apply_ffmpeg_path(&mut self, path: &str) {
+        let p = path.trim().to_string();
+        if p.is_empty() {
+            self.ffmpeg_path_autofilled = false;
+        } else {
+            self.ffmpeg_path_autofilled = true;
+        }
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
             b.spawn(move |b| match yunx_host::set_ffmpeg(&c, &p) {
-                Ok(_) => b.send(AppMsg::Toast {
-                    text: "ffmpeg 路径已生效".into(),
-                    kind: ToastKind::Success,
-                }),
+                Ok(_) => {
+                    let v = yunx_host::host_status(&c);
+                    b.send(AppMsg::HostStatusLoaded(v));
+                    b.send(AppMsg::Toast {
+                        text: "ffmpeg 路径已生效".into(),
+                        kind: ToastKind::Success,
+                    });
+                }
                 Err(e) => b.send(AppMsg::Toast {
                     text: format!("设置 ffmpeg 失败：{e}"),
                     kind: ToastKind::Error,

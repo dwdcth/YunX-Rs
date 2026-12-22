@@ -21,7 +21,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
     {
         let s = p.to_string_lossy().into_owned();
         app.aria2_path_draft = s.clone();
-        app.save_kv("aria2.binPath", &s);
+        app.save_aria2_path(&s);
     }
     if let Some(paths) = ui.file_dialog_result("set_ffmpeg_bin")
         && let Some(p) = paths.first()
@@ -69,8 +69,15 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
         "外观主题、下载引擎、系统浏览器 (CDP)、账号备份、插件与安全存储",
         |ui| {
             if ui.button("刷新状态").outline().icon(IconName::Refresh).clicked() {
+                if app.aria2_path_draft.trim().is_empty() {
+                    app.aria2_path_autofilled = false;
+                }
+                if app.ffmpeg_path_draft.trim().is_empty() {
+                    app.ffmpeg_path_autofilled = false;
+                }
                 app.load_settings();
                 app.load_host_status();
+                app.refresh_downloads();
                 app.load_plugins();
                 app.load_accounts();
             }
@@ -283,10 +290,17 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                     });
                 });
 
+                let aria2_ok = app.aria2_status.found && !app.aria2_status.bin_path.is_empty();
+                let ffmpeg_detected = app.detected_ffmpeg_path();
+                let ffmpeg_ok = !ffmpeg_detected.is_empty();
                 ui.container(card_style(&t)).children(|ui| {
                     ui.text("外部工具路径").font_semibold();
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.text("aria2 路径").text_sm().w(Sizing::Fixed(110.0));
+                        ui.row().w(Sizing::Fixed(156.0)).gap(6).items_center().children(|ui| {
+                            ui.text("aria2 路径").text_sm();
+                            ui.badge(if aria2_ok { "已识别" } else { "未找到" })
+                                .tone(if aria2_ok { Tone::Success } else { Tone::Warning });
+                        });
                         ui.text_input(&mut app.aria2_path_draft)
                             .placeholder("留空自动查找 aria2-next / aria2c")
                             .w_fill();
@@ -298,11 +312,15 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                         }
                         if ui.button("保存").primary().clicked() {
                             let p = app.aria2_path_draft.clone();
-                            app.save_kv("aria2.binPath", &p);
+                            app.save_aria2_path(&p);
                         }
                     });
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.text("ffmpeg 路径").text_sm().w(Sizing::Fixed(110.0));
+                        ui.row().w(Sizing::Fixed(156.0)).gap(6).items_center().children(|ui| {
+                            ui.text("ffmpeg 路径").text_sm();
+                            ui.badge(if ffmpeg_ok { "已识别" } else { "未找到" })
+                                .tone(if ffmpeg_ok { Tone::Success } else { Tone::Warning });
+                        });
                         ui.text_input(&mut app.ffmpeg_path_draft)
                             .placeholder("留空自动查找系统 ffmpeg")
                             .w_fill();
