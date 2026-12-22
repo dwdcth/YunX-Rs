@@ -1,15 +1,42 @@
-use cpui::{IconName, Sizing, Style, Ui};
+use cpui::{FileDialog, IconName, Sizing, Style, Ui};
+use yunx_downloadd::IfExists;
 
 use crate::app::{LoginTab, YunxApp};
+use crate::bus::ToastKind;
 use crate::theme::{CLOUD_PLATFORMS, VIDEO_PLATFORMS, empty_state};
 
 pub fn render_all(app: &mut YunxApp, ui: &mut Ui<'_>) {
+    // 无条件轮询本模块弹窗用到的原生文件对话框（CPUI 0.4.3 规则：每帧顶层必查，
+    // 弹窗已全局化，用户切页后结果也不丢）
+    if let Some(paths) = ui.file_dialog_result("dl_add_file")
+        && let Some(first) = paths.first()
+    {
+        // 多行批量输入：种子/金属链文件追加为新行而非覆盖
+        let s = first.to_string_lossy().into_owned();
+        if !app.normal_dl_input.contains(&s) {
+            if !app.normal_dl_input.is_empty() && !app.normal_dl_input.ends_with('\n') {
+                app.normal_dl_input.push('\n');
+            }
+            app.normal_dl_input.push_str(&s);
+        }
+    }
+    if let Some(paths) = ui.file_dialog_result("dl_add_dir")
+        && let Some(p) = paths.first()
+    {
+        app.normal_dl_dir = p.to_string_lossy().into_owned();
+    }
+
     render_login_modal(app, ui);
     render_legacy_import_modal(app, ui);
     render_bridge_hook_modal(app, ui);
     render_dir_picker_modal(app, ui);
     render_announcements_modal(app, ui);
     render_shutdown_modal(app, ui);
+    // 「新建下载」弹窗全局化：任意页面 Cmd+N / 页头按钮均可唤起（#6/#13）
+    render_add_download_modal(app, ui);
+    render_dl_conflict_modal(app, ui);
+    // #4：删除任务二次确认（仅移除记录 / 连同本地文件）
+    render_delete_task_confirm(app, ui);
 }
 
 fn render_login_modal(app: &mut YunxApp, ui: &mut Ui<'_>) {
@@ -407,6 +434,152 @@ fn render_shutdown_modal(app: &mut YunxApp, ui: &mut Ui<'_>) {
                         app.settings.shutdown_when_downloads_complete = false;
                         app.update_setting("shutdownWhenDownloadsComplete", "false");
                         ui.close_dialog("shutdown_modal");
+                    }
+                });
+            });
+    }
+}
+
+/// #6/#13：新建下载弹窗（从下载页全局化；多行批量 + 目录浏览）
+fn render_add_download_modal(app: &mut YunxApp, ui: &mut Ui<'_>) {
+    ui.dialog("add_normal_dl_modal")
+        .title("新建下载")
+        .children(|ui| {
+            ui.text("支持 HTTP/HTTPS、magnet:?、ed2k://、ftp/ftps/sftp、thunder/flashget/qqdl 及本地 .torrent/.metalink；每行一个链接，支持批量提交")
+                .text_sm()
+                .muted();
+            ui.text_input(&mut app.normal_dl_input)
+                .placeholder("粘贴下载链接（每行一个，可批量）…")
+                .multiline(4)
+                .max_rows(8)
+                .w_fill();
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                if ui.button("选文件").outline().icon(IconName::Folder).clicked() {
+                    ui.show_file_dialog(
+                        "dl_add_file",
+                        FileDialog::open_file()
+                            .title("选择 .torrent 或 .metalink 文件")
+                            .filter("种子 / Metalink", &["torrent", "metalink", "meta4"]),
+                    );
+                }
+                if ui.button("清空").ghost().clicked() {
+                    app.normal_dl_input.clear();
+                }
+            });
+            let dir_placeholder = format!(
+                "保存目录（留空使用默认 {}）",
+                app.default_save_dir()
+            );
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                ui.text_input(&mut app.normal_dl_dir)
+                    .placeholder(dir_placeholder)
+                    .w_fill();
+                if ui.button("浏览").outline().icon(IconName::Folder).clicked() {
+                    ui.show_file_dialog(
+                        "dl_add_dir",
+                        FileDialog::open_folder().title("选择保存目录"),
+                    );
+                }
+            });
+            let mut ssl = app.settings.ignore_ssl_cert;
+            if ui
+                .switch(&mut ssl, "忽略 SSL/TLS 证书错误（自签名 / 内网 HTTPS / FTPS）")
+                .changed()
+            {
+                app.set_ignore_ssl_cert(ssl);
+            }
+            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                if ui.button("取消").outline().clicked() {
+                    ui.close_dialog("add_normal_dl_modal");
+                }
+                if ui
+                    .button("提交下载")
+                    .primary()
+                    .disabled(app.normal_dl_input.trim().is_empty())
+                    .clicked()
+                {
+                    let lines: Vec<String> = app
+                        .normal_dl_input
+                        .lines()
+                        .map(|l| l.trim().to_string())
+                        .filter(|l| !l.is_empty())
+                        .collect();
+                    let dir = app.normal_dl_dir.trim().to_string();
+                    let n = app.submit_normal_batch(lines, dir);
+                    if n > 0 {
+                        app.push_toast(format!("已加入 {n} 个下载任务"), ToastKind::Success);
+                    }
+                    ui.close_dialog("add_normal_dl_modal");
+                }
+            });
+        });
+}
+
+/// 文件已存在冲突弹窗（全局化：从解析中心 / 提示条提交也可能触发）
+fn render_dl_conflict_modal(app: &mut YunxApp, ui: &mut Ui<'_>) {
+    if app.show_conflict_modal {
+        app.show_conflict_modal = false;
+        ui.open_dialog("dl_conflict_modal");
+    }
+    ui.dialog("dl_conflict_modal")
+        .title("目标文件已存在")
+        .children(|ui| {
+            ui.text("请选择处理方式").text_sm().muted();
+            if let Some(p) = app.pending_normal_conflict.clone() {
+                ui.text(&p.existing_path).text_sm().muted().mono();
+                ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                    if ui.button("跳过").outline().clicked() {
+                        app.pending_normal_conflict = None;
+                        ui.close_dialog("dl_conflict_modal");
+                    }
+                    if ui.button("自动重命名").outline().clicked() {
+                        app.submit_normal_download(
+                            p.source.clone(),
+                            p.save_dir.clone(),
+                            IfExists::Rename,
+                        );
+                        app.pending_normal_conflict = None;
+                        ui.close_dialog("dl_conflict_modal");
+                    }
+                    if ui.button("覆盖").danger().clicked() {
+                        app.submit_normal_download(p.source, p.save_dir, IfExists::Overwrite);
+                        app.pending_normal_conflict = None;
+                        ui.close_dialog("dl_conflict_modal");
+                    }
+                });
+            }
+        });
+}
+
+/// #4：删除任务二次确认——「仅移除记录」与「移除并删除本地文件（危险）」
+fn render_delete_task_confirm(app: &mut YunxApp, ui: &mut Ui<'_>) {
+    if let Some(p) = app.pending_task_delete.clone() {
+        ui.dialog("delete_task_confirm")
+            .title("删除下载任务")
+            .children(|ui| {
+                ui.text(&p.name).font_semibold().truncate();
+                if !p.save_path.is_empty() {
+                    ui.text(&p.save_path).text_sm().muted().mono().truncate();
+                } else {
+                    ui.text("（任务尚未产生本地文件路径）").text_sm().muted();
+                }
+                ui.text("请选择仅移除列表记录，或同时删除对应的本地已下载文件（不可恢复）。")
+                    .text_sm()
+                    .muted();
+                ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                    if ui.button("取消").outline().clicked() {
+                        app.pending_task_delete = None;
+                        ui.close_dialog("delete_task_confirm");
+                    }
+                    if ui.button("仅移除记录").outline().clicked() {
+                        app.remove_task(p.is_cloud, p.id, false);
+                        app.pending_task_delete = None;
+                        ui.close_dialog("delete_task_confirm");
+                    }
+                    if ui.button("移除并删除本地文件").danger().clicked() {
+                        app.remove_task(p.is_cloud, p.id, true);
+                        app.pending_task_delete = None;
+                        ui.close_dialog("delete_task_confirm");
                     }
                 });
             });

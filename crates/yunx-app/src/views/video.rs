@@ -26,13 +26,16 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
         ui.container(card_style(&t)).children(|ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.container(Style::row().w(Sizing::FILL)).children(|ui| {
-                    if ui
+                    let r = ui
                         .text_input(&mut app.video_input)
                         .placeholder("粘贴视频 / 图文链接（例如 https://www.bilibili.com/video/BV...?p=2）")
                         .clearable()
-                        .w_fill()
-                        .submitted()
-                    {
+                        .w_fill().response();
+                    if r.focused() {
+                        // Esc-隐藏到托盘防误伤：输入框聚焦时上报
+                        app.text_editing = true;
+                    }
+                    if r.submitted() {
                         app.submit_video_parse("");
                     }
                 });

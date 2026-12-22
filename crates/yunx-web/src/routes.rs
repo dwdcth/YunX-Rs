@@ -484,6 +484,7 @@ async fn build_downloads_ctx(state: &AppState, filter: &str) -> TeraCtx {
             "is_cloud": true,
             "id": c.task_id,
             "name": c.file_name,
+            "path": c.save_path.clone().unwrap_or_default(),
             "source_tag": c.platform,
             "status_group": group,
             "status_label": label,
@@ -526,7 +527,8 @@ async fn build_downloads_ctx(state: &AppState, filter: &str) -> TeraCtx {
         rows.push(json!({
             "is_cloud": false,
             "id": n.id,
-            "name": if n.name.is_empty() { n.url } else { n.name },
+            "name": if n.name.is_empty() { n.url.clone() } else { n.name.clone() },
+            "path": n.save_path.clone(),
             "source_tag": n.engine,
             "status_group": group,
             "status_label": label,
@@ -537,6 +539,16 @@ async fn build_downloads_ctx(state: &AppState, filter: &str) -> TeraCtx {
             "error": n.err,
         }));
     }
+
+    // 筛选标签真实计数（云盘 + 普通下载合并统计）
+    let count_all = rows.len();
+    let group_of = |r: &Value| r["status_group"].as_i64().unwrap_or(0);
+    let count_active = rows.iter().filter(|r| matches!(group_of(r), 1 | 2)).count();
+    let count_done = rows.iter().filter(|r| group_of(r) == 3).count();
+    let count_failed = rows.iter().filter(|r| group_of(r) == 4).count();
+
+    // 智能排序：下载中(1) → 暂停(2) → 失败(4) → 已完成(3)，同组内 ID 倒序
+    sort_download_rows(&mut rows);
 
     let filtered: Vec<Value> = rows
         .into_iter()
@@ -556,6 +568,11 @@ async fn build_downloads_ctx(state: &AppState, filter: &str) -> TeraCtx {
     ctx.insert("rows", &filtered);
     ctx.insert("active_count", &active_count);
     ctx.insert("done_count", &done_count);
+    ctx.insert("count_all", &count_all);
+    ctx.insert("count_active", &count_active);
+    ctx.insert("count_done", &count_done);
+    ctx.insert("count_failed", &count_failed);
+    ctx.insert("fail_count", &count_failed);
     ctx.insert(
         "total_speed_text",
         &if total_speed > 0 {
@@ -566,6 +583,25 @@ async fn build_downloads_ctx(state: &AppState, filter: &str) -> TeraCtx {
     );
     ctx.insert("aria2", &aria2);
     ctx
+}
+
+/// 列表排序权重：下载中(1) → 暂停(2) → 失败(4) → 已完成(3)，让失败任务排在完成之前便于处置。
+fn group_sort_rank(group: i64) -> i64 {
+    match group {
+        1 => 0,
+        2 => 1,
+        4 => 2,
+        _ => 3,
+    }
+}
+
+/// 云盘任务与普通下载任务统一混排：按 [`group_sort_rank`] 分组，同组内 ID 倒序（新任务在前）。
+fn sort_download_rows(rows: &mut [Value]) {
+    rows.sort_by_key(|r| {
+        let group = r["status_group"].as_i64().unwrap_or(0);
+        let id = r["id"].as_i64().unwrap_or(0);
+        (group_sort_rank(group), std::cmp::Reverse(id))
+    });
 }
 
 async fn page_drive(State(state): State<Arc<AppState>>) -> Response {
@@ -693,6 +729,10 @@ async fn page_settings(State(state): State<Arc<AppState>>) -> Response {
 
     let mut ctx = base_ctx(&state, "settings");
     ctx.insert("settings", &settings);
+    ctx.insert(
+        "speed_limit_mb",
+        &speed_limit_mb_text(settings.download_speed_limit),
+    );
     ctx.insert("download_dir", &safe_dir(&state, "").unwrap_or_default());
     ctx.insert("plugins", &plugins);
     ctx.insert("bookmarks", &bookmarks);
@@ -1311,10 +1351,18 @@ async fn api_downloads_add(State(state): State<Arc<AppState>>, mut mp: Multipart
         }
     }
 
-    let final_src = if let Some(p) = uploaded_path {
-        p.to_string_lossy().into_owned()
+    // 上传的种子/Metalink 文件优先独占提交；否则把多行输入按行拆分（trim、跳过空行）批量投递。
+    // thunder:// flashget:// qqdl:// 专链解码复用 submit_opts 内部的 classify_with_options，
+    // 与单条提交/解析页走同一条链路，这里无需重复处理。
+    let sources: Vec<String> = if let Some(p) = uploaded_path {
+        vec![p.to_string_lossy().into_owned()]
     } else {
-        source.trim().to_string()
+        source
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
     };
     let dir = match safe_dir(&state, &save_dir) {
         Ok(d) => d,
@@ -1323,6 +1371,16 @@ async fn api_downloads_add(State(state): State<Arc<AppState>>, mut mp: Multipart
             return render_html_toast(&state, "partials/downloads_panel.html", &ctx, &e, "error");
         }
     };
+    if sources.is_empty() {
+        let ctx = build_downloads_ctx(&state, "all").await;
+        return render_html_toast(
+            &state,
+            "partials/downloads_panel.html",
+            &ctx,
+            "请输入至少一行下载链接，或上传 .torrent / .metalink 文件",
+            "warning",
+        );
+    }
 
     // Apply inline ignore_ssl toggle immediately across runtime.
     let rt = state.runtime.clone();
@@ -1331,22 +1389,46 @@ async fn api_downloads_add(State(state): State<Arc<AppState>>, mut mp: Multipart
 
     let nd = rt.normal_dl.clone();
     let ie = IfExists::parse(&if_exists);
+    let total = sources.len();
     let res = tokio::task::spawn_blocking(move || {
-        nd.submit_opts(&final_src, &dir, yunx_downloadd::SubmitOpts { if_exists: ie })
+        let mut ok = 0usize;
+        let mut first_err = String::new();
+        for src in &sources {
+            match nd.submit_opts(src, &dir, yunx_downloadd::SubmitOpts { if_exists: ie }) {
+                Ok(_) => ok += 1,
+                Err(e) => {
+                    if first_err.is_empty() {
+                        first_err = e;
+                    }
+                }
+            }
+        }
+        (ok, first_err)
     })
     .await
-    .unwrap_or_else(|e| Err(e.to_string()));
+    .unwrap_or_else(|e| (0usize, e.to_string()));
 
     let ctx = build_downloads_ctx(&state, "all").await;
-    match res {
-        Ok(sr) => render_html_toast(
+    let (ok, first_err) = res;
+    if ok == total {
+        render_html_toast(
             &state,
             "partials/downloads_panel.html",
             &ctx,
-            &format!("已加入下载：{}", sr.name),
+            &format!("已加入 {ok} 个任务"),
             "success",
-        ),
-        Err(e) => render_html_toast(&state, "partials/downloads_panel.html", &ctx, &e, "error"),
+        )
+    } else if ok > 0 {
+        render_html_toast(
+            &state,
+            "partials/downloads_panel.html",
+            &ctx,
+            &format!("已加入 {ok} 个任务，{} 个失败", total - ok),
+            "warning",
+        )
+    } else {
+        let msg = if first_err.is_empty() { "提交下载失败".to_string() } else { first_err };
+        render_html_toast(&state, "partials/downloads_panel.html", &ctx, &msg, "error")
     }
 }
 
@@ -1405,50 +1487,95 @@ async fn api_downloads_action(
     let id: i64 = form.id.parse().unwrap_or(0);
     let rt = state.runtime.clone();
     let action = form.action.clone();
-    let _ = tokio::task::spawn_blocking(move || match action.as_str() {
-        "pause" if is_cloud => {
-            let _ = rt.core.download_pause(id);
-        }
-        "pause" => {
-            let _ = rt.normal_dl.pause(id);
-        }
-        "resume" if is_cloud => {
-            let _ = rt.core.download_resume(id);
-        }
-        "resume" => {
-            let _ = rt.normal_dl.resume(id);
-        }
-        "redownload" if is_cloud => {
-            let _ = rt.core.download_redownload(id);
-        }
-        "remove" if is_cloud => {
-            let _ = rt.core.download_remove(id, del);
-        }
-        "remove" => {
-            if del {
-                let _ = rt.normal_dl.remove_file(id);
-            } else {
-                let _ = rt.normal_dl.remove(id);
+    // 返回值：retry_failed 动作实际重试成功的任务数（其余动作恒为 0）
+    let retried = tokio::task::spawn_blocking(move || {
+        let mut retried: i64 = 0;
+        match action.as_str() {
+            "pause" if is_cloud => {
+                let _ = rt.core.download_pause(id);
             }
+            "pause" => {
+                let _ = rt.normal_dl.pause(id);
+            }
+            "resume" if is_cloud => {
+                let _ = rt.core.download_resume(id);
+            }
+            "resume" => {
+                let _ = rt.normal_dl.resume(id);
+            }
+            "redownload" if is_cloud => {
+                let _ = rt.core.download_redownload(id);
+            }
+            "remove" if is_cloud => {
+                let _ = rt.core.download_remove(id, del);
+            }
+            "remove" => {
+                if del {
+                    let _ = rt.normal_dl.remove_file(id);
+                } else {
+                    let _ = rt.normal_dl.remove(id);
+                }
+            }
+            "pause_all" => {
+                let _ = rt.core.download_pause_all();
+                rt.normal_dl.pause_all();
+            }
+            "resume_all" => {
+                let _ = rt.core.download_resume_all();
+                rt.normal_dl.resume_all();
+            }
+            "retry_failed" => {
+                // 一键重试全部失败任务：云盘走 download_resume（核心重启任务），
+                // 普通任务走 normal_dl.resume（对 error 状态内部重投 aria2/FTP）
+                if let Ok(list) = rt.core.download_list() {
+                    for t in list.tasks {
+                        if !matches!(t.status, 0 | 1 | 2 | 3)
+                            && rt.core.download_resume(t.task_id).is_ok()
+                        {
+                            retried += 1;
+                        }
+                    }
+                }
+                if let Ok(tasks) = rt.normal_dl.list() {
+                    for t in tasks {
+                        if t.status == "error" && rt.normal_dl.resume(t.id).is_ok() {
+                            retried += 1;
+                        }
+                    }
+                }
+            }
+            "clear_completed" => {
+                let _ = rt.core.download_remove_completed(del);
+                let _ = rt.normal_dl.remove_completed(del);
+            }
+            _ => {}
         }
-        "pause_all" => {
-            let _ = rt.core.download_pause_all();
-            rt.normal_dl.pause_all();
-        }
-        "resume_all" => {
-            let _ = rt.core.download_resume_all();
-            rt.normal_dl.resume_all();
-        }
-        "clear_completed" => {
-            let _ = rt.core.download_remove_completed(del);
-            let _ = rt.normal_dl.remove_completed(del);
-        }
-        _ => {}
+        retried
     })
-    .await;
+    .await
+    .unwrap_or(0);
 
     let filter = if form.filter.is_empty() { "all" } else { form.filter.as_str() };
     let ctx = build_downloads_ctx(&state, filter).await;
+    if form.action == "retry_failed" {
+        return if retried > 0 {
+            render_html_toast(
+                &state,
+                "partials/downloads_panel.html",
+                &ctx,
+                &format!("已重试 {retried} 个失败任务"),
+                "success",
+            )
+        } else {
+            render_html_toast(
+                &state,
+                "partials/downloads_panel.html",
+                &ctx,
+                "当前没有可重试的失败任务",
+                "info",
+            )
+        };
+    }
     render_html(&state, "partials/downloads_panel.html", &ctx)
 }
 
@@ -2083,12 +2210,26 @@ async fn api_accounts_backup_export(
 
 // ---- Settings & Plugins API ----
 
+/// 字节/秒 → MB/s 显示文本（去掉尾随零；0 表示不限速）。
+fn speed_limit_mb_text(bytes: i64) -> String {
+    if bytes <= 0 {
+        return "0".to_string();
+    }
+    let mb = bytes as f64 / 1048576.0;
+    format!("{mb:.2}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string()
+}
+
 #[derive(Deserialize)]
 struct SettingsForm {
     #[serde(default)]
     download_dir: String,
     #[serde(default)]
     download_threads: String,
+    #[serde(default)]
+    speed_limit: String,
     #[serde(default)]
     max_concurrent: String,
     #[serde(default)]
@@ -2129,6 +2270,14 @@ async fn api_settings_save(
         let _ = rt.core.settings_set("downloadDirUri", &dl_dir);
         if !form.download_threads.is_empty() {
             let _ = rt.core.settings_set("downloadThreads", &form.download_threads);
+        }
+        // 全局下载限速：表单单位 MB/s（0 为不限速），落库换算为字节/秒。
+        // 随后 apply_global_options 会把该值映射为 aria2 的 max-overall-download-limit，
+        // FTP 引擎也通过 settings 钩子读取同一份数值，无需改核心。
+        if !form.speed_limit.trim().is_empty() {
+            let mb: f64 = form.speed_limit.trim().parse().unwrap_or(0.0);
+            let bytes = (mb.max(0.0) * 1048576.0).round() as i64;
+            let _ = rt.core.settings_set("downloadSpeedLimit", &bytes.to_string());
         }
         if !form.max_concurrent.is_empty() {
             let _ = rt.core.settings_set("maxConcurrentDownloads", &form.max_concurrent);
@@ -2353,6 +2502,11 @@ mod tests {
         ctx.insert("filter", "all");
         ctx.insert("active_count", &1usize);
         ctx.insert("done_count", &1usize);
+        ctx.insert("count_all", &2usize);
+        ctx.insert("count_active", &1usize);
+        ctx.insert("count_done", &1usize);
+        ctx.insert("count_failed", &0usize);
+        ctx.insert("fail_count", &0usize);
         ctx.insert("total_speed_text", "1.2 MB/s");
         ctx.insert(
             "aria2",
@@ -2370,6 +2524,7 @@ mod tests {
                 "is_cloud": false,
                 "id": 1,
                 "name": "test.iso",
+                "path": "/downloads/test.iso",
                 "source_tag": "ftps",
                 "status_group": 1,
                 "status_label": "下载中",
@@ -2380,8 +2535,41 @@ mod tests {
                 "error": "",
             })],
         );
-        must_render("downloads.html", &ctx);
-        must_render("partials/downloads_panel.html", &ctx);
+        let dhtml = must_render("downloads.html", &ctx);
+        // W3：删除确认弹窗与批量输入区在页面模板中
+        assert!(dhtml.contains("del-dl-dialog"), "删除确认弹窗应存在");
+        assert!(dhtml.contains("yunxAskDelete"), "删除按钮应挂接确认逻辑");
+        let phtml = must_render("partials/downloads_panel.html", &ctx);
+        assert!(phtml.contains("yunxAskDelete"), "任务行删除按钮应挂接确认逻辑");
+        assert!(!phtml.contains("重试失败"), "无失败任务时不应出现重试失败按钮");
+
+        // 失败任务场景：重试失败按钮可见、计数徽标渲染
+        ctx.insert("count_all", &1usize);
+        ctx.insert("count_active", &0usize);
+        ctx.insert("count_done", &0usize);
+        ctx.insert("count_failed", &1usize);
+        ctx.insert("fail_count", &1usize);
+        ctx.insert(
+            "rows",
+            &vec![json!({
+                "is_cloud": false,
+                "id": 9,
+                "name": "bad.iso",
+                "path": "/downloads/bad.iso",
+                "source_tag": "aria2",
+                "status_group": 4,
+                "status_label": "失败",
+                "percent": 0,
+                "downloaded_text": "0 B",
+                "total_text": "—",
+                "speed_text": "—",
+                "error": "HTTP 404",
+            })],
+        );
+        let fhtml = must_render("partials/downloads_panel.html", &ctx);
+        assert!(fhtml.contains("重试失败"), "存在失败任务时应出现重试失败按钮");
+        assert!(fhtml.contains("retry_failed"), "重试失败按钮应指向 retry_failed 动作");
+        assert!(fhtml.contains("全部 1") || fhtml.contains("全部(1)"), "筛选标签应带真实计数");
 
         // drive.html
         let mut ctx = make_base("drive");
@@ -2490,6 +2678,7 @@ mod tests {
         // settings.html with real AppSettings, Plugin, BookmarkItem
         let mut sctx = make_base("settings");
         sctx.insert("settings", &yunx_core::AppSettings::default());
+        sctx.insert("speed_limit_mb", "0");
         sctx.insert("download_dir", "/downloads");
         sctx.insert("aria2_ok", &true);
         sctx.insert("aria2_path_val", "/usr/bin/aria2-next");
@@ -2524,6 +2713,9 @@ mod tests {
         );
         let shtml = must_render("settings.html", &sctx);
         assert!(shtml.contains("example.com") && shtml.contains("abcd"));
+        // W4：全局下载限速输入框存在且单位为 MB/s
+        assert!(shtml.contains("name=\"speed_limit\""), "限速输入框应存在");
+        assert!(shtml.contains("MB/s"), "限速输入框应标注 MB/s 单位");
 
         // partials/remote_login_status.html (all 3 states)
         for (st, msg) in [
@@ -2633,5 +2825,43 @@ mod tests {
         assert_eq!(parsed.format, CRED_EXPORT_FORMAT);
         assert_eq!(parsed.platform, "quark");
         assert!(parsed.new_account);
+    }
+
+    #[test]
+    fn download_rows_sort_active_paused_failed_then_done_desc_id() {
+        let mut rows = vec![
+            json!({"id": 1, "status_group": 3}),
+            json!({"id": 5, "status_group": 1}),
+            json!({"id": 3, "status_group": 4}),
+            json!({"id": 2, "status_group": 2}),
+            json!({"id": 7, "status_group": 1}),
+            json!({"id": 4, "status_group": 3}),
+            json!({"id": 6, "status_group": 2}),
+        ];
+        sort_download_rows(&mut rows);
+        let got: Vec<(i64, i64)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r["status_group"].as_i64().unwrap_or(0),
+                    r["id"].as_i64().unwrap_or(0),
+                )
+            })
+            .collect();
+        // 下载中(1) → 暂停(2) → 失败(4) → 已完成(3)，同组 ID 倒序
+        assert_eq!(
+            got,
+            vec![(1, 7), (1, 5), (2, 6), (2, 2), (4, 3), (3, 4), (3, 1)]
+        );
+    }
+
+    #[test]
+    fn speed_limit_mb_text_trims_trailing_zeros() {
+        assert_eq!(speed_limit_mb_text(0), "0");
+        assert_eq!(speed_limit_mb_text(-5), "0");
+        assert_eq!(speed_limit_mb_text(1048576), "1");
+        assert_eq!(speed_limit_mb_text(1572864), "1.5");
+        assert_eq!(speed_limit_mb_text(2097152), "2");
+        assert_eq!(speed_limit_mb_text(104857), "0.1");
     }
 }

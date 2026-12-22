@@ -43,6 +43,8 @@ pub enum AppMsg {
     LegacyDecided(ImportResult),
     VersionLoaded(String),
     SettingsLoaded(AppSettings),
+    /// KV 持久化的 UI 偏好（紧凑密度 / Esc 隐藏到托盘），随 load_settings 一并读回
+    UiPrefsLoaded { compact: bool, esc_hide: bool },
     DownloadsLoaded {
         cloud: Vec<DownloadTask>,
         normal: Vec<NormalTask>,

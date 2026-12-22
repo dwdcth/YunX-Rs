@@ -13,6 +13,9 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
         && let Some(p) = paths.first()
     {
         let s = p.to_string_lossy().into_owned();
+        // #1：选完目录直接同步草稿（持久 draft，不重建输入框）
+        app.download_dir_draft = s.clone();
+        app.download_dir_autofilled = true;
         app.settings.download_dir_uri = Some(s.clone());
         app.update_setting("downloadDirUri", &s);
     }
@@ -167,7 +170,11 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                             ui.text("紧凑密度").font_medium();
                             ui.text("减小列表行高和控件间距，适合大屏信息密度").text_sm().muted();
                         });
-                        ui.switch(&mut app.compact_mode, "");
+                        // #11：切换即持久化到 KV ui.compactMode，重启恢复
+                        let mut compact = app.compact_mode;
+                        if ui.switch(&mut compact, "").changed() {
+                            app.set_compact_mode(compact);
+                        }
                     });
 
                     ui.row().w_fill().justify_between().items_center().children(|ui| {
@@ -188,11 +195,23 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                         }
                     });
 
+                    // #16：按 Esc 隐藏到托盘（无弹窗且无输入聚焦时触发）
+                    let mut esc_hide = app.esc_hide_to_tray;
+                    ui.row().w_fill().justify_between().items_center().children(|ui| {
+                        ui.column().gap(2).children(|ui| {
+                            ui.text("按 Esc 隐藏到托盘").font_medium();
+                            ui.text("弹窗打开或文本输入聚焦时 Esc 优先由它们消费，不会误隐藏").text_sm().muted();
+                        });
+                        if ui.switch(&mut esc_hide, "").changed() {
+                            app.set_esc_hide(esc_hide);
+                        }
+                    });
+
                     let mut clip = app.settings.clipboard_link_detection;
                     ui.row().w_fill().justify_between().items_center().children(|ui| {
                         ui.column().gap(2).children(|ui| {
                             ui.text("自动检测剪贴板分享链接").font_medium();
-                            ui.text("复制网盘分享或磁力链接时在解析中心顶部提示").text_sm().muted();
+                            ui.text("复制网盘分享或磁力链接时在窗口顶部提示").text_sm().muted();
                         });
                         if ui.switch(&mut clip, "").changed() {
                             app.settings.clipboard_link_detection = clip;
@@ -216,12 +235,24 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
             SettingsTab::Download => {
                 ui.container(card_style(&t)).children(|ui| {
                     ui.text("下载目录与并发").font_semibold();
-                    let mut dl_dir = app.settings.download_dir_uri.clone().unwrap_or_default();
+                    // #1：输入框绑定持久草稿字段（每帧重建局部变量会导致输入被弹回）；
+                    // placeholder 直接展示留空时实际生效的默认目录
+                    let effective_default = app.default_save_dir();
+                    let dir_placeholder = if effective_default.is_empty() {
+                        "留空使用系统下载目录".to_string()
+                    } else {
+                        format!("留空使用 {effective_default}")
+                    };
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         ui.text("默认保存目录").text_sm().w(Sizing::Fixed(110.0));
-                        ui.text_input(&mut dl_dir)
-                            .placeholder("留空使用 ~/Downloads")
-                            .w_fill();
+                        let r = ui
+                            .text_input(&mut app.download_dir_draft)
+                            .placeholder(dir_placeholder)
+                            .w_fill()
+                            .response();
+                        if r.focused() {
+                            app.text_editing = true;
+                        }
                         if ui.button("浏览").outline().clicked() {
                             ui.show_file_dialog(
                                 "set_dl_dir",
@@ -229,8 +260,12 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                             );
                         }
                         if ui.button("保存").primary().clicked() {
-                            app.settings.download_dir_uri = Some(dl_dir.clone());
-                            app.update_setting("downloadDirUri", &dl_dir);
+                            // 草稿非空才写回，避免误清空
+                            let d = app.download_dir_draft.trim().to_string();
+                            if !d.is_empty() {
+                                app.settings.download_dir_uri = Some(d.clone());
+                                app.update_setting("downloadDirUri", &d);
+                            }
                         }
                     });
 
@@ -294,6 +329,130 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                 });
 
                 let aria2_ok = app.aria2_status.found && !app.aria2_status.bin_path.is_empty();
+                // #8：全局限速（预设胶囊 + 自定义 MB/s，写 settings 后 aria2 即时生效）
+                ui.container(card_style(&t)).children(|ui| {
+                    ui.row().w_fill().justify_between().items_center().children(|ui| {
+                        ui.text("全局限速").font_semibold();
+                        ui.text(if app.settings.download_speed_limit > 0 {
+                            format!(
+                                "当前 {:.0} MB/s",
+                                app.settings.download_speed_limit as f64 / 1_048_576.0
+                            )
+                        } else {
+                            "未限速".to_string()
+                        })
+                        .text_sm()
+                        .muted()
+                        .mono();
+                    });
+                    ui.flow().gap(8).children(|ui| {
+                        for mb in [0f64, 2.0, 5.0, 10.0, 20.0] {
+                            let selected = if mb <= 0.0 {
+                                app.settings.download_speed_limit <= 0
+                            } else {
+                                (app.settings.download_speed_limit as f64 / 1_048_576.0 - mb).abs()
+                                    < 0.5
+                            };
+                            let label = if mb <= 0.0 {
+                                "不限速".to_string()
+                            } else {
+                                format!("{mb:.0} MB/s")
+                            };
+                            ui.key(label.clone(), |ui| {
+                                if ui
+                                    .button(label)
+                                    .outline()
+                                    .small()
+                                    .disabled(selected)
+                                    .clicked()
+                                {
+                                    app.apply_speed_limit_mb(mb);
+                                }
+                            });
+                        }
+                    });
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        let r = ui
+                            .text_input(&mut app.speed_limit_draft)
+                            .placeholder("自定义限速（MB/s，0 或留空 = 不限速）")
+                            .w_fill()
+                            .response();
+                        if r.focused() {
+                            app.text_editing = true;
+                        }
+                        if ui.button("应用").primary().small().clicked() {
+                            let d = app.speed_limit_draft.trim().to_string();
+                            if d.is_empty() {
+                                app.apply_speed_limit_mb(0.0);
+                            } else {
+                                match d.parse::<f64>() {
+                                    Ok(mb) if mb >= 0.0 => app.apply_speed_limit_mb(mb),
+                                    _ => app.push_toast("限速值无效，请输入数字（MB/s）", ToastKind::Warning),
+                                }
+                            }
+                        }
+                    });
+                    ui.text("写入 downloadSpeedLimit 并对 aria2-next 与云盘引擎即时生效（字节/秒）。")
+                        .text_size(12)
+                        .muted();
+
+                    // #8：高级引擎选项（默认折叠保持清爽）
+                    ui.collapsible("高级引擎选项").children(|ui| {
+                        let mut ma = app.settings.multi_account_download;
+                        if ui
+                            .switch(&mut ma, "多账号下载（同平台多账号并发分块）")
+                            .changed()
+                        {
+                            app.settings.multi_account_download = ma;
+                            app.update_setting(
+                                "multiAccountDownload",
+                                if ma { "true" } else { "false" },
+                            );
+                            if !ma {
+                                // 核心侧 settings_set 已联动关闭多源，UI 如实同步
+                                app.settings.multi_source_download = false;
+                            }
+                        }
+                        let mut ms = app.settings.multi_source_download;
+                        if ui
+                            .switch(&mut ms, "多源分片下载（跨平台/跨账号拼速，依赖多账号）")
+                            .disabled(!app.settings.multi_account_download)
+                            .changed()
+                        {
+                            app.settings.multi_source_download = ms;
+                            app.update_setting(
+                                "multiSourceDownload",
+                                if ms { "true" } else { "false" },
+                            );
+                        }
+                        // 实验性直写（核心 settings_set 已开通 directWrite* 键，落库即生效）
+                        let mut dws = app.settings.direct_write_single_thread;
+                        if ui
+                            .switch(&mut dws, "单线程直写（实验性：边下边写目标文件）")
+                            .changed()
+                        {
+                            app.settings.direct_write_single_thread = dws;
+                            app.update_setting(
+                                "directWriteSingleThread",
+                                if dws { "true" } else { "false" },
+                            );
+                        }
+                        let mut dwm = app.settings.direct_write_multi_thread;
+                        if ui
+                            .switch(&mut dwm, "多线程直写（实验性：分片并行写入单文件）")
+                            .changed()
+                        {
+                            app.settings.direct_write_multi_thread = dwm;
+                            app.update_setting(
+                                "directWriteMultiThread",
+                                if dwm { "true" } else { "false" },
+                            );
+                        }
+                        ui.text("关闭多账号时核心会自动关闭多源分片（后者依赖前者）。直写为实验性：服务器不支持 Range 时引擎会自动回退缓存分片模式。")
+                            .text_size(12)
+                            .muted();
+                    });
+                });
                 let ffmpeg_detected = app.detected_ffmpeg_path();
                 let ffmpeg_ok = !ffmpeg_detected.is_empty();
                 ui.container(card_style(&t)).children(|ui| {
@@ -304,9 +463,14 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                             ui.badge(if aria2_ok { "已识别" } else { "未找到" })
                                 .tone(if aria2_ok { Tone::Success } else { Tone::Warning });
                         });
-                        ui.text_input(&mut app.aria2_path_draft)
+                        let r = ui
+                            .text_input(&mut app.aria2_path_draft)
                             .placeholder("留空自动查找 aria2-next / aria2c")
-                            .w_fill();
+                            .w_fill()
+                            .response();
+                        if r.focused() {
+                            app.text_editing = true;
+                        }
                         if ui.button("浏览").outline().clicked() {
                             ui.show_file_dialog(
                                 "set_aria2_bin",
@@ -324,9 +488,14 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                             ui.badge(if ffmpeg_ok { "已识别" } else { "未找到" })
                                 .tone(if ffmpeg_ok { Tone::Success } else { Tone::Warning });
                         });
-                        ui.text_input(&mut app.ffmpeg_path_draft)
+                        let r = ui
+                            .text_input(&mut app.ffmpeg_path_draft)
                             .placeholder("留空自动查找系统 ffmpeg")
-                            .w_fill();
+                            .w_fill()
+                            .response();
+                        if r.focused() {
+                            app.text_editing = true;
+                        }
                         if ui.button("浏览").outline().clicked() {
                             ui.show_file_dialog(
                                 "set_ffmpeg_bin",
@@ -347,11 +516,18 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                             app.fetch_best_trackers();
                         }
                     });
-                    ui.text_input(&mut app.settings.bt_trackers)
-                        .placeholder("每行或逗号分隔的 Tracker 地址")
-                        .multiline(4)
-                        .max_rows(6)
-                        .w_fill();
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        let r = ui
+                            .text_input(&mut app.settings.bt_trackers)
+                            .placeholder("每行或逗号分隔的 Tracker 地址")
+                            .multiline(4)
+                            .max_rows(6)
+                            .w_fill()
+                            .response();
+                        if r.focused() {
+                            app.text_editing = true;
+                        }
+                    });
                     ui.row().w_fill().justify_end().children(|ui| {
                         if ui.button("保存 Tracker").primary().small().clicked() {
                             let tr = app.settings.bt_trackers.clone();
@@ -389,9 +565,14 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                     .muted()
                     .mono();
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.text_input(&mut app.browser_path_draft)
+                        let r = ui
+                            .text_input(&mut app.browser_path_draft)
                             .placeholder("留空自动查找 chromium / google-chrome / msedge")
-                            .w_fill();
+                            .w_fill()
+                            .response();
+                        if r.focused() {
+                            app.text_editing = true;
+                        }
                         if ui.button("浏览").outline().clicked() {
                             ui.show_file_dialog(
                                 "set_browser_bin",
@@ -442,25 +623,59 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                         app.settings.proxy_mode = pmode;
                     }
                     if app.settings.proxy_mode == "manual" {
-                        let mut port_str = if app.settings.proxy_port > 0 {
-                            app.settings.proxy_port.to_string()
-                        } else {
-                            String::new()
-                        };
+                        // #2：端口绑定持久草稿，可自由删空编辑（不再每帧从数字重建）
+                        let port_invalid = !app.proxy_port_draft.trim().is_empty()
+                            && app
+                                .proxy_port_draft
+                                .trim()
+                                .parse::<i32>()
+                                .map(|p| !(1..=65535).contains(&p))
+                                .unwrap_or(true);
                         ui.row().w_fill().gap(8).children(|ui| {
-                            ui.text_input(&mut app.settings.proxy_host)
+                            let rh = ui
+                                .text_input(&mut app.settings.proxy_host)
                                 .placeholder("主机（如 127.0.0.1）")
-                                .w_fill();
+                                .w_fill()
+                                .response();
+                            if rh.focused() {
+                                app.text_editing = true;
+                            }
                             ui.container(Style::row().w(120)).children(|ui| {
-                                ui.text_input(&mut port_str).placeholder("端口").w_fill();
+                                let rp = ui
+                                    .text_input(&mut app.proxy_port_draft)
+                                    .placeholder("端口")
+                                    .w_fill()
+                                    .response();
+                                if rp.focused() {
+                                    app.text_editing = true;
+                                }
                             });
-                            if let Ok(p) = port_str.trim().parse::<i32>() {
-                                app.settings.proxy_port = p;
+                            if port_invalid {
+                                ui.badge("端口需为 1-65535").warning();
                             }
                         });
                     }
                     ui.row().w_fill().justify_end().children(|ui| {
                         if ui.button("应用代理设置").primary().small().clicked() {
+                            if app.settings.proxy_mode == "manual" {
+                                let d = app.proxy_port_draft.trim().to_string();
+                                if d.is_empty() {
+                                    app.settings.proxy_port = 0;
+                                } else {
+                                    match d.parse::<i32>() {
+                                        Ok(p) if (1..=65535).contains(&p) => {
+                                            app.settings.proxy_port = p;
+                                        }
+                                        _ => {
+                                            app.push_toast(
+                                                "代理端口需为 1–65535 之间的整数",
+                                                ToastKind::Warning,
+                                            );
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
                             app.apply_proxy_settings();
                         }
                     });
@@ -508,24 +723,39 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                     ui.row().w_fill().gap(8).children(|ui| {
                         ui.column().gap(2).w(Sizing::FILL).children(|ui| {
                             ui.text("监听地址").text_size(12).muted();
-                            ui.text_input(&mut app.web_bind_draft)
+                            let r = ui
+                                .text_input(&mut app.web_bind_draft)
                                 .placeholder("127.0.0.1:8787 或 0.0.0.0:8787")
-                                .w_fill();
+                                .w_fill()
+                                .response();
+                            if r.focused() {
+                                app.text_editing = true;
+                            }
                         });
                         ui.column().gap(2).w(Sizing::FILL).children(|ui| {
                             ui.text("访问密码（非回环监听留空自动生成）").text_size(12).muted();
-                            ui.text_input(&mut app.web_password_draft)
+                            let r = ui
+                                .text_input(&mut app.web_password_draft)
                                 .placeholder("留空则回环免密 / 公网自动生成")
                                 .password()
-                                .w_fill();
+                                .w_fill()
+                                .response();
+                            if r.focused() {
+                                app.text_editing = true;
+                            }
                         });
                     });
 
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         ui.text("下载根目录限制").text_sm().w(Sizing::Fixed(110.0));
-                        ui.text_input(&mut app.web_download_root_draft)
+                        let r = ui
+                            .text_input(&mut app.web_download_root_draft)
                             .placeholder("可选：限制远程只能写入此目录内（防越权）")
-                            .w_fill();
+                            .w_fill()
+                            .response();
+                        if r.focused() {
+                            app.text_editing = true;
+                        }
                         if ui.button("浏览").outline().clicked() {
                             ui.show_file_dialog(
                                 "set_web_root",
@@ -642,9 +872,14 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                 ui.container(card_style(&t)).children(|ui| {
                     ui.text("加密凭证备份与导入").font_semibold();
                     ui.row().w_fill().gap(8).children(|ui| {
-                        ui.text_input(&mut app.auth_backup_path)
+                        let r = ui
+                            .text_input(&mut app.auth_backup_path)
                             .placeholder("备份文件路径")
-                            .w_fill();
+                            .w_fill()
+                            .response();
+                        if r.focused() {
+                            app.text_editing = true;
+                        }
                         if ui.button("导出位置").outline().clicked() {
                             ui.show_file_dialog(
                                 "set_auth_export",
@@ -661,10 +896,15 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                         }
                     });
                     ui.row().w_fill().gap(8).children(|ui| {
-                        ui.text_input(&mut app.auth_backup_pwd)
+                        let r = ui
+                            .text_input(&mut app.auth_backup_pwd)
                             .placeholder("备份加密口令")
                             .password()
-                            .w_fill();
+                            .w_fill()
+                            .response();
+                        if r.focused() {
+                            app.text_editing = true;
+                        }
                         if ui.button("导出凭证").primary().clicked() {
                             app.export_auth_backup();
                         }
@@ -695,9 +935,14 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                     });
 
                     ui.row().w_fill().gap(8).children(|ui| {
-                        ui.text_input(&mut app.plugin_url_draft)
+                        let r = ui
+                            .text_input(&mut app.plugin_url_draft)
                             .placeholder("输入远程 .user.js 插件 URL 安装…")
-                            .w_fill();
+                            .w_fill()
+                            .response();
+                        if r.focused() {
+                            app.text_editing = true;
+                        }
                         if ui
                             .button("远程安装")
                             .primary()
@@ -764,9 +1009,14 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                     .muted()
                     .mono();
                     ui.row().w_fill().gap(8).children(|ui| {
-                        ui.text_input(&mut app.migrate_target_dir)
+                        let r = ui
+                            .text_input(&mut app.migrate_target_dir)
                             .placeholder("选择目标迁移目录…")
-                            .w_fill();
+                            .w_fill()
+                            .response();
+                        if r.focused() {
+                            app.text_editing = true;
+                        }
                         if ui.button("浏览").outline().clicked() {
                             ui.show_file_dialog(
                                 "set_migrate_dir",
@@ -781,13 +1031,19 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
 
                 ui.container(card_style(&t)).children(|ui| {
                     ui.text("凭证加密等级").font_semibold();
+                    // #3：三档合法等级（核心仅认 loose/normal/strict/strictest，
+                    // 原 UI 的 "machine" 属非法值必然报错）
                     let mut lvl = app.settings.db_encryption_level.clone();
                     if ui.segmented(&mut lvl).children(|g| {
                         g.item("loose".to_string(), "宽松（默认）");
-                        g.item("machine".to_string(), "机器绑定");
+                        g.item("normal".to_string(), "标准（机器绑定）");
+                        g.item("strict".to_string(), "严格（最强）");
                     }) {
                         app.settings.db_encryption_level = lvl;
                     }
+                    ui.text("标准及以上等级与机器指纹绑定：换机迁移前请先在「账号与备份」导出 .yunx 加密备份，否则新设备将无法解密凭证。")
+                        .text_size(12)
+                        .muted();
                     ui.row().w_fill().justify_between().items_center().children(|ui| {
                         ui.text(format!(
                             "当前生效等级：{}",

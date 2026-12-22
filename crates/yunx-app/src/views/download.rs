@@ -1,11 +1,10 @@
-use cpui::{Color, FileDialog, IconName, Sizing, Style, Tone, Ui};
-use yunx_downloadd::IfExists;
+use cpui::{Color, IconName, Sizing, Style, Tone, Ui};
 
-use crate::app::{DownloadFilter, YunxApp};
+use crate::app::{DownloadFilter, PendingTaskDelete, YunxApp};
 use crate::bus::ToastKind;
 use crate::theme::{
     card_style, empty_state, fmt_bytes, fmt_remain, fmt_speed, page_header, platform_display,
-    stat_card,
+    stat_card, CLOUD_PLATFORMS,
 };
 
 #[derive(Clone)]
@@ -13,6 +12,8 @@ struct MergedRow {
     is_cloud: bool,
     id: i64,
     name: String,
+    /// 云盘任务的平台 key（失败引导「去登录账号」用；普通任务为引擎名）
+    platform: String,
     source_tag: String,
     status_group: u8, // 1=active, 2=paused, 3=done, 4=failed
     status_label: String,
@@ -24,14 +25,17 @@ struct MergedRow {
     error: String,
 }
 
-pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
-    // Poll native file dialog unconditionally every frame
-    if let Some(paths) = ui.file_dialog_result("dl_add_file")
-        && let Some(first) = paths.first()
-    {
-        app.normal_dl_input = first.to_string_lossy().into_owned();
+/// #7：分组排序权重——下载中 → 暂停 → 失败 → 已完成（完成沉底）
+fn group_order(g: u8) -> u8 {
+    match g {
+        1 => 0,
+        2 => 1,
+        4 => 2,
+        _ => 3,
     }
+}
 
+pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
     let (active_count, done_count, fail_count, total_speed) = app.download_kpis();
     let aria2_ok = app.aria2_status.found;
 
@@ -41,8 +45,8 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
         "统一调度云盘分块下载、aria2-next (HTTP/BT/磁力/Metalink) 与 FTP 任务",
         |ui| {
             if ui.button("新建下载").primary().icon(IconName::Plus).clicked() {
-                app.normal_dl_input.clear();
-                app.normal_dl_dir = app.default_save_dir();
+                // 弹窗本体在 views/modals.rs 全局声明（任意页面 Cmd+N 亦可唤起）
+                app.prepare_add_download();
                 ui.open_dialog("add_normal_dl_modal");
             }
             if ui.button("全部暂停").outline().icon(IconName::Pause).clicked() {
@@ -50,6 +54,15 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
             }
             if ui.button("全部开始").outline().icon(IconName::Play).clicked() {
                 app.resume_all_downloads();
+            }
+            if fail_count > 0
+                && ui
+                    .button(format!("重试失败 ({fail_count})"))
+                    .outline()
+                    .icon(IconName::Refresh)
+                    .clicked()
+            {
+                app.retry_failed_downloads();
             }
             if ui.button("清理已完成").ghost().icon(IconName::Trash).clicked() {
                 ui.open_dialog("clear_completed_dialog");
@@ -87,6 +100,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
             is_cloud: true,
             id: c.task_id,
             name: c.file_name.clone(),
+            platform: c.platform.to_lowercase(),
             source_tag: platform_display(&c.platform).to_string(),
             status_group: group,
             status_label: label,
@@ -121,6 +135,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
             } else {
                 n.name.clone()
             },
+            platform: n.engine.to_lowercase(),
             source_tag: if n.engine.is_empty() {
                 "普通".to_string()
             } else {
@@ -141,6 +156,24 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
         });
     }
 
+    // #7：智能排序（下载中 → 暂停 → 失败 → 已完成，同组内 ID 倒序），云盘与普通任务统一生效
+    rows.sort_by(|a, b| {
+        group_order(a.status_group)
+            .cmp(&group_order(b.status_group))
+            .then(b.id.cmp(&a.id))
+    });
+
+    // #7：筛选角标真实计数（与筛选谓词一致：「下载中」含等待/暂停恢复前的活动态）
+    let cnt_all = rows.len();
+    let cnt_active = rows
+        .iter()
+        .filter(|r| matches!(r.status_group, 1 | 2))
+        .count();
+    let cnt_done = rows.iter().filter(|r| r.status_group == 3).count();
+    let cnt_failed = rows.iter().filter(|r| r.status_group == 4).count();
+
+    // #7：任务名模糊搜索（两类列表共用）
+    let search = app.download_search.trim().to_lowercase();
     let filtered: Vec<MergedRow> = rows
         .into_iter()
         .filter(|r| match app.download_filter {
@@ -149,6 +182,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
             DownloadFilter::Done => r.status_group == 3,
             DownloadFilter::Failed => r.status_group == 4,
         })
+        .filter(|r| search.is_empty() || r.name.to_lowercase().contains(&search))
         .collect();
 
     ui.scroll().w_fill().h_fill().p(24).gap(14).children(|ui| {
@@ -180,7 +214,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                 IconName::Check,
                 "已完成任务",
                 &done_count.to_string(),
-                "支持仅移除记录或连同本地文件删除",
+                "删除任务时可选择是否连同本地文件",
                 Tone::Success,
             );
             stat_card(
@@ -205,15 +239,27 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
             );
         });
 
-        // Filter & shutdown toggle bar
+        // Filter & shutdown toggle bar（#7：真实计数角标 + 任务名搜索）
         ui.row().w_fill().items_center().justify_between().children(|ui| {
             ui.segmented(&mut app.download_filter).small().children(|g| {
-                g.item(DownloadFilter::All, "全部");
-                g.item(DownloadFilter::Active, "下载中");
-                g.item(DownloadFilter::Done, "已完成");
-                g.item(DownloadFilter::Failed, "失败");
+                g.item(DownloadFilter::All, format!("全部 ({cnt_all})"));
+                g.item(DownloadFilter::Active, format!("下载中 ({cnt_active})"));
+                g.item(DownloadFilter::Done, format!("已完成 ({cnt_done})"));
+                g.item(DownloadFilter::Failed, format!("失败 ({cnt_failed})"));
             });
             ui.row().gap(10).items_center().children(|ui| {
+                ui.container(Style::row().w(190)).children(|ui| {
+                    let r = ui
+                        .text_input(&mut app.download_search)
+                        .placeholder("搜索任务名…")
+                        .small()
+                        .clearable()
+                        .w_fill()
+                        .response();
+                    if r.focused() {
+                        app.text_editing = true;
+                    }
+                });
                 let mut sw = app.settings.shutdown_when_downloads_complete;
                 if ui.switch(&mut sw, "完成后自动关机").changed() {
                     app.update_setting("shutdownWhenDownloadsComplete", if sw { "true" } else { "false" });
@@ -257,7 +303,11 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                 empty_state(
                     ui,
                     IconName::Download,
-                    "当前筛选下没有任务",
+                    if search.is_empty() {
+                        "当前筛选下没有任务"
+                    } else {
+                        "没有匹配搜索的任务"
+                    },
                     "可前往「解析中心」添加云盘/视频任务，或点击「新建下载」添加磁力、BT、FTP 任务",
                 );
             } else {
@@ -287,6 +337,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                                 .rounded(t.radius),
                         )
                         .children(|ui| {
+                            // 主行：名称 + 高频动作（#9：合并「移除/删文件」为「删除」+ 二次确认 #4）
                             ui.row().w_fill().items_center().justify_between().gap(10).children(|ui| {
                                 ui.row().gap(8).items_center().w(Sizing::FILL).children(|ui| {
                                     ui.badge(&rc.source_tag);
@@ -296,14 +347,24 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                                         .text_color(status_color);
                                 });
                                 ui.row().gap(4).items_center().children(|ui| {
-                                    if rc.status_group == 1 {
-                                        if ui.button("暂停").ghost().small().icon(IconName::Pause).clicked() {
-                                            app.pause_task(rc.is_cloud, rc.id);
+                                    match rc.status_group {
+                                        1 => {
+                                            if ui.button("暂停").ghost().small().icon(IconName::Pause).clicked() {
+                                                app.pause_task(rc.is_cloud, rc.id);
+                                            }
                                         }
-                                    } else if rc.status_group == 2 || rc.status_group == 4 {
-                                        if ui.button("继续").primary().small().icon(IconName::Play).clicked() {
-                                            app.resume_task(rc.is_cloud, rc.id);
+                                        2 => {
+                                            if ui.button("继续").primary().small().icon(IconName::Play).clicked() {
+                                                app.resume_task(rc.is_cloud, rc.id);
+                                            }
                                         }
+                                        // #7：失败任务一键重试（云盘 download_resume / 普通 resume 内置重提语义）
+                                        4 => {
+                                            if ui.button("重试").primary().small().icon(IconName::Play).clicked() {
+                                                app.resume_task(rc.is_cloud, rc.id);
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                     if rc.status_group == 3 && !rc.save_path.is_empty() {
                                         if ui.button("打开").outline().small().clicked() {
@@ -313,25 +374,14 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                                             let _ = yunx_host::open_directory(&rc.save_path);
                                         }
                                     }
-                                    if rc.is_cloud {
-                                        if ui.button("调试").ghost().small().clicked() {
-                                            app.open_debug_modal(rc.id);
-                                            ui.open_dialog("debug_modal");
-                                        }
-                                        if ui.button("链接").ghost().small().clicked() {
-                                            app.copy_task_link(rc.id);
-                                        }
-                                        if rc.status_group == 3
-                                            && ui.button("重下").ghost().small().clicked()
-                                        {
-                                            app.redownload_cloud_task(rc.id);
-                                        }
-                                    }
-                                    if ui.button("移除").ghost().small().clicked() {
-                                        app.remove_task(rc.is_cloud, rc.id, false);
-                                    }
-                                    if ui.button("删文件").danger().small().clicked() {
-                                        app.remove_task(rc.is_cloud, rc.id, true);
+                                    if ui.button("删除").danger().small().icon(IconName::Trash).clicked() {
+                                        app.pending_task_delete = Some(PendingTaskDelete {
+                                            is_cloud: rc.is_cloud,
+                                            id: rc.id,
+                                            name: rc.name.clone(),
+                                            save_path: rc.save_path.clone(),
+                                        });
+                                        ui.open_dialog("delete_task_confirm");
                                     }
                                 });
                             });
@@ -366,10 +416,101 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                                 });
                             });
 
+                            // #9：完成任务展示灰色截断保存路径
+                            if rc.status_group == 3 && !rc.save_path.is_empty() {
+                                ui.text(&rc.save_path)
+                                    .text_size(11)
+                                    .muted()
+                                    .mono()
+                                    .truncate();
+                            }
+
+                            // #10：错误行 + 复制错误 + 关键词快捷引导
                             if !rc.error.is_empty() {
-                                ui.text(format!("错误：{}", rc.error))
-                                    .text_size(12)
-                                    .text_color(danger);
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    ui.text(format!("错误：{}", rc.error))
+                                        .text_size(12)
+                                        .text_color(danger)
+                                        .truncate();
+                                    if ui.button("复制错误").ghost().small().icon(IconName::Copy).clicked() {
+                                        ui.copy_text(&rc.error);
+                                        app.push_toast("错误信息已复制", ToastKind::Success);
+                                    }
+                                });
+                                let el = rc.error.to_lowercase();
+                                let show_ssl_fix = (el.contains("ssl") || rc.error.contains("证书"))
+                                    && !app.settings.ignore_ssl_cert;
+                                let show_login_fix = el.contains("401")
+                                    || el.contains("登录")
+                                    || el.contains("cookie")
+                                    || el.contains("凭证");
+                                let show_aria2_fix = el.contains("aria2")
+                                    && (el.contains("未找到")
+                                        || el.contains("找不到")
+                                        || el.contains("not found"));
+                                if show_ssl_fix || show_login_fix || show_aria2_fix {
+                                    ui.flow().gap(8).children(|ui| {
+                                        if show_ssl_fix
+                                            && ui
+                                                .button("忽略证书错误并重试")
+                                                .outline()
+                                                .small()
+                                                .clicked()
+                                        {
+                                            app.set_ignore_ssl_cert(true);
+                                            app.resume_task(rc.is_cloud, rc.id);
+                                        }
+                                        if show_login_fix
+                                            && ui.button("去登录账号").outline().small().clicked()
+                                        {
+                                            if rc.is_cloud
+                                                && CLOUD_PLATFORMS
+                                                    .iter()
+                                                    .any(|p| p.key == rc.platform)
+                                            {
+                                                app.open_login_modal(&rc.platform, false, true);
+                                                ui.open_dialog("login_modal");
+                                            } else {
+                                                app.active_tab = crate::app::Tab::Settings;
+                                                app.settings_tab =
+                                                    crate::app::SettingsTab::Accounts;
+                                            }
+                                        }
+                                        if show_aria2_fix
+                                            && ui
+                                                .button("去设置 aria2 路径")
+                                                .outline()
+                                                .small()
+                                                .clicked()
+                                        {
+                                            app.active_tab = crate::app::Tab::Settings;
+                                            app.settings_tab = crate::app::SettingsTab::Download;
+                                        }
+                                    });
+                                }
+                            }
+
+                            // #9：次要动作下沉到独立行，不挤压文件名（调试仅在调试模式或失败时显示）
+                            if rc.is_cloud {
+                                let show_debug = app.settings.download_debug || rc.status_group == 4;
+                                if show_debug || rc.status_group == 3 {
+                                    ui.row().w_fill().gap(4).children(|ui| {
+                                        if show_debug
+                                            && ui.button("调试").ghost().small().clicked()
+                                        {
+                                            app.open_debug_modal(rc.id);
+                                            ui.open_dialog("debug_modal");
+                                        }
+                                        if ui.button("链接").ghost().small().clicked() {
+                                            app.copy_task_link(rc.id);
+                                        }
+                                        if rc.status_group == 3
+                                            && ui.button("重下").ghost().small().clicked()
+                                        {
+                                            app.redownload_cloud_task(rc.id);
+                                        }
+                                    });
+                                }
                             }
                         });
                     });
@@ -382,7 +523,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
     ui.dialog("clear_completed_dialog")
         .title("清理已完成任务")
         .children(|ui| {
-            ui.text("请选择仅移除列表记录，或同时删除对应的本地已下载文件。")
+            ui.text("请选择仅移除列表记录，或同时删除对应的本地已下载文件（不可恢复）。")
                 .text_sm()
                 .muted();
             ui.row().w_fill().justify_end().gap(8).children(|ui| {
@@ -398,88 +539,6 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                     ui.close_dialog("clear_completed_dialog");
                 }
             });
-        });
-
-    // Add normal download modal
-    ui.dialog("add_normal_dl_modal")
-        .title("新建普通下载")
-        .children(|ui| {
-            ui.text("支持 HTTP/HTTPS、magnet:?、ed2k://、ftp/ftps/sftp、thunder/flashget/qqdl 及本地 .torrent/.metalink")
-                .text_sm()
-                .muted();
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.text_input(&mut app.normal_dl_input)
-                    .placeholder("粘贴下载链接或选择本地种子文件…")
-                    .w_fill();
-                if ui.button("选文件").outline().icon(IconName::Folder).clicked() {
-                    ui.show_file_dialog(
-                        "dl_add_file",
-                        FileDialog::open_file()
-                            .title("选择 .torrent 或 .metalink 文件")
-                            .filter("种子 / Metalink", &["torrent", "metalink", "meta4"]),
-                    );
-                }
-            });
-            ui.text_input(&mut app.normal_dl_dir)
-                .placeholder("保存目录（留空使用默认下载目录）")
-                .w_fill();
-            let mut ssl = app.settings.ignore_ssl_cert;
-            if ui
-                .switch(&mut ssl, "忽略 SSL/TLS 证书错误（自签名 / 内网 HTTPS / FTPS）")
-                .changed()
-            {
-                app.set_ignore_ssl_cert(ssl);
-            }
-            ui.row().w_fill().justify_end().gap(8).children(|ui| {
-                if ui.button("取消").outline().clicked() {
-                    ui.close_dialog("add_normal_dl_modal");
-                }
-                if ui
-                    .button("提交下载")
-                    .primary()
-                    .disabled(app.normal_dl_input.trim().is_empty())
-                    .clicked()
-                {
-                    let src = app.normal_dl_input.trim().to_string();
-                    let dir = app.normal_dl_dir.trim().to_string();
-                    app.submit_normal_download(src, dir, IfExists::Ask);
-                    ui.close_dialog("add_normal_dl_modal");
-                }
-            });
-        });
-
-    // File exists conflict modal
-    if app.show_conflict_modal {
-        app.show_conflict_modal = false;
-        ui.open_dialog("dl_conflict_modal");
-    }
-    ui.dialog("dl_conflict_modal")
-        .title("目标文件已存在")
-        .children(|ui| {
-            ui.text("请选择处理方式").text_sm().muted();
-            if let Some(p) = app.pending_normal_conflict.clone() {
-                ui.text(&p.existing_path).text_sm().muted().mono();
-                ui.row().w_fill().justify_end().gap(8).children(|ui| {
-                    if ui.button("跳过").outline().clicked() {
-                        app.pending_normal_conflict = None;
-                        ui.close_dialog("dl_conflict_modal");
-                    }
-                    if ui.button("自动重命名").outline().clicked() {
-                        app.submit_normal_download(
-                            p.source.clone(),
-                            p.save_dir.clone(),
-                            IfExists::Rename,
-                        );
-                        app.pending_normal_conflict = None;
-                        ui.close_dialog("dl_conflict_modal");
-                    }
-                    if ui.button("覆盖").danger().clicked() {
-                        app.submit_normal_download(p.source, p.save_dir, IfExists::Overwrite);
-                        app.pending_normal_conflict = None;
-                        ui.close_dialog("dl_conflict_modal");
-                    }
-                });
-            }
         });
 
     // Debug modal

@@ -12,6 +12,7 @@ enum InputRoute {
     Share,
     Video,
     P2pOrDirect,
+    HttpDirect,
     Github,
     Plugin(String),
 }
@@ -42,38 +43,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
     let muted_fg = t.muted_foreground;
 
     ui.scroll().w_fill().h_fill().p(24).gap(16).children(|ui| {
-        // Clipboard banner if a new link was detected
-        if let Some(clip_link) = app.clipboard_suggestion.clone() {
-            ui.container(
-                Style::row()
-                    .w_fill()
-                    .px(14)
-                    .py(10)
-                    .gap(10)
-                    .items_center()
-                    .justify_between()
-                    .bg(accent.alpha(0.08))
-                    .border(1, accent.alpha(0.28))
-                    .rounded(t.radius),
-            )
-            .children(|ui| {
-                ui.row().gap(8).items_center().w(Sizing::FILL).children(|ui| {
-                    ui.icon(IconName::Link).size(15).text_color(accent);
-                    ui.text("剪贴板检测到链接：").text_sm().font_semibold();
-                    ui.text(&clip_link).text_sm().muted().truncate();
-                });
-                ui.row().gap(6).items_center().children(|ui| {
-                    if ui.button("填入并解析").primary().small().clicked() {
-                        app.resolve_input = clip_link;
-                        app.clipboard_suggestion = None;
-                        app.submit_resolve();
-                    }
-                    if ui.button("忽略").ghost().small().clicked() {
-                        app.clipboard_suggestion = None;
-                    }
-                });
-            });
-        }
+        // 剪贴板提示条已全局化到 app.rs 主内容区顶部（所有页面统一，避免双条）
 
         // Omni-input hero card
         ui.container(card_style(&t)).children(|ui| {
@@ -86,7 +56,8 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                     InputRoute::Empty => ("等待输入链接", Tone::Neutral),
                     InputRoute::Share => ("已识别：网盘分享", Tone::Accent),
                     InputRoute::Video => ("已识别：视频平台", Tone::Success),
-                    InputRoute::P2pOrDirect => ("已识别：磁力 / 直链 / FTP / SFTP / 专用链", Tone::Warning),
+                    InputRoute::P2pOrDirect => ("已识别：磁力 / FTP / SFTP / 专用链", Tone::Warning),
+                    InputRoute::HttpDirect => ("已识别：HTTP 直链（直接下载）", Tone::Warning),
                     InputRoute::Github => ("已识别：GitHub Release", Tone::Accent),
                     InputRoute::Plugin(name) => (
                         if name.is_empty() {
@@ -100,24 +71,33 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                 ui.badge(label).tone(tone);
             });
 
-            if ui
+            let r = ui
                 .text_input(&mut app.resolve_input)
-                .placeholder("粘贴夸克/UC/百度/139/123/115/光鸭/蓝奏/迅雷分享文本，或 B站/抖音/小红书、magnet:?、ftp://、GitHub 链接…")
+                .placeholder("粘贴夸克/UC/百度/139/123/115/光鸭/蓝奏/迅雷分享文本，或 B站/抖音/小红书、magnet:?、ftp://、GitHub、HTTP 直链…")
                 .multiline(3)
                 .max_rows(5)
                 .w_fill()
-                .submitted()
-            {
+                .response();
+            if r.focused() {
+                // #16：上报文本输入聚焦，Esc 隐藏到托盘判定让位
+                app.text_editing = true;
+            }
+            if r.submitted() {
                 app.submit_resolve();
             }
 
             ui.row().w_fill().gap(10).items_center().justify_between().children(|ui| {
                 ui.row().gap(8).items_center().children(|ui| {
                     ui.container(Style::row().w(160)).children(|ui| {
-                        ui.text_input(&mut app.resolve_pwd)
+                        let rp = ui
+                            .text_input(&mut app.resolve_pwd)
                             .placeholder("提取码（可选）")
                             .clearable()
-                            .w_fill();
+                            .w_fill()
+                            .response();
+                        if rp.focused() {
+                            app.text_editing = true;
+                        }
                     });
                     if matches!(route, InputRoute::Plugin(_))
                         && let InputRoute::Plugin(ref pname) = route
@@ -746,25 +726,12 @@ fn detect_route(app: &YunxApp) -> InputRoute {
             return InputRoute::Plugin(p.name.clone());
         }
     }
-    if [
-        "pan.quark.cn",
-        "drive.uc.cn",
-        "pan.baidu.com",
-        "yun.139.com",
-        "123pan",
-        "115.com",
-        "guangyapan",
-        "ilanzou",
-        "lanzou",
-        "pan.xunlei.com",
-    ]
-    .iter()
-    .any(|d| lower.contains(d))
-    {
+    if yunx_core::share_link::parse_share(raw).is_some() {
         return InputRoute::Share;
     }
     if lower.starts_with("http://") || lower.starts_with("https://") {
-        return InputRoute::P2pOrDirect;
+        // #5：不匹配任何已知域名的普通 HTTP(S) 链接 → 识别为直链，直接投递普通下载
+        return InputRoute::HttpDirect;
     }
     InputRoute::Empty
 }

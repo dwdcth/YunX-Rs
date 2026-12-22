@@ -26,7 +26,7 @@
 <dialog id="add-dl-dialog" class="modal">
   <div class="modal-box max-w-2xl space-y-4">
     <h3 class="font-bold text-lg m-0">新建普通下载</h3>
-    <p class="text-xs opacity-70 m-0">支持 HTTP/HTTPS、magnet:?、ed2k://、ftp/ftps/sftp、thunder/flashget/qqdl 及上传 .torrent / .metalink</p>
+    <p class="text-xs opacity-70 m-0">支持 HTTP/HTTPS、magnet:?、ed2k://、ftp/ftps/sftp、thunder/flashget/qqdl 及上传 .torrent / .metalink；多行输入可批量提交，每行一个链接</p>
 
     <form class="space-y-3"
           hx-post="/api/downloads/add"
@@ -34,9 +34,9 @@
           hx-encoding="multipart/form-data"
           hx-on::after-request="if(event.detail.successful) document.getElementById('add-dl-dialog').close()">
       <label class="form-control">
-        <span class="label-text text-sm mb-1">下载链接（与上传文件二选一）</span>
-        <textarea name="source" rows="2" class="textarea textarea-bordered w-full mono text-sm"
-                  placeholder="粘贴链接…"></textarea>
+        <span class="label-text text-sm mb-1">下载链接（每行一个，支持批量；与上传文件二选一）</span>
+        <textarea name="source" rows="4" class="textarea textarea-bordered w-full mono text-sm"
+                  placeholder="每行一个链接，可混合 magnet / ed2k / thunder / http…"></textarea>
       </label>
 
       <label class="form-control">
@@ -92,4 +92,52 @@
     </div>
   </div>
 </dialog>
+
+<!-- Delete single task confirm modal（防误删服务器硬盘文件：先展示任务名与本地路径再二选一） -->
+<dialog id="del-dl-dialog" class="modal">
+  <div class="modal-box">
+    <h3 class="font-bold text-lg m-0">删除下载任务</h3>
+    <div class="py-3 space-y-2 text-sm">
+      <div class="flex gap-2">
+        <span class="opacity-60 shrink-0">任务名：</span>
+        <span id="del-dl-name" class="font-medium break-all min-w-0"></span>
+      </div>
+      <div class="flex gap-2">
+        <span class="opacity-60 shrink-0">本地路径：</span>
+        <span id="del-dl-path" class="mono text-xs break-all min-w-0"></span>
+      </div>
+      <p class="text-xs text-error m-0">「移除并删除本地文件」会直接删除服务器上该路径的文件，不可恢复，请谨慎操作。</p>
+    </div>
+    <div class="modal-action">
+      <button type="button" class="btn btn-outline btn-sm"
+              onclick="document.getElementById('del-dl-dialog').close()">取消</button>
+      <button type="button" class="btn btn-outline btn-sm"
+              hx-post="/api/downloads/action" hx-target="#downloads-panel"
+              hx-vals="js:yunxDelVals('0')"
+              onclick="document.getElementById('del-dl-dialog').close()">仅移除记录</button>
+      <button type="button" class="btn btn-error btn-sm"
+              hx-post="/api/downloads/action" hx-target="#downloads-panel"
+              hx-vals="js:yunxDelVals('1')"
+              onclick="document.getElementById('del-dl-dialog').close()">移除并删除本地文件（危险）</button>
+    </div>
+  </div>
+</dialog>
+
+<script>
+  // 删除确认弹窗：任务行按钮携带 data-* 传参，两个确认按钮经 hx-vals js: 组装 POST /api/downloads/action
+  (function () {
+    var delBase = {};
+    window.yunxAskDelete = function (btn) {
+      var d = btn.dataset;
+      document.getElementById('del-dl-name').textContent = d.name || '（未命名）';
+      document.getElementById('del-dl-path').textContent =
+        d.path && d.path !== '' ? d.path : '（引擎未上报路径，删除文件操作将由引擎按任务记录处理）';
+      delBase = { action: 'remove', is_cloud: d.cloud || '0', id: d.id || '0', filter: d.filter || 'all' };
+      document.getElementById('del-dl-dialog').showModal();
+    };
+    window.yunxDelVals = function (deleteLocal) {
+      return Object.assign({ delete_local: deleteLocal }, delBase);
+    };
+  })();
+</script>
 {% endblock %}

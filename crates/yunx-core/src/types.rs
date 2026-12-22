@@ -220,6 +220,10 @@ pub struct AppSettings {
     #[serde(default)]
     pub multi_source_download: bool,
     #[serde(default)]
+    pub direct_write_single_thread: bool,
+    #[serde(default)]
+    pub direct_write_multi_thread: bool,
+    #[serde(default)]
     pub preview_engine: String,
     #[serde(default)]
     pub diagnostic_mode: bool,
@@ -295,6 +299,8 @@ impl Default for AppSettings {
             quark_no_save_download: false,
             multi_account_download: false,
             multi_source_download: false,
+            direct_write_single_thread: false,
+            direct_write_multi_thread: false,
             preview_engine: String::new(),
             diagnostic_mode: false,
             download_debug: false,

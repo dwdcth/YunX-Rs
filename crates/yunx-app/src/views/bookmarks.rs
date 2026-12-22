@@ -59,10 +59,13 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                     }
                 });
                 ui.container(Style::row().w(240)).children(|ui| {
-                    ui.text_input(&mut app.bm_search)
+                    let r = ui.text_input(&mut app.bm_search)
                         .placeholder("搜索标题或链接…")
                         .clearable()
-                        .w_fill();
+                        .w_fill().response();
+                    if r.focused() {
+                        app.text_editing = true;
+                    }
                 });
             });
         });
@@ -156,19 +159,31 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
     });
 
     ui.dialog("add_bookmark_modal").title("添加收藏").children(|ui| {
-        ui.text_input(&mut app.bm_new_link)
+        let r = ui.text_input(&mut app.bm_new_link)
             .placeholder("分享链接（必填）")
-            .w_fill();
-        ui.text_input(&mut app.bm_new_title)
+            .w_fill().response();
+        if r.focused() {
+            app.text_editing = true;
+        }
+        let r = ui.text_input(&mut app.bm_new_title)
             .placeholder("标题（可选）")
-            .w_fill();
+            .w_fill().response();
+        if r.focused() {
+            app.text_editing = true;
+        }
         ui.row().w_fill().gap(8).children(|ui| {
-            ui.text_input(&mut app.bm_new_pwd)
+            let r = ui.text_input(&mut app.bm_new_pwd)
                 .placeholder("提取码（可选）")
-                .w_fill();
-            ui.text_input(&mut app.bm_new_cat)
+                .w_fill().response();
+            if r.focused() {
+                app.text_editing = true;
+            }
+            let r = ui.text_input(&mut app.bm_new_cat)
                 .placeholder("分类（如 电影 / 资料）")
-                .w_fill();
+                .w_fill().response();
+            if r.focused() {
+                app.text_editing = true;
+            }
         });
         ui.row().w_fill().justify_end().gap(8).children(|ui| {
             if ui.button("取消").outline().clicked() {

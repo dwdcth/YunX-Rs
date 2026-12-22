@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 use cpui::{
-    App, AppControl, IconName, Locale, Options, Sizing, Style, ToastPosition, Ui, Window,
+    App, AppControl, IconName, Key, Locale, Options, Shortcut, Sizing, Style, ToastPosition, Ui,
+    Window,
 };
 use cpui_desktop::{SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use cpui_notify::{Notification, Notifications};
@@ -26,6 +27,31 @@ use crate::theme::{
 use crate::views;
 
 pub const APP_ID: &str = "yunx-desktop";
+
+/// 全应用所有对话框 key（#16 Esc 隐藏判定：任一打开或本帧刚被 Esc 关闭时绝不隐藏主窗口）
+const DIALOG_KEYS: &[&str] = &[
+    "add_bookmark_modal",
+    "add_normal_dl_modal",
+    "announcements_modal",
+    "bridge_hook_modal",
+    "clear_completed_dialog",
+    "created_share_modal",
+    "debug_modal",
+    "delete_task_confirm",
+    "direct_link_modal",
+    "dir_picker_modal",
+    "dl_conflict_modal",
+    "drive_delete_confirm",
+    "drive_mkdir_modal",
+    "drive_rename_modal",
+    "drive_share_modal",
+    "history_modal",
+    "legacy_import_modal",
+    "login_modal",
+    "magnet_picker_modal",
+    "shutdown_modal",
+    "video_accounts_modal",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -70,6 +96,15 @@ pub struct PendingNormalSubmit {
     pub existing_path: String,
 }
 
+/// 「删除」二次确认框挂起的任务（#4：仅移除记录 / 连同本地文件删除）
+#[derive(Debug, Clone)]
+pub struct PendingTaskDelete {
+    pub is_cloud: bool,
+    pub id: i64,
+    pub name: String,
+    pub save_path: String,
+}
+
 pub struct YunxApp {
     // Runtime handles (None in headless Offscreen demo mode)
     pub core: Option<CoreClient>,
@@ -94,6 +129,12 @@ pub struct YunxApp {
     pub active_tab: Tab,
     pub settings_tab: SettingsTab,
     pub compact_mode: bool,
+    /// #16：按 Esc 隐藏到托盘（KV ui.escHideToTray，默认开）
+    pub esc_hide_to_tray: bool,
+    /// #16：本帧是否有文本输入聚焦（各视图上报，Esc 判定用；每帧开头清零）
+    pub text_editing: bool,
+    /// #16：渲染期捕获的 Esc 隐藏请求，由 update() 执行关窗
+    pub esc_hide_request: bool,
     pub version: String,
     pub busy: bool,
     pub pending_toasts: Vec<(String, ToastKind)>,
@@ -162,6 +203,10 @@ pub struct YunxApp {
     pub debug_export_path: String,
     pub shutdown_countdown: Option<i32>,
     pub show_shutdown_modal: bool,
+    /// 任务名模糊过滤（云盘 + 普通下载共用，#7）
+    pub download_search: String,
+    /// 「删除」二次确认挂起任务（#4）
+    pub pending_task_delete: Option<PendingTaskDelete>,
 
     // Bookmarks page state
     pub bookmarks: Vec<BookmarkItem>,
@@ -179,6 +224,15 @@ pub struct YunxApp {
     pub ffmpeg_path_autofilled: bool,
     pub browser_path_draft: String,
     pub browser_path_autofilled: bool,
+    /// 默认保存目录草稿（#1：持久绑定输入框，防每帧重建弹回输入）
+    pub download_dir_draft: String,
+    pub download_dir_autofilled: bool,
+    /// 手动代理端口草稿（#2：可自由删空，应用时再解析）
+    pub proxy_port_draft: String,
+    pub proxy_port_synced: bool,
+    /// 全局限速自定义输入草稿，单位 MB/s（#8）
+    pub speed_limit_draft: String,
+    pub speed_limit_synced: bool,
     pub migrate_target_dir: String,
     pub auth_backup_path: String,
     pub auth_backup_pwd: String,
@@ -260,6 +314,9 @@ impl YunxApp {
             active_tab: Tab::Resolve,
             settings_tab: SettingsTab::Appearance,
             compact_mode: false,
+            esc_hide_to_tray: true,
+            text_editing: false,
+            esc_hide_request: false,
             version: env!("CARGO_PKG_VERSION").to_string(),
             busy: false,
             pending_toasts: Vec::new(),
@@ -318,6 +375,8 @@ impl YunxApp {
             debug_export_path: String::new(),
             shutdown_countdown: None,
             show_shutdown_modal: false,
+            download_search: String::new(),
+            pending_task_delete: None,
             bookmarks: Vec::new(),
             bm_filter_cat: String::new(),
             bm_search: String::new(),
@@ -331,6 +390,12 @@ impl YunxApp {
             ffmpeg_path_autofilled: false,
             browser_path_draft: String::new(),
             browser_path_autofilled: false,
+            download_dir_draft: String::new(),
+            download_dir_autofilled: false,
+            proxy_port_draft: String::new(),
+            proxy_port_synced: false,
+            speed_limit_draft: String::new(),
+            speed_limit_synced: false,
             migrate_target_dir: String::new(),
             auth_backup_path: String::new(),
             auth_backup_pwd: String::new(),
@@ -567,6 +632,40 @@ impl YunxApp {
             AppMsg::SettingsLoaded(s) => {
                 self.sync_ignore_ssl_to_subsystems(s.ignore_ssl_cert);
                 self.settings = s;
+                // #1：默认保存目录草稿一次性回填（守卫防每次刷新弹回用户输入）
+                if !self.download_dir_autofilled {
+                    self.download_dir_draft = self
+                        .settings
+                        .download_dir_uri
+                        .clone()
+                        .unwrap_or_default();
+                    self.download_dir_autofilled = true;
+                }
+                // #2：手动代理端口草稿一次性同步
+                if !self.proxy_port_synced {
+                    self.proxy_port_draft = if self.settings.proxy_port > 0 {
+                        self.settings.proxy_port.to_string()
+                    } else {
+                        String::new()
+                    };
+                    self.proxy_port_synced = true;
+                }
+                // #8：限速自定义输入一次性同步（字节 → MB/s）
+                if !self.speed_limit_synced {
+                    self.speed_limit_draft = if self.settings.download_speed_limit > 0 {
+                        format!(
+                            "{:.0}",
+                            self.settings.download_speed_limit as f64 / 1_048_576.0
+                        )
+                    } else {
+                        String::new()
+                    };
+                    self.speed_limit_synced = true;
+                }
+            }
+            AppMsg::UiPrefsLoaded { compact, esc_hide } => {
+                self.compact_mode = compact;
+                self.esc_hide_to_tray = esc_hide;
             }
             AppMsg::HostStatusLoaded(v) => {
                 self.host_status = v;
@@ -985,6 +1084,13 @@ impl YunxApp {
                     {
                         *g = bp;
                     }
+                    // KV 持久化的 UI 偏好（#11 紧凑密度 / #16 Esc 隐藏到托盘）
+                    let compact = c.kv_get("ui.compactMode").as_deref() == Some("true");
+                    let esc_hide = c
+                        .kv_get("ui.escHideToTray")
+                        .map(|v| v != "false")
+                        .unwrap_or(true);
+                    b.send(AppMsg::UiPrefsLoaded { compact, esc_hide });
                     b.send(AppMsg::SettingsLoaded(s));
                 }
             });
@@ -1198,6 +1304,91 @@ impl YunxApp {
         }
     }
 
+    /// 静默写 KV（不弹 Toast），用于 UI 偏好类的频繁开关持久化
+    pub fn put_kv_quiet(&self, key: &str, value: &str) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            let k = key.to_string();
+            let v = value.to_string();
+            b.spawn(move |_| {
+                let _ = c.kv_put(&k, &v);
+            });
+        }
+    }
+
+    /// #11：切换紧凑密度并持久化到 KV ui.compactMode
+    pub fn set_compact_mode(&mut self, on: bool) {
+        self.compact_mode = on;
+        self.put_kv_quiet("ui.compactMode", if on { "true" } else { "false" });
+    }
+
+    /// #16：切换「按 Esc 隐藏到托盘」并持久化到 KV ui.escHideToTray
+    pub fn set_esc_hide(&mut self, on: bool) {
+        self.esc_hide_to_tray = on;
+        self.put_kv_quiet("ui.escHideToTray", if on { "true" } else { "false" });
+    }
+
+    /// #6/#13：预置「新建下载」弹窗状态（调用方负责 ui.open_dialog）
+    pub fn prepare_add_download(&mut self) {
+        self.normal_dl_input.clear();
+        self.normal_dl_dir = self.default_save_dir();
+    }
+
+    /// #6：多行批量提交普通下载。逐行 trim / 跳空行 / 解码 thunder:// 等专用链，
+    /// 每行独立投递（冲突由 NormalSubmitResult 弹窗处理）。返回有效行数。
+    pub fn submit_normal_batch(&mut self, lines: Vec<String>, save_dir: String) -> usize {
+        let mut count = 0usize;
+        for line in lines {
+            let mut src = line.trim().to_string();
+            if src.is_empty() {
+                continue;
+            }
+            match yunx_downloadd::decode_private_link(&src) {
+                Ok(Some(unwrapped)) => src = unwrapped,
+                Ok(None) => {}
+                Err(e) => {
+                    self.push_toast(e, ToastKind::Error);
+                    continue;
+                }
+            }
+            if src.is_empty() {
+                continue;
+            }
+            let dir = if save_dir.trim().is_empty() {
+                self.default_save_dir()
+            } else {
+                save_dir.clone()
+            };
+            self.submit_normal_download(src, dir, IfExists::Ask);
+            count += 1;
+        }
+        count
+    }
+
+    /// #8：应用全局限速（MB/s；0 = 不限速），写 settings 后对 aria2 即时生效
+    pub fn apply_speed_limit_mb(&mut self, mb: f64) {
+        let bytes = if mb <= 0.0 {
+            0
+        } else {
+            (mb * 1_048_576.0).round() as i64
+        };
+        self.settings.download_speed_limit = bytes;
+        self.update_setting("downloadSpeedLimit", &bytes.to_string());
+        self.reapply_aria2_options();
+        self.speed_limit_draft = if mb <= 0.0 {
+            String::new()
+        } else {
+            format!("{mb:.0}")
+        };
+        self.push_toast(
+            if bytes > 0 {
+                format!("已限速 {mb:.0} MB/s")
+            } else {
+                "已解除限速".into()
+            },
+            ToastKind::Success,
+        );
+    }
+
     pub fn save_browser_path(&mut self, path: &str) {
         let trimmed = path.trim();
         if trimmed.is_empty() {
@@ -1334,12 +1525,8 @@ impl YunxApp {
         if raw.is_empty() {
             return;
         }
-        let mut was_private_link = false;
         match yunx_downloadd::decode_private_link(&raw) {
-            Ok(Some(unwrapped)) => {
-                raw = unwrapped;
-                was_private_link = true;
-            }
+            Ok(Some(unwrapped)) => raw = unwrapped,
             Ok(None) => {}
             Err(e) => {
                 self.push_toast(e, ToastKind::Error);
@@ -1433,26 +1620,11 @@ impl YunxApp {
             return;
         }
 
-        // A private wrapper (thunder:// / flashget:// / qqdl://) decoding to a plain HTTP(S) URL
-        // that does not match video/github/plugin/known cloud share domains goes straight to normal_dl.
-        let is_cloud_share = [
-            "pan.quark.cn",
-            "drive.uc.cn",
-            "pan.baidu.com",
-            "yun.139.com",
-            "123pan",
-            "115.com",
-            "guangyapan",
-            "ilanzou",
-            "lanzou",
-            "pan.xunlei.com",
-        ]
-        .iter()
-        .any(|d| lower.contains(d));
-        if was_private_link
-            && !is_cloud_share
-            && (lower.starts_with("http://") || lower.starts_with("https://"))
-        {
+        // 普通 HTTP(S) 直链：不再走网盘分享解析报错，直接投递普通下载队列。
+        // 注意上方分支已消化视频站点 / GitHub / 插件 / 磁力 / ed2k / FTP / 种子，
+        // 这里直接复用 yunx_core::share_link::parse_share 判定（单一真相源，绝不误伤 123865/115cdn/蓝奏等变体域名）。
+        let is_cloud_share = yunx_core::share_link::parse_share(&raw).is_some();
+        if (lower.starts_with("http://") || lower.starts_with("https://")) && !is_cloud_share {
             let dir = self.default_save_dir();
             self.submit_normal_download(raw, dir, IfExists::Ask);
             return;
@@ -1466,6 +1638,21 @@ impl YunxApp {
                 b.send(AppMsg::ShareResolved(res));
             });
         }
+    }
+
+    /// #12/#13：把检测到的剪贴板链接填入解析中心并自动开始解析
+    pub fn resolve_clipboard_link(&mut self, link: String) {
+        self.clipboard_suggestion = None;
+        self.resolve_input = link;
+        self.active_tab = Tab::Resolve;
+        self.submit_resolve();
+    }
+
+    /// #12：提示条「下载」动作——磁力 / ed2k / FTP / HTTP 直链直接投递普通下载
+    pub fn download_clipboard_link(&mut self, link: String) {
+        self.clipboard_suggestion = None;
+        let dir = self.default_save_dir();
+        self.submit_normal_download(link, dir, IfExists::Ask);
     }
 
     pub fn open_share_subdir(&self, dir: ShareFile) {
@@ -2036,6 +2223,49 @@ impl YunxApp {
                 }
             });
         }
+    }
+
+    /// #7：一键重试所有失败任务（云盘 + 普通下载）
+    pub fn retry_failed_downloads(&mut self) {
+        let failed_cloud: Vec<i64> = self
+            .cloud_tasks
+            .iter()
+            .filter(|c| !matches!(c.status, 0 | 1 | 2 | 3))
+            .map(|c| c.task_id)
+            .collect();
+        let failed_normal: Vec<i64> = self
+            .normal_tasks
+            .iter()
+            .filter(|n| {
+                !matches!(
+                    n.status.as_str(),
+                    "active" | "pending" | "queued" | "paused" | "done" | "completed"
+                )
+            })
+            .map(|n| n.id)
+            .collect();
+        let total = failed_cloud.len() + failed_normal.len();
+        if total == 0 {
+            self.push_toast("当前没有失败的任务", ToastKind::Info);
+            return;
+        }
+        if let Some(b) = self.bus.clone() {
+            let c = self.core.clone();
+            let nd = self.normal_dl.clone();
+            b.spawn(move |_| {
+                if let Some(c) = c {
+                    for id in failed_cloud {
+                        let _ = c.download_resume(id);
+                    }
+                }
+                if let Some(nd) = nd {
+                    for id in failed_normal {
+                        let _ = nd.resume(id);
+                    }
+                }
+            });
+        }
+        self.push_toast(format!("已重试 {total} 个失败任务"), ToastKind::Success);
     }
 
     pub fn remove_completed_downloads(&self, delete_local: bool) {
@@ -2621,7 +2851,7 @@ impl YunxApp {
         ui.row().h_fill().children(|ui| {
             ui.container(
                 Style::column()
-                    .w(218)
+                    .w(234)
                     .h_fill()
                     .p(14)
                     .gap(12)
@@ -2722,7 +2952,8 @@ impl YunxApp {
                 ui.container(
                     Style::column()
                         .w_fill()
-                        .p(11)
+                        .px(10)
+                        .py(10)
                         .gap(8)
                         .bg(t.muted)
                         .rounded(t.radius_lg),
@@ -2767,16 +2998,42 @@ impl YunxApp {
                             .text_color(if browser_ready { success } else { warning });
                     });
 
+                    // #14：aria2 引擎状态灯（与 CDP 浏览器并列）
+                    let (aria2_label, aria2_ok) = if self.aria2_status.running {
+                        ("运行中", true)
+                    } else if self.aria2_status.found {
+                        ("就绪", true)
+                    } else {
+                        ("未找到", false)
+                    };
+                    ui.row().w_fill().justify_between().items_center().children(|ui| {
+                        ui.row().gap(6).items_center().children(|ui| {
+                            ui.container(
+                                Style::row()
+                                    .w(7)
+                                    .h(7)
+                                    .rounded(999)
+                                    .bg(if aria2_ok { success } else { warning }),
+                            )
+                            .children(|_| {});
+                            ui.text("aria2 引擎").text_size(11).muted();
+                        });
+                        ui.text(aria2_label)
+                            .text_size(11)
+                            .text_color(if aria2_ok { success } else { warning });
+                    });
+
                     ui.container(Style::row().w_fill().h(1).bg(border))
                         .children(|_| {});
 
+                    // #14：明确短标签替代原纯图标按钮（公告 / 浅色|深色 / 更新）
                     ui.row().w_fill().justify_between().items_center().children(|ui| {
-                        if ui.button("").ghost().small().icon(IconName::Bell).clicked() {
+                        if ui.button("公告").ghost().small().icon(IconName::Bell).clicked() {
                             self.load_announcements();
                             ui.open_dialog("announcements_modal");
                         }
                         if ui
-                            .button("")
+                            .button(if dark { "浅色" } else { "深色" })
                             .ghost()
                             .small()
                             .icon(if dark { IconName::Sun } else { IconName::Moon })
@@ -2786,7 +3043,7 @@ impl YunxApp {
                             self.settings.dark_mode = next;
                             self.update_setting("darkMode", &next.to_string());
                         }
-                        if ui.button("").ghost().small().icon(IconName::Refresh).clicked() {
+                        if ui.button("更新").ghost().small().icon(IconName::Refresh).clicked() {
                             self.check_update();
                             self.active_tab = Tab::Settings;
                             self.settings_tab = SettingsTab::About;
@@ -2814,6 +3071,24 @@ impl App for YunxApp {
         ui.set_theme(build_theme(dark, seed, self.compact_mode));
         ui.set_toast_position(ToastPosition::BottomRight);
 
+        // #16：每帧开头清零文本输入聚焦上报，随后各视图渲染时置位
+        self.text_editing = false;
+
+        // #13：全局快捷键（聚焦文本输入时 CPUI 自动将粘贴判为 claimed，不会触发）
+        if ui.shortcut_pressed(Shortcut::command('n'))
+            && !DIALOG_KEYS.iter().any(|k| ui.is_dialog_open(k))
+        {
+            self.prepare_add_download();
+            ui.open_dialog("add_normal_dl_modal");
+        }
+        if ui.shortcut_pressed(Shortcut::command('v'))
+            && let Some(text) = ui.clipboard_text()
+            && let Some(link) = yunx_host::watchers::extract_share_link(&text)
+            && self.clipboard_suggestion.as_deref() != Some(link.as_str())
+        {
+            self.clipboard_suggestion = Some(link);
+        }
+
         // Drain queued toast notifications
         let toasts: Vec<_> = self.pending_toasts.drain(..).collect();
         for (text, kind) in toasts {
@@ -2836,6 +3111,51 @@ impl App for YunxApp {
         ui.row().w_fill().h_fill().bg(bg).children(|ui| {
             self.render_sidebar(ui);
             ui.column().w(Sizing::FILL).h_fill().children(|ui| {
+                // #12：全局剪贴板链接提示条（所有页面统一渲染；解析中心不再单独渲染避免双条）
+                if let Some(clip_link) = self.clipboard_suggestion.clone() {
+                    let t = ui.theme();
+                    let (accent, radius) = (t.accent, t.radius);
+                    let lower = clip_link.to_ascii_lowercase();
+                    let direct_scheme = [
+                        "magnet:?", "ed2k://", "thunder://", "flashget://", "qqdl://",
+                        "ftp://", "ftps://", "sftp://", "http://", "https://",
+                    ]
+                    .iter()
+                    .any(|s| lower.starts_with(s));
+                    ui.container(
+                        Style::row()
+                            .w_fill()
+                            .px(14)
+                            .py(9)
+                            .gap(10)
+                            .items_center()
+                            .justify_between()
+                            .bg(accent.alpha(0.08))
+                            .border(1, accent.alpha(0.28))
+                            .rounded(radius),
+                    )
+                    .children(|ui| {
+                        ui.row().gap(8).items_center().w(Sizing::FILL).children(|ui| {
+                            ui.icon(IconName::Link).size(15).text_color(accent);
+                            ui.text("检测到剪贴板链接：").text_sm().font_semibold();
+                            ui.text(&clip_link).text_sm().muted().truncate();
+                        });
+                        ui.row().gap(6).items_center().children(|ui| {
+                            if ui.button("解析").primary().small().clicked() {
+                                self.resolve_clipboard_link(clip_link.clone());
+                            }
+                            if direct_scheme
+                                && ui.button("下载").outline().small().clicked()
+                            {
+                                self.download_clipboard_link(clip_link.clone());
+                            }
+                            if ui.button("忽略").ghost().small().clicked() {
+                                self.clipboard_suggestion = None;
+                            }
+                        });
+                    });
+                }
+
                 match self.active_tab {
                     Tab::Resolve => views::resolve::render(self, ui),
                     Tab::Drive => views::drive::render(self, ui),
@@ -2848,11 +3168,37 @@ impl App for YunxApp {
         });
 
         views::modals::render_all(self, ui);
+
+        // #16：按 Esc 隐藏到托盘。在所有视图与弹窗声明完之后再判定：
+        // - 弹窗/菜单/气泡打开时 CPUI 已把 Esc 记为 claimed（key_pressed 返回 false）；
+        // - 本帧刚被 Esc 关闭的弹窗通过 dialog_dismissed 兜底，避免「关弹窗顺带藏窗口」；
+        // - 文本输入聚焦时由输入框先行消费（各视图上报 text_editing）。
+        if ui.key_pressed(Key::Escape)
+            && self.esc_hide_to_tray
+            && self.tray.is_some()
+            && self.core.is_some()
+            && !self.text_editing
+            && !DIALOG_KEYS
+                .iter()
+                .any(|k| ui.is_dialog_open(k) || ui.dialog_dismissed(k))
+        {
+            self.esc_hide_request = true;
+        }
     }
 
     fn update(&mut self, app: &mut AppControl<'_>) {
         self.init_runtime_once(app);
         self.drain_messages();
+
+        // #16：渲染期捕获的 Esc 隐藏请求——走与点 X 相同的 close_window 路径
+        //（Wayland 安全，不用 hide_window；托盘左键/菜单可重开）
+        if self.esc_hide_request {
+            self.esc_hide_request = false;
+            if self.esc_hide_to_tray && self.tray.is_some() {
+                self.main_closed_to_tray = true;
+                app.close_window(Window::MAIN);
+            }
+        }
 
         // Single-instance activations (second launch focuses existing window)
         if let Some(ref inst) = self.single_instance {
@@ -2951,8 +3297,9 @@ impl App for YunxApp {
 
     fn close_requested(&mut self, window: Window) -> bool {
         if window == Window::MAIN
-            && self.settings.close_behavior == "minimize"
             && self.tray.is_some()
+            // minimize 行为照旧进托盘；Esc 隐藏路径已提前置 main_closed_to_tray，同样放行
+            && (self.settings.close_behavior == "minimize" || self.main_closed_to_tray)
         {
             self.main_closed_to_tray = true;
             return true;
@@ -3124,17 +3471,41 @@ mod tests {
                 ..Default::default()
             },
         ];
-        app.normal_tasks = vec![NormalTask {
-            id: 101,
-            engine: "aria2".into(),
-            url: "magnet:?xt=urn:btih:0123456789abcdef".into(),
-            name: "ArchLinux-2026.12.01-x86_64.iso".into(),
-            status: "active".into(),
-            size: 1_240_000_000,
-            downloaded: 480_000_000,
-            speed: 18_200_000,
-            ..Default::default()
-        }];
+        app.normal_tasks = vec![
+            NormalTask {
+                id: 101,
+                engine: "aria2".into(),
+                url: "magnet:?xt=urn:btih:0123456789abcdef".into(),
+                name: "ArchLinux-2026.12.01-x86_64.iso".into(),
+                status: "active".into(),
+                size: 1_240_000_000,
+                downloaded: 480_000_000,
+                speed: 18_200_000,
+                ..Default::default()
+            },
+            NormalTask {
+                id: 102,
+                engine: "aria2".into(),
+                url: "https://mirror.example.org/big-dataset.tar.zst".into(),
+                name: "big-dataset.tar.zst".into(),
+                status: "error".into(),
+                size: 3_600_000_000,
+                downloaded: 1_180_000_000,
+                err: "aria2 未找到可用下载器或连接被重置 (SSL 证书校验失败)".into(),
+                save_path: "/home/demo/Downloads/big-dataset.tar.zst".into(),
+                ..Default::default()
+            },
+        ];
+        // 新版设置页草稿与下载页筛选态的演示数据
+        app.download_dir_draft = "/home/demo/Downloads".into();
+        app.download_dir_autofilled = true;
+        app.proxy_port_draft = "7890".into();
+        app.proxy_port_synced = true;
+        app.speed_limit_draft = "10".into();
+        app.speed_limit_synced = true;
+        app.settings.download_speed_limit = 10 * 1_048_576;
+        app.settings.multi_account_download = true;
+        app.settings.multi_source_download = true;
         app.bookmarks = vec![
             BookmarkItem {
                 id: 1,

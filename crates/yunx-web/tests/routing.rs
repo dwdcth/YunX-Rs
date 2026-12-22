@@ -4,7 +4,9 @@
 //! HTTP 请求断言状态码（零额外依赖）。覆盖：
 //! - 免鉴权模式：7 个页面/API 全部 200；
 //! - 密码模式：`/api/*` 未登录 401、`/api/health` 仍 200；
-//! - `POST /api/settings/save` 修改 ignoreSslCert 落库并即时生效。
+//! - `POST /api/settings/save` 修改 ignoreSslCert 落库并即时生效；
+//! - `POST /api/settings/save` 的 speed_limit（MB/s）按字节落库 downloadSpeedLimit；
+//! - `POST /api/downloads/add` 多行批量提交落 N 条任务 + 删除确认/重试失败动作 200。
 //!
 //! 隔离：数据根指到 `/tmp/yunx-web-it-<pid>`，绝不触碰真实用户目录。
 
@@ -163,5 +165,124 @@ async fn settings_save_persists_ignore_ssl_and_takes_effect() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
+    server.abort();
+}
+
+#[tokio::test]
+async fn settings_save_persists_speed_limit_as_bytes() {
+    let (base, server) = spawn_server(true, None).await;
+    // 表单填 2 MB/s，应换算为 2 * 1024 * 1024 字节落库（参照 ignoreSsl 断言模式）
+    let form = "download_dir=&download_threads=&speed_limit=2&max_concurrent=&ignore_ssl=&bt_dht=&http2=";
+    let (status, body) = raw_request(
+        &base,
+        "POST",
+        "/api/settings/save",
+        Some(form),
+        Some("application/x-www-form-urlencoded"),
+    )
+    .await;
+    assert_eq!(status, 200, "保存限速应成功：{body}");
+    let mut stored = 0i64;
+    for _ in 0..50 {
+        stored = yunx_core::kv::named("settings").get_long("download_speed_limit", 0);
+        if stored == 2 * 1024 * 1024 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(stored, 2 * 1024 * 1024, "downloadSpeedLimit 应按字节落库");
+    // 恢复默认（0 = 不限速）
+    let form = "download_dir=&download_threads=&speed_limit=0&max_concurrent=&ignore_ssl=&bt_dht=&http2=";
+    let _ = raw_request(
+        &base,
+        "POST",
+        "/api/settings/save",
+        Some(form),
+        Some("application/x-www-form-urlencoded"),
+    )
+    .await;
+    for _ in 0..50 {
+        if yunx_core::kv::named("settings").get_long("download_speed_limit", 0) == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    server.abort();
+}
+
+/// 构造一个最小 multipart/form-data 请求体（字段均为纯文本）。
+fn multipart_body(boundary: &str, fields: &[(&str, &str)]) -> String {
+    let mut body = String::new();
+    for (name, value) in fields {
+        body.push_str(&format!(
+            "--{b}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n",
+            b = boundary,
+            name = name,
+            value = value
+        ));
+    }
+    body.push_str(&format!("--{b}--\r\n", b = boundary));
+    body
+}
+
+#[tokio::test]
+async fn downloads_add_batch_submits_tasks_and_actions_return_200() {
+    let (base, server) = spawn_server(true, None).await;
+    // 多行批量：2 条有效 ftp 链接 + 1 行空白行（应被跳过）；FTP 引擎离线也可落任务记录
+    let boundary = "yunx-it-boundary";
+    let body = multipart_body(
+        boundary,
+        &[
+            ("source", "ftp://127.0.0.1:1/it-a.iso\n\n   \nftp://127.0.0.1:1/it-b.zip"),
+            ("save_dir", ""),
+            ("if_exists", "rename"),
+        ],
+    );
+    let (status, resp) = raw_request(
+        &base,
+        "POST",
+        "/api/downloads/add",
+        Some(&body),
+        Some(&format!("multipart/form-data; boundary={boundary}")),
+    )
+    .await;
+    assert_eq!(status, 200, "批量提交应返回 200：{resp}");
+
+    // 读列表验证：两条任务都应出现在面板里，且带删除确认按钮的 data-* 传参
+    let (status, panel) = raw_request(&base, "GET", "/api/downloads/partial?filter=all", None, None).await;
+    assert_eq!(status, 200, "下载面板应可刷新");
+    assert!(panel.contains("it-a.iso"), "批量任务 it-a.iso 应已落入列表");
+    assert!(panel.contains("it-b.zip"), "批量任务 it-b.zip 应已落入列表");
+    assert!(panel.contains("yunxAskDelete"), "任务行应使用删除确认弹窗");
+    assert!(panel.contains("data-name=\"it-a.iso\""), "删除按钮应携带任务名");
+
+    // W3/W2 动作端点存在且容错：重试失败 + 删除不存在的任务均返回 200（不 500）
+    let (status, resp) = raw_request(
+        &base,
+        "POST",
+        "/api/downloads/action",
+        Some("action=retry_failed&filter=all"),
+        Some("application/x-www-form-urlencoded"),
+    )
+    .await;
+    assert_eq!(status, 200, "重试失败动作应可用：{resp}");
+    let (status, resp) = raw_request(
+        &base,
+        "POST",
+        "/api/downloads/action",
+        Some("action=remove&is_cloud=0&id=999999&delete_local=0&filter=all"),
+        Some("application/x-www-form-urlencoded"),
+    )
+    .await;
+    assert_eq!(status, 200, "删除动作（仅移除记录）应可用：{resp}");
+    let (status, resp) = raw_request(
+        &base,
+        "POST",
+        "/api/downloads/action",
+        Some("action=remove&is_cloud=0&id=999999&delete_local=1&filter=all"),
+        Some("application/x-www-form-urlencoded"),
+    )
+    .await;
+    assert_eq!(status, 200, "删除动作（移除并删文件）应可用：{resp}");
     server.abort();
 }

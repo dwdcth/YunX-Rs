@@ -1361,6 +1361,8 @@ fn settings_list() -> CmdResult {
             "quarkNoSaveDownload": s.quark_no_save_download(),
             "multiAccountDownload": s.multi_account_download(),
             "multiSourceDownload": s.multi_source_download(),
+            "directWriteSingleThread": s.direct_write_single_thread(),
+            "directWriteMultiThread": s.direct_write_multi_thread(),
             "downloadBufferSize": s.download_buffer_size(),
             "slowPreemptEnabled": s.slow_preempt_enabled(),
             "slowPreemptMinBps": s.slow_preempt_min_bps(),
@@ -1428,6 +1430,9 @@ fn settings_set(req: &Value) -> CmdResult {
         "quarkNoSaveDownload" => prefs.put_bool("quark_no_save_download", as_bool()),
         "multiAccountDownload" => prefs.put_bool("multi_account_download", as_bool()),
         "multiSourceDownload" => prefs.put_bool("multi_source_download", as_bool()),
+        // 实验性直写（download 引擎已读取这两个键；UI「高级引擎选项」经此通道落库）
+        "directWriteSingleThread" => prefs.put_bool("direct_write_single_thread", as_bool()),
+        "directWriteMultiThread" => prefs.put_bool("direct_write_multi_thread", as_bool()),
         "downloadBufferSize" => prefs.put_int(
             "download_buffer_size",
             as_i32().clamp(crate::settings::MIN_DOWNLOAD_BUFFER_SIZE, crate::settings::MAX_DOWNLOAD_BUFFER_SIZE),

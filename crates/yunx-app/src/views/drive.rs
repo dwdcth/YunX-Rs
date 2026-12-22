@@ -207,10 +207,14 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
 
                 ui.row().gap(6).items_center().children(|ui| {
                     ui.container(Style::row().w(180)).children(|ui| {
-                        ui.text_input(&mut app.drive_filter)
+                        let r = ui.text_input(&mut app.drive_filter)
                             .placeholder("筛选当前目录…")
                             .clearable()
-                            .w_fill();
+                            .w_fill().response();
+                        if r.focused() {
+                            // Esc-隐藏到托盘防误伤：输入框聚焦时上报
+                            app.text_editing = true;
+                        }
                     });
                     if ui.button("新建文件夹").outline().small().icon(IconName::FolderPlus).clicked() {
                         app.mkdir_name.clear();
@@ -370,9 +374,12 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
 
     // Mkdir dialog
     ui.dialog("drive_mkdir_modal").title("新建文件夹").children(|ui| {
-        ui.text_input(&mut app.mkdir_name)
+        let r = ui.text_input(&mut app.mkdir_name)
             .placeholder("请输入文件夹名称")
-            .w_fill();
+            .w_fill().response();
+        if r.focused() {
+            app.text_editing = true;
+        }
         ui.row().w_fill().justify_end().gap(8).children(|ui| {
             if ui.button("取消").outline().clicked() {
                 ui.close_dialog("drive_mkdir_modal");
@@ -392,9 +399,12 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
 
     // Rename dialog
     ui.dialog("drive_rename_modal").title("重命名").children(|ui| {
-        ui.text_input(&mut app.rename_new_name)
+        let r = ui.text_input(&mut app.rename_new_name)
             .placeholder("新名称")
-            .w_fill();
+            .w_fill().response();
+        if r.focused() {
+            app.text_editing = true;
+        }
         ui.row().w_fill().justify_end().gap(8).children(|ui| {
             if ui.button("取消").outline().clicked() {
                 ui.close_dialog("drive_rename_modal");
@@ -417,12 +427,18 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
     // Share create dialog
     ui.dialog("drive_share_modal").title("创建分享链接").children(|ui| {
         ui.text(format!("已选 {} 个项目", app.drive_selected.len())).text_sm().muted();
-        ui.text_input(&mut app.share_create_title)
+        let r = ui.text_input(&mut app.share_create_title)
             .placeholder("分享标题（可选）")
-            .w_fill();
-        ui.text_input(&mut app.share_create_pass)
+            .w_fill().response();
+        if r.focused() {
+            app.text_editing = true;
+        }
+        let r = ui.text_input(&mut app.share_create_pass)
             .placeholder("提取码（可选）")
-            .w_fill();
+            .w_fill().response();
+        if r.focused() {
+            app.text_editing = true;
+        }
         ui.row().w_fill().justify_end().gap(8).children(|ui| {
             if ui.button("取消").outline().clicked() {
                 ui.close_dialog("drive_share_modal");
