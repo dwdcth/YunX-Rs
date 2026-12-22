@@ -1,0 +1,123 @@
+--- a/backend/src/common/proxy.rs
++++ b/backend/src/common/proxy.rs
+@@ -36,6 +36,12 @@
+     /// 设为 false 适用于内网环境中直连本身不通的场景
+     #[serde(default = "default_allow_fallback")]
+     pub allow_fallback: bool,
++    /// 忽略 TLS/SSL 证书校验（对齐 YunX 全局「忽略证书错误」选项）
++    #[serde(default)]
++    pub ignore_ssl: bool,
++    /// 直连模式是否显式禁用环境变量代理（true 时在 ProxyType::None 下调用 no_proxy）
++    #[serde(default)]
++    pub no_proxy: bool,
+ }
+ 
+ fn default_allow_fallback() -> bool {
+@@ -51,6 +57,8 @@
+             username: None,
+             password: None,
+             allow_fallback: true,
++            ignore_ssl: false,
++            no_proxy: false,
+         }
+     }
+ }
+@@ -158,9 +166,18 @@
+     /// - `None` 类型返回未修改的 builder
+     /// - 其他类型调用 `builder.proxy()` 设置代理
+     pub fn apply_to_builder(&self, builder: ClientBuilder) -> Result<ClientBuilder> {
+-        match self.to_reqwest_proxy()? {
+-            Some(proxy) => Ok(builder.proxy(proxy)),
+-            None => Ok(builder),
+-        }
++        let mut builder = builder;
++        if self.ignore_ssl {
++            builder = builder.danger_accept_invalid_certs(true);
++        }
++        match self.to_reqwest_proxy()? {
++            Some(proxy) => Ok(builder.proxy(proxy)),
++            None => {
++                if self.no_proxy {
++                    builder = builder.no_proxy();
++                }
++                Ok(builder)
++            }
++        }
+     }
+ }
+--- a/backend/src/netdisk/client.rs
++++ b/backend/src/netdisk/client.rs
+@@ -1021,6 +1021,51 @@
+         &self.user_auth.bduss
+     }
+ 
++    /// 获取当前客户端使用的移动端 User-Agent（与 LocateSign / 下载直链保持一致）
++    pub fn mobile_user_agent(&self) -> &str {
++        &self.mobile_user_agent
++    }
++
++    /// 获取当前客户端使用的 Web 端 User-Agent
++    pub fn web_user_agent(&self) -> &str {
++        &self.web_user_agent
++    }
++
++    /// 默认移动端 User-Agent 常量（供下载器在无客户端实例时对齐请求头）
++    pub fn default_mobile_ua() -> &'static str {
++        "netdisk;P2SP;3.0.0.8;netdisk;11.12.3;ANG-AN00;android-android;10.0;JSbridge4.4.0;jointBridge;1.1.0;"
++    }
++
++    /// 查询当前账号空间配额（返回 `(total_bytes, used_bytes)`）
++    pub async fn get_quota(&self) -> Result<(u64, u64)> {
++        let url = format!(
++            "{}?checkfree=1&checkexpire=1",
++            crate::auth::constants::API_QUOTA
++        );
++        let resp = self
++            .client
++            .get(&url)
++            .header("Cookie", self.bduss_cookie_header())
++            .header("User-Agent", &self.web_user_agent)
++            .header("Referer", "https://pan.baidu.com/disk/main")
++            .send()
++            .await
++            .context("查询百度网盘空间配额失败")?;
++        let body = resp.text().await.context("读取配额响应失败")?;
++        let json: Value = serde_json::from_str(&body).context("解析配额 JSON 失败")?;
++        let errno = json.get("errno").and_then(|v| v.as_i64()).unwrap_or(-1);
++        if errno != 0 {
++            anyhow::bail!(
++                "查询百度网盘空间配额失败: errno={}, errmsg={}",
++                errno,
++                json.get("errmsg").and_then(|v| v.as_str()).unwrap_or("")
++            );
++        }
++        let total = json.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
++        let used = json.get("used").and_then(|v| v.as_u64()).unwrap_or(0);
++        Ok((total, used))
++    }
++
+     /// 获取文件列表
+     ///
+     /// # 参数
+--- a/backend/src/sign/devuid.rs
++++ b/backend/src/sign/devuid.rs
+@@ -17,7 +17,7 @@
+ ///
+ /// # 示例
+ /// ```
+-/// use baidu_netdisk_rust::sign::devuid::generate_devuid;
++/// use yunx_baidupcs::sign::devuid::generate_devuid;
+ /// let devuid = generate_devuid("test_bduss");
+ /// // 输出类似: "5D41402ABC4B2A76B9719D911017C592|0"
+ /// ```
+--- a/backend/src/sign/share_sign.rs
++++ b/backend/src/sign/share_sign.rs
+@@ -21,7 +21,7 @@
+ ///
+ /// # 示例
+ /// ```
+-/// use baidu_netdisk_rust::sign::share_sign::share_surl_info_sign;
++/// use yunx_baidupcs::sign::share_sign::share_surl_info_sign;
+ /// let sign = share_surl_info_sign(123456);
+ /// assert_eq!(sign.len(), 32);
+ /// ```

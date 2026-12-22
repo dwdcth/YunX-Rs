@@ -350,6 +350,8 @@ struct ParserRegexes {
     uc: Regex,
     xunlei: Regex,
     baidu: Regex,
+    baidu_init: Regex,
+    baidu_apaas: Regex,
     c139: Regex,
     pan123: Regex,
     pan123_sub: Regex,
@@ -372,7 +374,9 @@ fn regexes() -> &'static ParserRegexes {
         quark: Regex::new(r"(?i)pan\.quark\.cn/s/([A-Za-z0-9]+)").unwrap(),
         uc: Regex::new(r"(?i)drive\.uc\.cn/s/([A-Za-z0-9]+)").unwrap(),
         xunlei: Regex::new(r"(?i)pan\.xunlei\.com/s/([A-Za-z0-9_-]+)").unwrap(),
-        baidu: Regex::new(r"(?i)pan\.baidu\.com/s/(1[A-Za-z0-9_-]+)").unwrap(),
+        baidu: Regex::new(r"(?i)(?:pan|yun)\.baidu\.com/s/(1[A-Za-z0-9_-]+)").unwrap(),
+        baidu_init: Regex::new(r"(?i)(?:pan|yun)\.baidu\.com/share/init\?[^#\s]*?surl=([A-Za-z0-9_-]+)").unwrap(),
+        baidu_apaas: Regex::new(r"(?i)(?:pan|yun)\.baidu\.com/apaas/share\?[^#\s]*?surl=([A-Za-z0-9_-]+)").unwrap(),
         c139: Regex::new(r"(?i)yun\.139\.com/shareweb/.*?/w/i/([A-Za-z0-9_-]+)").unwrap(),
         pan123: Regex::new(r"(?i)123(?:865|pan)\.(?:com|cn)/s/([A-Za-z0-9]+-[A-Za-z0-9]+)").unwrap(),
         pan123_sub: Regex::new(r"(?i)share\.123pan\.cn/123pan/([A-Za-z0-9-]+)").unwrap(),
@@ -431,11 +435,28 @@ pub fn parse_share(text: &str) -> Option<ParsedShare> {
     simple!(quark, Quark, url);
     simple!(uc, Uc, url);
     simple!(xunlei, Xunlei, url);
-    // 百度 surl 不含开头的 "1"（verify/list 接口用 1 后面的部分）
+    // 百度个人版 /s/1xxx（surl 不含开头的 "1"）
     if let Some(sid) = group1(&re.baidu, &url) {
         let surl = sid.strip_prefix('1').unwrap_or(&sid).to_string();
         return Some(ParsedShare {
             share_id: surl,
+            pwd: pwd_from(&url, trimmed),
+            platform: SharePlatform::Baidu,
+        });
+    }
+    // 百度个人版 /share/init?surl=xxx
+    if let Some(sid) = group1(&re.baidu_init, &url) {
+        let surl = sid.strip_prefix('1').unwrap_or(&sid).to_string();
+        return Some(ParsedShare {
+            share_id: surl,
+            pwd: pwd_from(&url, trimmed),
+            platform: SharePlatform::Baidu,
+        });
+    }
+    // 百度企业版 /apaas/share?surl=xxx（前缀 apaas: 标记，由 BaiduPCS-Rust 引擎解析）
+    if let Some(surl) = group1(&re.baidu_apaas, &url) {
+        return Some(ParsedShare {
+            share_id: format!("apaas:{surl}"),
             pwd: pwd_from(&url, trimmed),
             platform: SharePlatform::Baidu,
         });
@@ -501,6 +522,18 @@ mod tests {
             ("https://www.ilanzou.com/s/ab12cd", SharePlatform::ILanzou, "ab12cd", None),
             ("https://wwap.lanzouj.com/iAB12c", SharePlatform::Lanzou, "iAB12c", None),
             ("https://www.lanzoux.com/iAB12c?pwd=xyz9", SharePlatform::Lanzou, "iAB12c", Some("xyz9")),
+            (
+                "https://pan.baidu.com/share/init?surl=abcDEF12&pwd=9876",
+                SharePlatform::Baidu,
+                "abcDEF12",
+                Some("9876"),
+            ),
+            (
+                "https://pan.baidu.com/apaas/share?surl=entXYZ99&pwd=abcd",
+                SharePlatform::Baidu,
+                "apaas:entXYZ99",
+                Some("abcd"),
+            ),
         ];
         for (text, platform, share_id, pwd) in cases {
             let parsed = parse_share(text).unwrap_or_else(|| panic!("应识别: {text}"));

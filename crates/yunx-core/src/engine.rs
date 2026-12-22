@@ -1356,6 +1356,7 @@ fn settings_list() -> CmdResult {
             "proxyPort": s.proxy_port(),
             "http2Enabled": s.http2_enabled(),
             "downloadEngine": s.download_engine(),
+            "baiduEngine": s.baidu_engine(),
             "btDhtEnabled": s.bt_dht_enabled(),
             "btTrackers": s.bt_trackers(),
             "quarkNoSaveDownload": s.quark_no_save_download(),
@@ -1425,6 +1426,10 @@ fn settings_set(req: &Value) -> CmdResult {
         "proxyPort" => prefs.put_int("proxy_port", as_i32().clamp(1, 65535)),
         "http2Enabled" => prefs.put_bool("http2_enabled", as_bool()),
         "downloadEngine" => prefs.put("download_engine", &value),
+        "baiduEngine" => {
+            s.set_baidu_engine(&value);
+            crate::cloud::baidu::clear_session_cache();
+        }
         "btDhtEnabled" => prefs.put_bool("bt_dht_enabled", as_bool()),
         "btTrackers" => s.set_bt_trackers(&value),
         "quarkNoSaveDownload" => prefs.put_bool("quark_no_save_download", as_bool()),

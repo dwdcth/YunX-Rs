@@ -140,8 +140,9 @@ pub fn download_headers(
             put("User-Agent", crate::cloud::xunlei::APP_UA);
         }
         Baidu => {
-            put("Cookie", credential);
-            put("User-Agent", crate::cloud::baidu::UA_NETDISK);
+            let (ua, cookie) = crate::cloud::baidu::active_download_headers(credential);
+            put("Cookie", &cookie);
+            put("User-Agent", &ua);
         }
         C139 => {
             put("User-Agent", crate::cloud::c139::PC_UA);
@@ -958,6 +959,7 @@ pub mod uc;
 pub mod starsea;
 pub mod xunlei;
 pub mod baidu;
+pub mod baidu_pcs;
 pub mod c139;
 pub mod pan123;
 pub mod pan115;

@@ -26,6 +26,20 @@ pub const APP_ID: &str = "250528";
 /// 临时转存目录名（对齐抓包）。
 pub const TEMP_DIR_NAME: &str = "YunX临时转存";
 
+/// 当前是否启用 `BaiduPCS-Rust` 防风控百度引擎（默认启用；切回 `"yunx"` 时走原版内置实现）。
+pub fn use_baidupcs_engine() -> bool {
+    crate::settings::SettingsRepository::new().baidu_engine() != crate::settings::BAIDU_ENGINE_YUNX
+}
+
+/// 返回当前生效百度引擎对应的下载请求头 `(User-Agent, Cookie)`。
+pub fn active_download_headers(credential: &str) -> (String, String) {
+    if use_baidupcs_engine() {
+        super::baidu_pcs::download_headers(credential)
+    } else {
+        (UA_NETDISK.to_string(), credential.to_string())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 进程内状态（BaiduApi 实例字段 / BaiduResolveRepository 缓存的对应物）
 // ---------------------------------------------------------------------------
@@ -126,7 +140,7 @@ async fn current_cookie() -> String {
     crate::db::global().baidu_primary().map(|a| a.cookie).unwrap_or_default()
 }
 
-async fn require_cred(cred: &str) -> crate::ApiResult<String> {
+pub(super) async fn require_cred(cred: &str) -> crate::ApiResult<String> {
     if cred.trim().is_empty() {
         Err("请先登录百度网盘".into())
     } else {
@@ -193,9 +207,10 @@ async fn refresh_bdstoken(cookie: &str) -> Option<String> {
     Some(token)
 }
 
-/// 清空 bdstoken 缓存（登出/切换账号时，避免旧 token 跨账号复用导致 errno=-6）。
-fn clear_session_cache() {
+/// 清空 bdstoken 与 BaiduPCS-Rust 客户端缓存（登出/切换账号/切换引擎时调用）。
+pub(crate) fn clear_session_cache() {
     *bdstoken_cache().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    super::baidu_pcs::clear_caches();
 }
 
 // ---------------------------------------------------------------------------
@@ -743,17 +758,23 @@ fn check_errno(json: &Value, fallback: &str) -> crate::ApiResult<()> {
 }
 
 /// 根目录约定：mod 层传 "" 时映射为 "/"。
-fn map_dir(dir: &str) -> String {
+pub(super) fn map_dir(dir: &str) -> String {
     if dir.trim().is_empty() || dir == "/" { "/".to_string() } else { dir.to_string() }
 }
 
 // ---------------------------------------------------------------------------
-// 冻结签名实现
+// 冻结签名实现（默认经 BaiduPCS-Rust 防风控核心分发；设为 "yunx" 时走原版内置）
 // ---------------------------------------------------------------------------
 
 pub async fn create_session(url: &str, pwd: Option<&str>, cred: &str) -> crate::ApiResult<ShareSession> {
+    if use_baidupcs_engine() {
+        return super::baidu_pcs::create_session(url, pwd, cred).await;
+    }
     let parsed = crate::share_link::parse_share(url).ok_or("无法识别分享链接")?;
     let surl = parsed.share_id;
+    if surl.starts_with("apaas:") {
+        return Err("企业版分享（/apaas/share）需使用 BaiduPCS-Rust 引擎，请在设置中切换百度网盘引擎".into());
+    }
     // 公共分享（pwd 为空）不强制提取码——跳过 verify，sekey 置空，
     // listShare 将不带 sekey 直接列出（抓包实证：公共分享无需 sekey/Cookie 即 errno=0）
     let effective_pwd = pwd.filter(|p| !p.trim().is_empty()).or(parsed.pwd.as_deref());
@@ -773,6 +794,9 @@ pub async fn create_session(url: &str, pwd: Option<&str>, cred: &str) -> crate::
 }
 
 pub async fn list_files(session: &ShareSession, dir_fid: &str, cred: &str) -> crate::ApiResult<Vec<CloudFile>> {
+    if use_baidupcs_engine() {
+        return super::baidu_pcs::list_files(session, dir_fid, cred).await;
+    }
     let cookie = require_cred(cred).await?;
     let sekey = {
         let s = session.stoken.clone();
@@ -884,6 +908,9 @@ async fn get_share_download_link_inner(
     cred: &str,
     skip_space_check: bool,
 ) -> crate::ApiResult<DownloadLink> {
+    if use_baidupcs_engine() {
+        return super::baidu_pcs::get_share_download_link(session, file, cred, skip_space_check).await;
+    }
     let cookie = require_cred(cred).await?;
     // 下载路径同样要先转存（占用空间）：单文件下载在此校验；批量时由调用方整批校验后跳过
     if !skip_space_check {
@@ -921,6 +948,9 @@ pub async fn transfer_file(
     cred: &str,
     skip_space_check: bool,
 ) -> crate::ApiResult<Option<String>> {
+    if use_baidupcs_engine() {
+        return super::baidu_pcs::transfer_file(session, file, to_dir_fid, cred, skip_space_check).await;
+    }
     let cookie = require_cred(cred).await?;
     if !skip_space_check {
         check_space(file, &cookie).await?;
@@ -930,22 +960,34 @@ pub async fn transfer_file(
     Ok(Some(result.fs_id))
 }
 
-pub async fn cleanup_temp_dir(_dir_fid: &str, _cred: &str) -> crate::ApiResult<()> {
-    // 百度取链后立即删除转存（deleteTransferred），无需事后清理
+pub async fn cleanup_temp_dir(dir_fid: &str, cred: &str) -> crate::ApiResult<()> {
+    if use_baidupcs_engine() {
+        return super::baidu_pcs::cleanup_temp_dir(dir_fid, cred).await;
+    }
+    // YunX 原生模式取链后立即删除转存（deleteTransferred），无需事后清理
     Ok(())
 }
 
 pub async fn ensure_batch_space(sizes: &[i64], cred: &str) -> crate::ApiResult<()> {
+    if use_baidupcs_engine() {
+        return super::baidu_pcs::ensure_batch_space(sizes, cred).await;
+    }
     crate::share_link::ensure_enough_space_for_batch(sizes, "百度", get_quota(cred).await).map(|_| ())
 }
 
 pub async fn cloud_list(dir_fid: &str) -> crate::ApiResult<Vec<CloudFile>> {
     let cookie = require_cred(&current_cookie().await).await?;
+    if use_baidupcs_engine() {
+        return super::baidu_pcs::cloud_list(dir_fid, &cookie).await;
+    }
     list_cloud_files(&map_dir(dir_fid), &cookie).await
 }
 
 pub async fn cloud_mkdir(dir_fid: &str, name: &str) -> crate::ApiResult<()> {
     let cookie = require_cred(&current_cookie().await).await?;
+    if use_baidupcs_engine() {
+        return super::baidu_pcs::cloud_mkdir(dir_fid, name, &cookie).await;
+    }
     let dir = map_dir(dir_fid);
     let path = if dir == "/" {
         format!("/{name}")
@@ -961,6 +1003,9 @@ pub async fn cloud_mkdir(dir_fid: &str, name: &str) -> crate::ApiResult<()> {
 
 pub async fn cloud_rename(file: &CloudFile, new_name: &str) -> crate::ApiResult<()> {
     let cookie = require_cred(&current_cookie().await).await?;
+    if use_baidupcs_engine() {
+        return super::baidu_pcs::cloud_rename(file, new_name, &cookie).await;
+    }
     let path = if file.fid_token.is_empty() { file.fid.clone() } else { file.fid_token.clone() };
     if rename_file(&path, new_name, &cookie).await? {
         Ok(())
@@ -971,6 +1016,9 @@ pub async fn cloud_rename(file: &CloudFile, new_name: &str) -> crate::ApiResult<
 
 pub async fn cloud_move(files: &[CloudFile], _target_fid: &str, target_path: Option<&str>) -> crate::ApiResult<()> {
     let cookie = require_cred(&current_cookie().await).await?;
+    if use_baidupcs_engine() {
+        return super::baidu_pcs::cloud_move(files, target_path, &cookie).await;
+    }
     let paths: Vec<String> = files
         .iter()
         .map(|f| if f.fid_token.is_empty() { f.fid.clone() } else { f.fid_token.clone() })
@@ -986,6 +1034,9 @@ pub async fn cloud_move(files: &[CloudFile], _target_fid: &str, target_path: Opt
 
 pub async fn cloud_delete(files: &[CloudFile]) -> crate::ApiResult<()> {
     let cookie = require_cred(&current_cookie().await).await?;
+    if use_baidupcs_engine() {
+        return super::baidu_pcs::cloud_delete(files, &cookie).await;
+    }
     let paths: Vec<String> = files
         .iter()
         .map(|f| if f.fid_token.is_empty() { f.fid.clone() } else { f.fid_token.clone() })
@@ -1002,11 +1053,17 @@ pub async fn cloud_quota() -> crate::ApiResult<Option<QuotaInfo>> {
     if cookie.is_empty() {
         return Ok(None);
     }
+    if use_baidupcs_engine() {
+        return super::baidu_pcs::cloud_quota(&cookie).await;
+    }
     Ok(get_quota(&cookie).await)
 }
 
 pub async fn cloud_download_link(file: &CloudFile) -> crate::ApiResult<DownloadLink> {
     let cookie = require_cred(&current_cookie().await).await?;
+    if use_baidupcs_engine() {
+        return super::baidu_pcs::cloud_download_link(file, &cookie).await;
+    }
     let dlink = file_metas_dlink(&file.fid, &cookie).await?;
     Ok(DownloadLink {
         fid: file.fid.clone(),
@@ -1020,6 +1077,11 @@ pub async fn cloud_download_link(file: &CloudFile) -> crate::ApiResult<DownloadL
 pub async fn cloud_create_share(fids: &[String], _title: &str, passcode: &str, expired_type: i32) -> crate::ApiResult<String> {
     let cookie = require_cred(&current_cookie().await).await?;
     let period = crate::share_link::share_expire::baidu_period(expired_type)?;
+    if use_baidupcs_engine() {
+        if let Some(link) = super::baidu_pcs::try_cloud_create_share(fids, period, passcode, &cookie).await? {
+            return Ok(link);
+        }
+    }
     let result = create_share_api(fids, period, passcode, &cookie).await?;
     Ok(result.link)
 }
@@ -1038,9 +1100,16 @@ pub async fn login_cookie(credential: &str, new_account: bool) -> crate::ApiResu
     if !is_valid_cookie(credential) {
         return Ok(false);
     }
-    // 校验通过后清空 bdstoken 缓存，避免旧账号的 bdstoken 跨账号复用导致 errno=-6
+    // 校验通过后清空 bdstoken 与 BaiduPCS 客户端缓存，避免跨账号复用导致 errno=-6
     clear_session_cache();
-    let nickname = fetch_nickname(credential).await.unwrap_or_else(|| "百度用户".into());
+    let nickname = if use_baidupcs_engine() {
+        match super::baidu_pcs::fetch_nickname_and_warm(credential).await {
+            Some(n) => n,
+            None => fetch_nickname(credential).await.unwrap_or_else(|| "百度用户".into()),
+        }
+    } else {
+        fetch_nickname(credential).await.unwrap_or_else(|| "百度用户".into())
+    };
     let db = crate::db::global();
     let existing = db.baidu_primary();
     let (id, is_primary, remark) = resolve_account_slot(existing.as_ref(), new_account, "baidu");

@@ -81,6 +81,16 @@ pub fn set_ignore_ssl(enabled: bool) {
     invalidate_caches();
 }
 
+/// 读取当前生效的代理与证书忽略状态（供 `yunx-baidupcs` 等子客户端保持一致）。
+pub fn current_proxy_and_ssl() -> (Option<(String, u16)>, bool) {
+    let cfg = config().read().map(|c| c.clone()).unwrap_or_default();
+    let proxy = match (cfg.proxy_host, cfg.proxy_port) {
+        (Some(h), p) if !h.is_empty() && p > 0 => Some((h, p)),
+        _ => None,
+    };
+    (proxy, cfg.ignore_ssl)
+}
+
 fn build_client(download: bool, no_redirect: bool) -> reqwest::Client {
     let cfg = config().read().map(|c| c.clone()).unwrap_or_default();
     let mut builder = reqwest::Client::builder()

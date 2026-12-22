@@ -36,6 +36,13 @@
                class="input input-bordered input-sm">
       </label>
       <label class="form-control">
+        <span class="label-text text-xs mb-1">百度网盘引擎（推荐 BaiduPCS-Rust 防风控）</span>
+        <select name="baidu_engine" class="select select-bordered select-sm">
+          <option value="baidupcs" {% if settings.baiduEngine != 'yunx' %}selected{% endif %}>BaiduPCS-Rust（默认·防风控）</option>
+          <option value="yunx" {% if settings.baiduEngine == 'yunx' %}selected{% endif %}>YunX 原生内置</option>
+        </select>
+      </label>
+      <label class="form-control">
         <span class="label-text text-xs mb-1">代理模式</span>
         <select name="proxy_mode" class="select select-bordered select-sm">
           <option value="direct" {% if settings.proxyMode == 'direct' %}selected{% endif %}>直连</option>

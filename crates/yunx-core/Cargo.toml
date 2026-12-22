@@ -32,6 +32,7 @@ sha1.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 url.workspace = true
+yunx-baidupcs = { path = "../yunx-baidupcs" }
 
 [dev-dependencies]
 tempfile.workspace = true

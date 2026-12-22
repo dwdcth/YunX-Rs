@@ -1,3 +1,6 @@
 [submodule "upstream/YunX-Desktop"]
 	path = upstream/YunX-Desktop
 	url = https://github.com/tidain/YunX-Desktop
+[submodule "vendor/BaiduPCS-Rust"]
+	path = vendor/BaiduPCS-Rust
+	url = https://github.com/komorebiCarry/BaiduPCS-Rust.git

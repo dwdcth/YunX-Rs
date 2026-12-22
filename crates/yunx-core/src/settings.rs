@@ -14,6 +14,9 @@ pub const PROXY_MODE_MANUAL: &str = "manual";
 pub const ENGINE_BUILTIN: &str = "builtin";
 pub const ENGINE_GOPEED: &str = "gopeed";
 
+pub const BAIDU_ENGINE_PCS: &str = "baidupcs";
+pub const BAIDU_ENGINE_YUNX: &str = "yunx";
+
 pub const PREVIEW_AUTO: &str = "auto";
 pub const PREVIEW_JAVA_FX: &str = "javafx";
 pub const PREVIEW_FFPLAY: &str = "ffplay";
@@ -336,6 +339,23 @@ impl SettingsRepository {
         }
     }
 
+    /// 百度网盘引擎：`baidupcs`（默认，基于 BaiduPCS-Rust 防风控核心）或 `yunx`（原版内置）。
+    pub fn baidu_engine(&self) -> String {
+        match self.prefs.get("baidu_engine").as_deref() {
+            Some(BAIDU_ENGINE_YUNX) => BAIDU_ENGINE_YUNX.to_string(),
+            _ => BAIDU_ENGINE_PCS.to_string(),
+        }
+    }
+
+    pub fn set_baidu_engine(&self, value: &str) {
+        let norm = if value.trim().eq_ignore_ascii_case(BAIDU_ENGINE_YUNX) {
+            BAIDU_ENGINE_YUNX
+        } else {
+            BAIDU_ENGINE_PCS
+        };
+        self.prefs.put("baidu_engine", norm);
+    }
+
     pub fn bt_trackers(&self) -> String {
         self.prefs.get_or("bt_trackers", "")
     }
@@ -470,5 +490,16 @@ mod tests {
         assert!(s.multi_source_active());
         s.disable_multi_source();
         assert!(!s.multi_source_active());
+    }
+
+    #[test]
+    fn baidu_engine_defaults_to_baidupcs_and_validates() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SettingsRepository::at_data_dir(dir.path());
+        assert_eq!(s.baidu_engine(), BAIDU_ENGINE_PCS);
+        s.set_baidu_engine("yunx");
+        assert_eq!(s.baidu_engine(), BAIDU_ENGINE_YUNX);
+        s.set_baidu_engine("unknown_value");
+        assert_eq!(s.baidu_engine(), BAIDU_ENGINE_PCS);
     }
 }

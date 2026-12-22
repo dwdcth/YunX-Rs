@@ -206,6 +206,8 @@ pub struct AppSettings {
     pub http2_enabled: bool,
     #[serde(default)]
     pub download_engine: String,
+    #[serde(default = "default_baidu_engine")]
+    pub baidu_engine: String,
     #[serde(default)]
     pub accept_prerelease_update: bool,
     pub github_mirror_prefix: Option<String>,
@@ -269,6 +271,9 @@ fn default_proxy_mode() -> String {
 fn default_enc_level() -> String {
     "loose".to_string()
 }
+fn default_baidu_engine() -> String {
+    "baidupcs".to_string()
+}
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -292,6 +297,7 @@ impl Default for AppSettings {
             proxy_port: 0,
             http2_enabled: true,
             download_engine: String::new(),
+            baidu_engine: default_baidu_engine(),
             accept_prerelease_update: false,
             github_mirror_prefix: None,
             bt_dht_enabled: true,

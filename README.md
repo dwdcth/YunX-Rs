@@ -65,7 +65,8 @@
 
 | 路径 | 说明 |
 | --- | --- |
-| `crates/yunx-core/` | **纯 Rust 核心**：60+ JSON 命令引擎（`engine.rs`）、SQLite/KV/设置/安全层、10 大网盘（夸克/UC/百度/迅雷/移动139/123/115/光鸭/蓝奏优享/蓝奏）+ 星海口令、7 平台视频解析（B站/抖音/小红书/微博/快手/AcFun/Pixiv）、内置多分片下载引擎（慢连接抢占 / C2 多源 / 直写 / DASH / HLS / MotionPhoto） |
+| `crates/yunx-baidupcs/` | 裁剪自 `vendor/BaiduPCS-Rust` 的纯 Rust 百度网盘防风控协议库（默认百度引擎：`LocateSign` + Web 预热 + 风控重试 + 分块删除 + 企业版 `/apaas/share`），构建期自动应用 `patches/baidupcs-rust/*.patch`，详见 [docs/baidupcs-rust-vendor.md](docs/baidupcs-rust-vendor.md) |
+| `crates/yunx-core/` | **纯 Rust 核心**：60+ JSON 命令引擎（`engine.rs`）、SQLite/KV/设置/安全层、10 大网盘（夸克/UC/百度双引擎/迅雷/移动139/123/115/光鸭/蓝奏优享/蓝奏）+ 星海口令、7 平台视频解析（B站/抖音/小红书/微博/快手/AcFun/Pixiv）、内置多分片下载引擎（慢连接抢占 / C2 多源 / 直写 / DASH / HLS / MotionPhoto） |
 | `crates/yunx-cdp/` | 系统 Chromium/Chrome/Edge 探测、WebSocket JSON-RPC、交互登录与无头提取 |
 | `crates/yunx-downloadd/` | 普通下载调度：`aria2-next`/`aria2c` RPC + 原生 `ftp://`/`ftps://` + Metalink 3→4 + 迅雷/快车/旋风解码 + 独立任务 SQLite |
 | `crates/yunx-pluginsys/` | QuickJS（`rquickjs`）UserScript 解析插件沙箱 |
@@ -73,6 +74,7 @@
 | `crates/yunx-cli/` | 命令行工具：本机 CDP 远程登录回传（`remote-login`）、凭证导出（`login-export`）、平台查询（`platforms`）与无界面冒烟自检（`smoke`） |
 | `crates/yunx-web/` | 远程 WebUI 服务端库与无图形依赖独立二进制 `yunx-web` |
 | `crates/yunx-app/` | CPUI 0.4.3 桌面主程序 `yunx`（含内置 WebUI 开关、`yunx serve` 无头模式与图标/`.desktop` 资源） |
+| `vendor/BaiduPCS-Rust/` | 上游 [BaiduPCS-Rust](https://github.com/komorebiCarry/BaiduPCS-Rust)（Apache-2.0）git submodule（保持只读干净，改动统一维护于 `patches/baidupcs-rust/`） |
 | `upstream/YunX-Desktop/` | 上游原版 git submodule（只读对照与同步源，当前 `8ee5495` / `v1.3.4`） |
 
 ---
@@ -121,6 +123,9 @@
 只需要 Rust 工具链（无需 JDK / Gradle / Node.js / OpenSSL 开发包）：
 
 ```bash
+# 0. 拉取含子仓库的完整源码
+git submodule update --init --recursive
+
 # 1. 安装 Rust 工具链（可选，使用 mise）
 mise install
 
@@ -130,7 +135,7 @@ cargo build --release
 # 3. 无界面冒烟自检（全程临时目录隔离）
 cargo run -p yunx-cli -- smoke
 
-# 4. 运行完整测试矩阵（259 项：核心单测 + 回环下载 + 引擎集成 + Axum 路由 + 真 Chromium 无头 + FTP/FTPS + 内置 aria2 探测）
+# 4. 运行完整测试矩阵（核心单测 + BaiduPCS-Rust 协议单测/属性测试 + 回环下载 + 引擎集成 + Axum 路由 + 真 Chromium 无头 + FTP/FTPS + 内置 aria2 探测）
 cargo test --workspace
 
 # 5. 使用 Zig 在单台 Linux 上交叉编译龙芯 LoongArch64 版 aria2-next（零 sysroot、零 libstdc++ 依赖）

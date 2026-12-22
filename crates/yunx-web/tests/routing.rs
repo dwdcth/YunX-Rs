@@ -286,3 +286,63 @@ async fn downloads_add_batch_submits_tasks_and_actions_return_200() {
     assert_eq!(status, 200, "删除动作（移除并删文件）应可用：{resp}");
     server.abort();
 }
+
+#[tokio::test]
+async fn settings_save_persists_baidu_engine() {
+    let (base, server) = spawn_server(true, None).await;
+    // 设置页应渲染百度引擎下拉项，默认选中 baidupcs
+    let (status, html) = raw_request(&base, "GET", "/settings", None, None).await;
+    assert_eq!(status, 200);
+    assert!(html.contains("name=\"baidu_engine\""), "设置页应包含百度引擎选择器");
+    assert!(html.contains("BaiduPCS-Rust"), "设置页应标注 BaiduPCS-Rust 引擎");
+
+    // 切换为 yunx 并落库
+    let form = "download_dir=&download_threads=&speed_limit=&baidu_engine=yunx&max_concurrent=&ignore_ssl=&bt_dht=&http2=";
+    let (status, body) = raw_request(
+        &base,
+        "POST",
+        "/api/settings/save",
+        Some(form),
+        Some("application/x-www-form-urlencoded"),
+    )
+    .await;
+    assert_eq!(status, 200, "切换百度引擎为 yunx 应成功：{body}");
+    let mut stored = String::new();
+    for _ in 0..50 {
+        stored = yunx_core::kv::named("settings")
+            .get("baidu_engine")
+            .unwrap_or_default();
+        if stored == "yunx" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(stored, "yunx");
+
+    // 切回默认 baidupcs
+    let form = "download_dir=&download_threads=&speed_limit=&baidu_engine=baidupcs&max_concurrent=&ignore_ssl=&bt_dht=&http2=";
+    let (status, body) = raw_request(
+        &base,
+        "POST",
+        "/api/settings/save",
+        Some(form),
+        Some("application/x-www-form-urlencoded"),
+    )
+    .await;
+    assert_eq!(status, 200, "切回默认 baidupcs 应成功：{body}");
+    for _ in 0..50 {
+        if yunx_core::kv::named("settings")
+            .get("baidu_engine")
+            .as_deref()
+            == Some("baidupcs")
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        yunx_core::kv::named("settings").get("baidu_engine").as_deref(),
+        Some("baidupcs")
+    );
+    server.abort();
+}

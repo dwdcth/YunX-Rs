@@ -1,0 +1,25 @@
+[package]
+name = "yunx-baidupcs"
+version.workspace = true
+edition = "2021"
+license = "Apache-2.0"
+description = "Curated pure-Rust Baidu Netdisk anti-risk engine adapted from vendor/BaiduPCS-Rust"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+chrono = { workspace = true, features = ["serde"] }
+md5 = "0.7"
+rand = "0.8"
+regex = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "stream", "rustls-tls", "multipart", "socks"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha1 = { workspace = true }
+tokio = { workspace = true }
+tracing = "0.1"
+url = { workspace = true }
+urlencoding = "2.1"
+
+[dev-dependencies]
+proptest = "1.4"

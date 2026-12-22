@@ -2231,6 +2231,8 @@ struct SettingsForm {
     #[serde(default)]
     speed_limit: String,
     #[serde(default)]
+    baidu_engine: String,
+    #[serde(default)]
     max_concurrent: String,
     #[serde(default)]
     proxy_mode: String,
@@ -2278,6 +2280,9 @@ async fn api_settings_save(
             let mb: f64 = form.speed_limit.trim().parse().unwrap_or(0.0);
             let bytes = (mb.max(0.0) * 1048576.0).round() as i64;
             let _ = rt.core.settings_set("downloadSpeedLimit", &bytes.to_string());
+        }
+        if !form.baidu_engine.trim().is_empty() {
+            let _ = rt.core.settings_set("baiduEngine", form.baidu_engine.trim());
         }
         if !form.max_concurrent.is_empty() {
             let _ = rt.core.settings_set("maxConcurrentDownloads", &form.max_concurrent);

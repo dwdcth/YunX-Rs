@@ -1,0 +1,719 @@
+//! 百度网盘 `BaiduPCS-Rust` 防风控引擎适配器。
+//!
+//! 基于 `crates/yunx-baidupcs`（裁剪自 `vendor/BaiduPCS-Rust` git submodule）：
+//! - 使用 `LocateSign`（`SHA1(SHA1(BDUSS) + uid + magic + time + devuid)`）+ `devuid`/`cuid` + 匹配移动端 UA；
+//! - 自动执行 Web 会话预热与 Cookie Jar 管理，并支持 `errno=8002/9019` 指数抖动重试、自动跳过 `nb.cache` 坏节点；
+//! - 删除默认走 `delete_files_chunked` 分块防风控（命中 `errno=132` 自动拆分+退避）；
+//! - 同时支持个人版 (`/s/...`, `/share/init`) 与企业版 (`/apaas/share`) 百度分享链接。
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use yunx_baidupcs::{
+    CookieLoginAuth, FileOperationItem, FileOperationOutcome, NetdiskClient, OnDup, ProxyConfig,
+    ProxyType, RenameItem, ShareKind, SharePageInfo, SharedFileInfo,
+};
+
+use crate::share_link::{CloudFile, DownloadLink, QuotaInfo, ShareSession};
+
+use super::baidu::{TEMP_DIR_NAME, map_dir, require_cred};
+
+type ClientCacheKey = (String, Option<(String, u16)>, bool);
+
+#[derive(Clone)]
+struct PcsShareCtx {
+    info: SharePageInfo,
+    token: Option<String>,
+}
+
+fn client_cache() -> &'static Mutex<HashMap<ClientCacheKey, Arc<NetdiskClient>>> {
+    static CACHE: OnceLock<Mutex<HashMap<ClientCacheKey, Arc<NetdiskClient>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn share_ctx_cache() -> &'static Mutex<HashMap<String, PcsShareCtx>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, PcsShareCtx>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn fs_id_path_cache() -> &'static Mutex<HashMap<String, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 清空 BaiduPCS-Rust 客户端、分享会话与路径缓存（切换账号或引擎时调用）。
+pub(crate) fn clear_caches() {
+    client_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    share_ctx_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    fs_id_path_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// 从当前 `yunx_core::http` 运行时状态构造与主 HTTP 客户端一致的 `ProxyConfig`。
+fn current_proxy_config() -> (Option<(String, u16)>, bool, ProxyConfig) {
+    let (proxy, ignore_ssl) = crate::http::current_proxy_and_ssl();
+    let cfg = match &proxy {
+        Some((host, port)) => ProxyConfig {
+            proxy_type: ProxyType::Http,
+            host: host.clone(),
+            port: *port,
+            username: None,
+            password: None,
+            allow_fallback: true,
+            ignore_ssl,
+            no_proxy: false,
+        },
+        None => ProxyConfig {
+            proxy_type: ProxyType::None,
+            host: String::new(),
+            port: 0,
+            username: None,
+            password: None,
+            allow_fallback: true,
+            ignore_ssl,
+            no_proxy: true,
+        },
+    };
+    (proxy, ignore_ssl, cfg)
+}
+
+/// 提取下载请求头（严格对齐 `BaiduPCS-Rust` 的 Android PCS UA 与纯 `BDUSS=...` Cookie）。
+pub(crate) fn download_headers(credential: &str) -> (String, String) {
+    let ua = yunx_baidupcs::mobile_user_agent().to_string();
+    let map = yunx_baidupcs::parse_cookie_string(credential);
+    let cookie = match map.get("BDUSS") {
+        Some(bduss) if !bduss.is_empty() => format!("BDUSS={bduss}"),
+        _ => credential.to_string(),
+    };
+    (ua, cookie)
+}
+
+/// 获取或创建并预热对应 Cookie / 代理 / SSL 配置的 `NetdiskClient`。
+async fn client_for_cookie(cookie: &str) -> crate::ApiResult<Arc<NetdiskClient>> {
+    let (proxy, ignore_ssl, proxy_cfg) = current_proxy_config();
+    let key = (cookie.to_string(), proxy, ignore_ssl);
+    if let Some(cached) = client_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(cached);
+    }
+
+    let login = CookieLoginAuth::new_with_proxy(Some(&proxy_cfg))
+        .map_err(|e| format!("初始化百度客户端失败：{e:#}"))?;
+    let user_auth = login
+        .login_with_cookies(cookie)
+        .await
+        .map_err(|e| format!("百度 Cookie 校验失败（请检查 BDUSS 是否有效）：{e:#}"))?;
+
+    let has_ptoken = user_auth
+        .ptoken
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let needs_warmup = has_ptoken
+        && (user_auth.panpsc.is_none()
+            || user_auth.csrf_token.is_none()
+            || user_auth.bdstoken.is_none());
+
+    let client = NetdiskClient::new_with_proxy(user_auth, Some(&proxy_cfg), None)
+        .map_err(|e| format!("创建 BaiduPCS 客户端失败：{e:#}"))?;
+
+    if needs_warmup {
+        // 最佳努力预热 Web 会话（获取 PANPSC/BAIDUID/bdstoken），失败不阻断基本 Locate 下载
+        let _ = client.perform_web_warmup().await;
+    }
+
+    let arc = Arc::new(client);
+    let mut guard = client_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 8 {
+        guard.clear();
+    }
+    guard.insert(key, Arc::clone(&arc));
+    Ok(arc)
+}
+
+/// 登录时最佳努力通过 `BaiduPCS-Rust` 拉取真实昵称并预填充客户端缓存。
+pub(crate) async fn fetch_nickname_and_warm(cookie: &str) -> Option<String> {
+    let client = client_for_cookie(cookie).await.ok()?;
+    let auth = client.user_auth();
+    auth.nickname
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let u = auth.username.trim();
+            (!u.is_empty()).then(|| u.to_string())
+        })
+}
+
+async fn get_quota_opt(client: &NetdiskClient) -> Option<QuotaInfo> {
+    let (total, used) = client.get_quota().await.ok()?;
+    Some(QuotaInfo {
+        used: used as i64,
+        total: total as i64,
+        used_in_trash: 0,
+    })
+}
+
+fn shared_file_to_cloud_file(f: SharedFileInfo, parent_dir: &str) -> CloudFile {
+    CloudFile {
+        fid: if f.is_dir {
+            f.path.clone()
+        } else {
+            f.fs_id.to_string()
+        },
+        fname: f.name,
+        fsize: f.size as i64,
+        isdir: f.is_dir,
+        pdir_fid: if f.is_dir {
+            f.path.clone()
+        } else {
+            parent_dir.to_string()
+        },
+        fid_token: f.path,
+        modify_time: String::new(),
+    }
+}
+
+fn canonical_share_id(kind: ShareKind, short_key: &str) -> String {
+    match kind {
+        ShareKind::Apaas => format!("apaas:{short_key}"),
+        ShareKind::Personal => short_key.strip_prefix('1').unwrap_or(short_key).to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 分享解析、列目录、转存与取直链
+// ---------------------------------------------------------------------------
+
+pub(crate) async fn create_session(
+    url: &str,
+    pwd: Option<&str>,
+    cred: &str,
+) -> crate::ApiResult<ShareSession> {
+    let cookie = require_cred(cred).await?;
+    let client = client_for_cookie(&cookie).await?;
+    let mut link = client
+        .parse_share_link(url)
+        .map_err(|e| format!("无法识别百度分享链接：{e:#}"))?;
+    let effective_pwd = pwd
+        .filter(|p| !p.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| link.password.clone());
+    link.password = effective_pwd.clone();
+
+    let page_info = client
+        .access_share_page_for(&link, true)
+        .await
+        .map_err(|e| format!("访问百度分享页面失败：{e:#}"))?;
+
+    let token = match effective_pwd {
+        Some(ref p) => Some(
+            client
+                .verify_share_password_for(&page_info, p)
+                .await
+                .map_err(|e| format!("校验提取码失败：{e:#}"))?,
+        ),
+        None => None,
+    };
+
+    let share_id = canonical_share_id(link.kind, &link.short_key);
+    share_ctx_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            share_id.clone(),
+            PcsShareCtx {
+                info: page_info,
+                token: token.clone(),
+            },
+        );
+
+    Ok(ShareSession {
+        share_id,
+        stoken: token.unwrap_or_default(),
+        title: String::new(),
+    })
+}
+
+pub(crate) async fn list_files(
+    session: &ShareSession,
+    dir_fid: &str,
+    cred: &str,
+) -> crate::ApiResult<Vec<CloudFile>> {
+    let cookie = require_cred(cred).await?;
+    let client = client_for_cookie(&cookie).await?;
+    let mut ctx = share_ctx_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&session.share_id)
+        .cloned()
+        .ok_or("百度分享会话已过期，请重新解析分享链接")?;
+
+    let is_root = dir_fid.trim().is_empty() || dir_fid == "/";
+    let mut all = Vec::new();
+    let mut page: u32 = 1;
+
+    if is_root {
+        loop {
+            let res = client
+                .list_share_files_for(&ctx.info, page, 100, ctx.token.as_deref())
+                .await
+                .map_err(|e| format!("列出百度分享目录失败：{e:#}"))?;
+            if !res.uk.is_empty() {
+                ctx.info.uk = res.uk.clone();
+                if ctx.info.share_uk.is_empty() {
+                    ctx.info.share_uk = res.uk;
+                }
+            }
+            if !res.shareid.is_empty() {
+                ctx.info.shareid = res.shareid;
+            }
+            let count = res.files.len();
+            all.extend(
+                res.files
+                    .into_iter()
+                    .map(|f| shared_file_to_cloud_file(f, "/")),
+            );
+            page += 1;
+            if count < 100 || page > 100 {
+                break;
+            }
+        }
+        share_ctx_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session.share_id.clone(), ctx);
+    } else {
+        loop {
+            let files = client
+                .list_share_files_in_dir_for(&ctx.info, dir_fid, page, 100, ctx.token.as_deref())
+                .await
+                .map_err(|e| format!("列出百度分享子目录失败：{e:#}"))?;
+            let count = files.len();
+            all.extend(
+                files
+                    .into_iter()
+                    .map(|f| shared_file_to_cloud_file(f, dir_fid)),
+            );
+            page += 1;
+            if count < 100 || page > 100 {
+                break;
+            }
+        }
+    }
+
+    Ok(all)
+}
+
+async fn ensure_temp_dir(client: &NetdiskClient) -> String {
+    let dir = format!("/{TEMP_DIR_NAME}");
+    if let Ok(list) = client.get_file_list("/", 1, 200).await {
+        if list.list.iter().any(|f| f.path == dir) {
+            return dir;
+        }
+    }
+    match client.create_folder(&dir).await {
+        Ok(resp) if resp.errno == 0 || resp.errno == -8 => dir,
+        _ => "/".to_string(),
+    }
+}
+
+pub(crate) async fn get_share_download_link(
+    session: &ShareSession,
+    file: &CloudFile,
+    cred: &str,
+    skip_space_check: bool,
+) -> crate::ApiResult<DownloadLink> {
+    let cookie = require_cred(cred).await?;
+    let client = client_for_cookie(&cookie).await?;
+    let ctx = share_ctx_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&session.share_id)
+        .cloned()
+        .ok_or("百度分享会话已过期，请重新解析分享链接")?;
+
+    if !skip_space_check {
+        let required = (file.fsize > 0).then_some(file.fsize);
+        crate::share_link::ensure_enough_space(required, "百度", get_quota_opt(&client).await)?;
+    }
+
+    let fs_id: u64 = file
+        .fid
+        .trim()
+        .parse()
+        .map_err(|_| format!("无效的百度文件 ID：{}", file.fid))?;
+    let dir_path = ensure_temp_dir(&client).await;
+
+    let tr = client
+        .transfer_share_files_for(&ctx.info, &[fs_id], &dir_path, None, ctx.token.as_deref())
+        .await
+        .map_err(|e| format!("转存百度分享文件失败：{e:#}"))?;
+    if !tr.success {
+        return Err(tr.error.unwrap_or_else(|| "转存百度分享文件失败".to_string()));
+    }
+
+    let transferred_path = tr
+        .transferred_paths
+        .first()
+        .cloned()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if dir_path == "/" {
+                format!("/{}", file.fname)
+            } else {
+                format!("{dir_path}/{}", file.fname)
+            }
+        });
+    let transferred_fs_id = tr
+        .transferred_fs_ids
+        .first()
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| file.fid.clone());
+
+    let dlink = client
+        .get_download_url(&transferred_path, 0)
+        .await
+        .map_err(|e| format!("获取百度 LocateSign 高速直链失败：{e:#}"))?;
+
+    // 保留临时转存至下载完成回调再由 cleanup_temp_dir 分块清理，
+    // 防止大文件分片续传或链接刷新中途 404/403
+    Ok(DownloadLink {
+        fid: transferred_fs_id,
+        filename: file.fname.clone(),
+        download_url: dlink,
+        size: file.fsize,
+        cleanup_dir_fid: Some(transferred_path),
+        ..Default::default()
+    })
+}
+
+pub(crate) async fn transfer_file(
+    session: &ShareSession,
+    file: &CloudFile,
+    to_dir_fid: &str,
+    cred: &str,
+    skip_space_check: bool,
+) -> crate::ApiResult<Option<String>> {
+    let cookie = require_cred(cred).await?;
+    let client = client_for_cookie(&cookie).await?;
+    let ctx = share_ctx_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&session.share_id)
+        .cloned()
+        .ok_or("百度分享会话已过期，请重新解析分享链接")?;
+
+    if !skip_space_check {
+        let required = (file.fsize > 0).then_some(file.fsize);
+        crate::share_link::ensure_enough_space(required, "百度", get_quota_opt(&client).await)?;
+    }
+
+    let fs_id: u64 = file
+        .fid
+        .trim()
+        .parse()
+        .map_err(|_| format!("无效的百度文件 ID：{}", file.fid))?;
+    let target = map_dir(to_dir_fid);
+    let tr = client
+        .transfer_share_files_for(&ctx.info, &[fs_id], &target, None, ctx.token.as_deref())
+        .await
+        .map_err(|e| format!("转存百度分享文件失败：{e:#}"))?;
+    if !tr.success {
+        return Err(tr.error.unwrap_or_else(|| "转存百度分享文件失败".to_string()));
+    }
+    Ok(tr.transferred_fs_ids.first().map(|id| id.to_string()))
+}
+
+pub(crate) async fn cleanup_temp_dir(dir_fid: &str, cred: &str) -> crate::ApiResult<()> {
+    let path = dir_fid.trim();
+    if path.is_empty() || !path.starts_with('/') {
+        return Ok(());
+    }
+    let cookie = match require_cred(cred).await {
+        Ok(c) => c,
+        Err(_) => return Ok(()),
+    };
+    let Ok(client) = client_for_cookie(&cookie).await else {
+        return Ok(());
+    };
+    let _ = client.delete_files_chunked(&[path.to_string()]).await;
+    Ok(())
+}
+
+pub(crate) async fn ensure_batch_space(sizes: &[i64], cred: &str) -> crate::ApiResult<()> {
+    let cookie = require_cred(cred).await?;
+    let quota = match client_for_cookie(&cookie).await {
+        Ok(client) => get_quota_opt(&client).await,
+        Err(_) => None,
+    };
+    crate::share_link::ensure_enough_space_for_batch(sizes, "百度", quota).map(|_| ())
+}
+
+// ---------------------------------------------------------------------------
+// 个人网盘管理
+// ---------------------------------------------------------------------------
+
+pub(crate) async fn cloud_list(dir_fid: &str, cookie: &str) -> crate::ApiResult<Vec<CloudFile>> {
+    let client = client_for_cookie(cookie).await?;
+    let dir = map_dir(dir_fid);
+    let mut all = Vec::new();
+    let mut page: u32 = 1;
+    let mut id_map_updates = Vec::new();
+
+    loop {
+        let resp = client
+            .get_file_list(&dir, page, 100)
+            .await
+            .map_err(|e| format!("列出百度网盘目录失败：{e:#}"))?;
+        let count = resp.list.len();
+        for item in resp.list {
+            let fid = item.fs_id.to_string();
+            id_map_updates.push((fid.clone(), item.path.clone()));
+            all.push(CloudFile {
+                fid,
+                fname: item.server_filename,
+                fsize: item.size as i64,
+                isdir: item.isdir == 1,
+                pdir_fid: dir.clone(),
+                fid_token: item.path,
+                modify_time: item.server_mtime.to_string(),
+            });
+        }
+        page += 1;
+        if count < 100 || page > 50 {
+            break;
+        }
+    }
+
+    if !id_map_updates.is_empty() {
+        let mut cache = fs_id_path_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() > 20_000 {
+            cache.clear();
+        }
+        for (fid, path) in id_map_updates {
+            cache.insert(fid, path);
+        }
+    }
+
+    Ok(all)
+}
+
+pub(crate) async fn cloud_mkdir(dir_fid: &str, name: &str, cookie: &str) -> crate::ApiResult<()> {
+    let client = client_for_cookie(cookie).await?;
+    let dir = map_dir(dir_fid);
+    let path = if dir == "/" {
+        format!("/{name}")
+    } else {
+        format!("{dir}/{name}")
+    };
+    let resp = client
+        .create_folder(&path)
+        .await
+        .map_err(|e| format!("创建目录失败：{e:#}"))?;
+    if resp.errno == 0 {
+        Ok(())
+    } else {
+        Err(format!("创建目录失败（errno={}）", resp.errno))
+    }
+}
+
+pub(crate) async fn cloud_rename(
+    file: &CloudFile,
+    new_name: &str,
+    cookie: &str,
+) -> crate::ApiResult<()> {
+    let client = client_for_cookie(cookie).await?;
+    let path = resolve_file_path(file);
+    let outcome = client
+        .rename_file(RenameItem {
+            path,
+            newname: new_name.to_string(),
+            id: file.fid.trim().parse().unwrap_or(0),
+        })
+        .await
+        .map_err(|e| format!("重命名失败：{e:#}"))?;
+    match outcome {
+        FileOperationOutcome::Success(_) => Ok(()),
+        FileOperationOutcome::Failed { message, .. } => Err(format!("重命名失败：{message}")),
+    }
+}
+
+pub(crate) async fn cloud_move(
+    files: &[CloudFile],
+    target_path: Option<&str>,
+    cookie: &str,
+) -> crate::ApiResult<()> {
+    let client = client_for_cookie(cookie).await?;
+    let dest = target_path.map(map_dir).unwrap_or_else(|| "/".to_string());
+    let items: Vec<FileOperationItem> = files
+        .iter()
+        .map(|f| {
+            let path = resolve_file_path(f);
+            let newname = path
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| f.fname.clone());
+            FileOperationItem {
+                path,
+                dest: dest.clone(),
+                newname,
+            }
+        })
+        .collect();
+    let outcome = client
+        .move_files(&items, Some(OnDup::Newcopy))
+        .await
+        .map_err(|e| format!("移动失败：{e:#}"))?;
+    match outcome {
+        FileOperationOutcome::Success(_) => Ok(()),
+        FileOperationOutcome::Failed { message, .. } => Err(format!("移动失败：{message}")),
+    }
+}
+
+pub(crate) async fn cloud_delete(files: &[CloudFile], cookie: &str) -> crate::ApiResult<()> {
+    let client = client_for_cookie(cookie).await?;
+    let paths: Vec<String> = files.iter().map(resolve_file_path).collect();
+    let resp = client
+        .delete_files_chunked(&paths)
+        .await
+        .map_err(|e| format!("删除失败：{e:#}"))?;
+    if resp.success {
+        Ok(())
+    } else {
+        Err(resp
+            .error
+            .unwrap_or_else(|| format!("删除失败（errno={:?}）", resp.errno)))
+    }
+}
+
+pub(crate) async fn cloud_quota(cookie: &str) -> crate::ApiResult<Option<QuotaInfo>> {
+    let client = client_for_cookie(cookie).await?;
+    Ok(get_quota_opt(&client).await)
+}
+
+pub(crate) async fn cloud_download_link(
+    file: &CloudFile,
+    cookie: &str,
+) -> crate::ApiResult<DownloadLink> {
+    let client = client_for_cookie(cookie).await?;
+    let path = resolve_file_path(file);
+    let dlink = if path.starts_with('/') {
+        client
+            .get_download_url(&path, 0)
+            .await
+            .map_err(|e| format!("获取百度 LocateSign 直链失败：{e:#}"))?
+    } else {
+        let fs_id: u64 = file
+            .fid
+            .trim()
+            .parse()
+            .map_err(|_| format!("无效的百度文件 ID：{}", file.fid))?;
+        let resp = client
+            .get_locate_download_urls(&[fs_id])
+            .await
+            .map_err(|e| format!("获取百度 LocateSign 直链失败：{e:#}"))?;
+        let urls = resp
+            .list
+            .into_iter()
+            .next()
+            .map(|info| info.dlink)
+            .unwrap_or_default();
+        urls.into_iter()
+            .find(|u| !u.url.starts_with("http://nb.cache") && !u.url.starts_with("https://nb.cache"))
+            .map(|u| u.url)
+            .ok_or("未返回可用的下载链接")?
+    };
+
+    Ok(DownloadLink {
+        fid: file.fid.clone(),
+        filename: file.fname.clone(),
+        download_url: dlink,
+        size: file.fsize,
+        ..Default::default()
+    })
+}
+
+/// 若调用方传入的 `fids` 均为路径或可从 `fs_id_path_cache` 映射为路径，则通过 `BaiduPCS-Rust::share_set` 创建；
+/// 返回 `Ok(None)` 时由上层回退到基于 `fid_list` 的 `/share/set` 接口。
+pub(crate) async fn try_cloud_create_share(
+    fids: &[String],
+    period: i32,
+    passcode: &str,
+    cookie: &str,
+) -> crate::ApiResult<Option<String>> {
+    let paths = {
+        let cache = fs_id_path_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(fids.len());
+        for fid in fids {
+            if fid.starts_with('/') {
+                out.push(fid.clone());
+            } else if let Some(p) = cache.get(fid) {
+                out.push(p.clone());
+            } else {
+                return Ok(None);
+            }
+        }
+        out
+    };
+
+    let client = client_for_cookie(cookie).await?;
+    let resp = client
+        .share_set(&paths, period, passcode)
+        .await
+        .map_err(|e| format!("创建百度分享失败：{e:#}"))?;
+    if resp.is_success() && !resp.link.trim().is_empty() {
+        Ok(Some(resp.link))
+    } else {
+        Err(format!("创建百度分享失败：{}", resp.error_reason()))
+    }
+}
+
+fn resolve_file_path(file: &CloudFile) -> String {
+    if !file.fid_token.trim().is_empty() {
+        return file.fid_token.clone();
+    }
+    if file.fid.starts_with('/') {
+        return file.fid.clone();
+    }
+    if let Some(p) = fs_id_path_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&file.fid)
+        .cloned()
+    {
+        return p;
+    }
+    file.fid.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_headers_extracts_pure_bduss_and_pcs_ua() {
+        let (ua, cookie) = download_headers("BAIDUID=111; BDUSS=secret_val; STOKEN=222; PANPSC=333");
+        assert!(ua.starts_with("netdisk;P2SP;3.0.0.8;"), "unexpected UA: {ua}");
+        assert_eq!(cookie, "BDUSS=secret_val");
+    }
+
+    #[test]
+    fn canonical_share_id_handles_personal_and_apaas() {
+        assert_eq!(canonical_share_id(ShareKind::Personal, "1AbCdEf"), "AbCdEf");
+        assert_eq!(canonical_share_id(ShareKind::Personal, "AbCdEf"), "AbCdEf");
+        assert_eq!(canonical_share_id(ShareKind::Apaas, "xyz123"), "apaas:xyz123");
+    }
+}

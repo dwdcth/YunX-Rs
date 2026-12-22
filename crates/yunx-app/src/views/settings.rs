@@ -328,6 +328,35 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                     });
                 });
 
+                // 百度网盘双引擎切换（默认 BaiduPCS-Rust 防风控核心，可按需切回 YunX 原生内置）
+                ui.container(card_style(&t)).children(|ui| {
+                    ui.row().w_fill().justify_between().items_center().children(|ui| {
+                        ui.row().gap(8).items_center().children(|ui| {
+                            ui.text("百度网盘引擎").font_semibold();
+                            if app.settings.baidu_engine != "yunx" {
+                                ui.badge("防风控推荐").tone(Tone::Success);
+                            } else {
+                                ui.badge("原版兼容").warning();
+                            }
+                        });
+                        let mut engine_val = if app.settings.baidu_engine == "yunx" {
+                            "yunx".to_string()
+                        } else {
+                            "baidupcs".to_string()
+                        };
+                        if ui.segmented(&mut engine_val).small().children(|g| {
+                            g.item("baidupcs".to_string(), "BaiduPCS-Rust（默认）");
+                            g.item("yunx".to_string(), "YunX 原生内置");
+                        }) {
+                            app.settings.baidu_engine = engine_val.clone();
+                            app.update_setting("baiduEngine", &engine_val);
+                        }
+                    });
+                    ui.text("BaiduPCS-Rust 使用 LocateSign 签名、匹配移动端 UA、Web 会话预热、风控指数退避与分块删除，显著降低触发百度网盘风控/封号风险，并同时支持企业版分享链接；若遇特殊兼容问题可随时切回 YunX 原生内置。")
+                        .text_size(12)
+                        .muted();
+                });
+
                 let aria2_ok = app.aria2_status.found && !app.aria2_status.bin_path.is_empty();
                 // #8：全局限速（预设胶囊 + 自定义 MB/s，写 settings 后 aria2 即时生效）
                 ui.container(card_style(&t)).children(|ui| {
