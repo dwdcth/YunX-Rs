@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=云析 YunX
+GenericName=Cloud Drive & Video Downloader
+Comment=云析原生桌面版（CPUI + Rust + 系统浏览器 CDP）
+Exec=yunx
+Icon=yunx-desktop
+Terminal=false
+Categories=Network;FileTransfer;Utility;
+StartupWMClass=yunx-desktop

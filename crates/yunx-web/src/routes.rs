@@ -1,0 +1,2578 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::{Form, Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tera::Context as TeraCtx;
+use yunx_core::{json_error, json_ok};
+use yunx_downloadd::IfExists;
+
+use crate::auth::{OnceTokenState, SESSION_COOKIE_NAME};
+use crate::config::fmt_bytes;
+use crate::path_guard::{list_subdirs, resolve_safe_save_dir};
+use crate::runtime::{AppState, CRED_EXPORT_FORMAT, CredentialExportFile};
+
+const ASSET_DAISYUI: &str = include_str!("../assets/daisyui.min.css");
+const ASSET_APP_CSS: &str = include_str!("../assets/app.css");
+const ASSET_HTMX: &str = include_str!("../assets/htmx.min.js");
+const ASSET_ALPINE: &str = include_str!("../assets/alpine.min.js");
+const ASSET_APP_JS: &str = include_str!("../assets/app.js");
+
+const CLOUD_PLATFORMS: &[(&str, &str, bool)] = &[
+    ("quark", "夸克网盘", true),
+    ("uc", "UC网盘", true),
+    ("xunlei", "迅雷云盘", true),
+    ("baidu", "百度网盘", true),
+    ("c139", "移动云盘", true),
+    ("pan123", "123云盘", false),
+    ("pan115", "115网盘", true),
+    ("guangya", "光鸭云盘", false),
+    ("ilanzou", "蓝奏优享", false),
+    ("lanzou", "蓝奏云", true),
+];
+
+const VIDEO_CDP_PLATFORMS: &[(&str, &str)] = &[
+    ("BILIBILI", "哔哩哔哩"),
+    ("XHS", "小红书"),
+    ("PIXIV", "Pixiv"),
+];
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    let public_routes = Router::new()
+        .route("/login", get(login_page).post(login_submit))
+        .route("/logout", post(logout_submit))
+        .route("/api/health", get(api_health))
+        .route("/api/auth/callback/{token}", post(api_remote_login_callback))
+        .route("/assets/daisyui.min.css", get(asset_daisyui))
+        .route("/assets/app.css", get(asset_app_css))
+        .route("/assets/htmx.min.js", get(asset_htmx))
+        .route("/assets/alpine.min.js", get(asset_alpine))
+        .route("/assets/app.js", get(asset_app_js));
+
+    let cli_dl_routes = Router::new()
+        .route("/downloads/yunx-cli", get(download_cli_default))
+        .route("/downloads/yunx-cli/{name}", get(download_cli_named));
+
+    let protected_routes = Router::new()
+        .route("/", get(page_resolve))
+        .route("/downloads", get(page_downloads))
+        .route("/drive", get(page_drive))
+        .route("/video", get(page_video))
+        .route("/accounts", get(page_accounts))
+        .route("/settings", get(page_settings))
+        .route("/api/dirs", get(api_dirs))
+        .route("/api/resolve", post(api_resolve))
+        .route("/api/history/clear", post(api_history_clear))
+        .route("/api/bookmarks/add", post(api_bookmark_add))
+        .route("/api/share/open", post(api_share_open))
+        .route("/api/share/nav", post(api_share_nav))
+        .route("/api/share/download-one", post(api_share_download_one))
+        .route("/api/share/download-batch", post(api_share_download_batch))
+        .route("/api/share/download-folder", post(api_share_download_folder))
+        .route("/api/github/download", post(api_github_download))
+        .route("/api/magnet/submit", post(api_magnet_submit))
+        .route("/api/downloads/partial", get(api_downloads_partial))
+        .route("/api/downloads/add", post(api_downloads_add))
+        .route("/api/downloads/submit-url", post(api_downloads_submit_url))
+        .route("/api/downloads/action", post(api_downloads_action))
+        .route("/api/drive/files", get(api_drive_files))
+        .route("/api/drive/mkdir", post(api_drive_mkdir))
+        .route("/api/drive/download", post(api_drive_download))
+        .route("/api/drive/delete", post(api_drive_delete))
+        .route("/api/video/parse", post(api_video_parse))
+        .route("/api/video/download", post(api_video_download))
+        .route("/api/accounts/list-partial", get(api_accounts_list_partial))
+        .route(
+            "/api/accounts/remote-login/start",
+            post(api_remote_login_start),
+        )
+        .route(
+            "/api/accounts/remote-login/status/{token}",
+            get(api_remote_login_status),
+        )
+        .route("/api/accounts/import-file", post(api_accounts_import_file))
+        .route("/api/accounts/cookie", post(api_accounts_cookie))
+        .route("/api/accounts/password", post(api_accounts_password))
+        .route("/api/accounts/primary", post(api_accounts_primary))
+        .route("/api/accounts/remove", post(api_accounts_remove))
+        .route(
+            "/api/accounts/backup/import",
+            post(api_accounts_backup_import),
+        )
+        .route(
+            "/api/accounts/backup/export",
+            post(api_accounts_backup_export),
+        )
+        .route("/api/settings/save", post(api_settings_save))
+        .route(
+            "/api/settings/fetch-trackers",
+            post(api_settings_fetch_trackers),
+        )
+        .route("/api/plugins/install-url", post(api_plugins_install_url))
+        .route("/api/plugins/install-file", post(api_plugins_install_file))
+        .route("/api/plugins/toggle", post(api_plugins_toggle))
+        .route("/api/plugins/delete", post(api_plugins_delete))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_auth_middleware,
+        ));
+
+    Router::new()
+        .merge(public_routes)
+        .merge(cli_dl_routes)
+        .merge(protected_routes)
+        .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
+        .with_state(state)
+}
+
+async fn require_auth_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !state.auth.is_required() {
+        return next.run(req).await;
+    }
+    let headers = req.headers();
+    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let tok = headers.get("x-yunx-token").and_then(|v| v.to_str().ok());
+    if state.auth.verify_cookie_or_header(cookie, auth, tok) {
+        return next.run(req).await;
+    }
+    if req.uri().path().starts_with("/api/") {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"ok": false, "error": "未授权，请先登录"})),
+        )
+            .into_response();
+    }
+    Redirect::to("/login").into_response()
+}
+
+fn base_ctx(state: &AppState, nav: &str) -> TeraCtx {
+    let mut ctx = TeraCtx::new();
+    ctx.insert("version", &state.version);
+    ctx.insert("nav", nav);
+    ctx.insert("auth_required", &state.auth.is_required());
+    ctx.insert("ignore_ssl", &yunx_host::ignore_ssl_cert());
+    ctx
+}
+
+fn render_html(state: &AppState, tpl: &str, ctx: &TeraCtx) -> Response {
+    match state.tera.render(tpl, ctx) {
+        Ok(body) => Html(body).into_response(),
+        Err(e) => {
+            let mut msg = format!("{e}");
+            let mut src = std::error::Error::source(&e);
+            while let Some(cause) = src {
+                msg.push_str(&format!("\n  caused by: {cause}"));
+                src = cause.source();
+            }
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Html(format!("<pre>模板渲染错误 ({tpl}): {msg}</pre>")),
+            )
+                .into_response()
+        }
+    }
+}
+
+fn render_html_toast(state: &AppState, tpl: &str, ctx: &TeraCtx, toast: &str, kind: &str) -> Response {
+    let mut resp = render_html(state, tpl, ctx);
+    attach_toast(&mut resp, toast, kind);
+    resp
+}
+
+fn attach_toast(resp: &mut Response, text: &str, kind: &str) {
+    let payload = json!({ "text": text, "kind": kind }).to_string();
+    let encoded = percent_encode_header(&payload);
+    if let Ok(hv) = HeaderValue::from_str(&encoded) {
+        resp.headers_mut().insert("X-YunX-Toast", hv);
+    }
+}
+
+fn toast_only(text: &str, kind: &str) -> Response {
+    let mut resp = (StatusCode::OK, "").into_response();
+    attach_toast(&mut resp, text, kind);
+    resp
+}
+
+fn percent_encode_header(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn safe_dir(state: &AppState, requested: &str) -> Result<String, String> {
+    let fallback = state.runtime.default_save_dir();
+    resolve_safe_save_dir(requested, state.config.download_root.as_deref(), &fallback)
+}
+
+fn is_authed_or_token(state: &AppState, headers: &HeaderMap, token: Option<&str>) -> bool {
+    if !state.auth.is_required() {
+        return true;
+    }
+    if let Some(tok) = token
+        && state.auth.is_valid_download_token(tok)
+    {
+        return true;
+    }
+    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let tok_hdr = headers.get("x-yunx-token").and_then(|v| v.to_str().ok());
+    state.auth.verify_cookie_or_header(cookie, auth, tok_hdr)
+}
+
+// ---- Static assets ----
+
+async fn asset_daisyui() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        ASSET_DAISYUI,
+    )
+        .into_response()
+}
+async fn asset_app_css() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        ASSET_APP_CSS,
+    )
+        .into_response()
+}
+async fn asset_htmx() -> Response {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        ASSET_HTMX,
+    )
+        .into_response()
+}
+async fn asset_alpine() -> Response {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        ASSET_ALPINE,
+    )
+        .into_response()
+}
+async fn asset_app_js() -> Response {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        ASSET_APP_JS,
+    )
+        .into_response()
+}
+
+// ---- Health & Auth ----
+
+async fn api_health(State(state): State<Arc<AppState>>) -> Response {
+    Json(json!({
+        "ok": true,
+        "app": "yunx-web",
+        "version": state.version,
+        "authRequired": state.auth.is_required(),
+    }))
+    .into_response()
+}
+
+async fn login_page(State(state): State<Arc<AppState>>) -> Response {
+    if !state.auth.is_required() {
+        return Redirect::to("/").into_response();
+    }
+    let mut ctx = base_ctx(&state, "login");
+    ctx.insert("error", &Option::<String>::None);
+    render_html(&state, "login.html", &ctx)
+}
+
+#[derive(Deserialize)]
+struct LoginForm {
+    password: String,
+}
+
+async fn login_submit(State(state): State<Arc<AppState>>, Form(form): Form<LoginForm>) -> Response {
+    if state.auth.verify_password(&form.password) {
+        let mut resp = Redirect::to("/").into_response();
+        let cookie = format!(
+            "{SESSION_COOKIE_NAME}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800",
+            state.auth.session_cookie_value()
+        );
+        if let Ok(hv) = HeaderValue::from_str(&cookie) {
+            resp.headers_mut().insert(header::SET_COOKIE, hv);
+        }
+        return resp;
+    }
+    let mut ctx = base_ctx(&state, "login");
+    ctx.insert("error", "密码或 Token 错误");
+    render_html(&state, "login.html", &ctx)
+}
+
+async fn logout_submit() -> Response {
+    let mut resp = Redirect::to("/login").into_response();
+    let cookie = format!("{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+// ---- CLI Binary Downloads ----
+
+#[derive(Deserialize)]
+struct CliQuery {
+    token: Option<String>,
+}
+
+async fn download_cli_default(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<CliQuery>,
+) -> Response {
+    if !is_authed_or_token(&state, &headers, q.token.as_deref()) {
+        return (StatusCode::UNAUTHORIZED, "未授权下载 yunx-cli").into_response();
+    }
+    let entries = state.config.resolve_cli_downloads();
+    let Some(first) = entries.first() else {
+        return (
+            StatusCode::NOT_FOUND,
+            "服务端未找到 yunx-cli，请通过 --cli-bin 或 --cli-dir 指定",
+        )
+            .into_response();
+    };
+    stream_file_download(&first.path, &first.name)
+}
+
+async fn download_cli_named(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<CliQuery>,
+) -> Response {
+    if !is_authed_or_token(&state, &headers, q.token.as_deref()) {
+        return (StatusCode::UNAUTHORIZED, "未授权下载 yunx-cli").into_response();
+    }
+    let entries = state.config.resolve_cli_downloads();
+    let Some(ent) = entries.into_iter().find(|e| e.name == name) else {
+        return (StatusCode::NOT_FOUND, "未找到指定的 yunx-cli 文件").into_response();
+    };
+    stream_file_download(&ent.path, &ent.name)
+}
+
+fn stream_file_download(path: &std::path::Path, name: &str) -> Response {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let mut resp = Response::new(Body::from(bytes));
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            let disp = format!("attachment; filename=\"{name}\"");
+            if let Ok(hv) = HeaderValue::from_str(&disp) {
+                resp.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
+            }
+            resp
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("读取文件失败: {e}"),
+        )
+            .into_response(),
+    }
+}
+
+// ---- Main Pages ----
+
+async fn page_resolve(State(state): State<Arc<AppState>>) -> Response {
+    let rt = state.runtime.clone();
+    let history = tokio::task::spawn_blocking(move || rt.core.link_history_list().unwrap_or_default())
+        .await
+        .unwrap_or_default();
+    let mut ctx = base_ctx(&state, "resolve");
+    ctx.insert("default_dir", &safe_dir(&state, "").unwrap_or_default());
+    ctx.insert("history", &history);
+    render_html(&state, "resolve.html", &ctx)
+}
+
+#[derive(Deserialize)]
+struct FilterQuery {
+    filter: Option<String>,
+}
+
+async fn page_downloads(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<FilterQuery>,
+) -> Response {
+    let filter = q.filter.unwrap_or_else(|| "all".to_string());
+    let mut ctx = build_downloads_ctx(&state, &filter).await;
+    ctx.insert("default_dir", &safe_dir(&state, "").unwrap_or_default());
+    render_html(&state, "downloads.html", &ctx)
+}
+
+async fn api_downloads_partial(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<FilterQuery>,
+) -> Response {
+    let filter = q.filter.unwrap_or_else(|| "all".to_string());
+    let ctx = build_downloads_ctx(&state, &filter).await;
+    render_html(&state, "partials/downloads_panel.html", &ctx)
+}
+
+async fn build_downloads_ctx(state: &AppState, filter: &str) -> TeraCtx {
+    let rt = state.runtime.clone();
+    let (cloud, normal, aria2) = tokio::task::spawn_blocking(move || {
+        let cloud = rt.core.download_list().map(|r| r.tasks).unwrap_or_default();
+        let normal = rt.normal_dl.list().unwrap_or_default();
+        let aria2 = rt.normal_dl.aria2_status();
+        (cloud, normal, aria2)
+    })
+    .await
+    .unwrap_or_default();
+
+    let mut active_count = 0usize;
+    let mut done_count = 0usize;
+    let mut total_speed = 0i64;
+    let mut rows: Vec<Value> = Vec::new();
+
+    for c in cloud {
+        let group = match c.status {
+            0 | 1 => {
+                active_count += 1;
+                total_speed += c.speed.max(0);
+                1
+            }
+            2 => 2,
+            3 => {
+                done_count += 1;
+                3
+            }
+            _ => 4,
+        };
+        let label = if !c.status_text.is_empty() {
+            c.status_text
+        } else {
+            match group {
+                1 => "下载中",
+                2 => "已暂停",
+                3 => "已完成",
+                _ => "失败",
+            }
+            .to_string()
+        };
+        let pct = if c.total > 0 {
+            ((c.downloaded as f64 / c.total as f64) * 100.0).clamp(0.0, 100.0) as i32
+        } else if group == 3 {
+            100
+        } else {
+            0
+        };
+        rows.push(json!({
+            "is_cloud": true,
+            "id": c.task_id,
+            "name": c.file_name,
+            "source_tag": c.platform,
+            "status_group": group,
+            "status_label": label,
+            "percent": pct,
+            "downloaded_text": fmt_bytes(c.downloaded),
+            "total_text": if c.total > 0 { fmt_bytes(c.total) } else { "—".to_string() },
+            "speed_text": if c.speed > 0 { format!("{}/s", fmt_bytes(c.speed)) } else { "—".to_string() },
+            "error": c.error.unwrap_or_default(),
+        }));
+    }
+
+    for n in normal {
+        let group = match n.status.as_str() {
+            "active" | "pending" | "queued" => {
+                active_count += 1;
+                total_speed += n.speed.max(0);
+                1
+            }
+            "paused" => 2,
+            "done" | "completed" => {
+                done_count += 1;
+                3
+            }
+            _ => 4,
+        };
+        let label = match n.status.as_str() {
+            "active" => "下载中",
+            "pending" | "queued" => "等待中",
+            "paused" => "已暂停",
+            "done" | "completed" => "已完成",
+            _ => "失败",
+        };
+        let pct = if n.size > 0 {
+            ((n.downloaded as f64 / n.size as f64) * 100.0).clamp(0.0, 100.0) as i32
+        } else if group == 3 {
+            100
+        } else {
+            0
+        };
+        rows.push(json!({
+            "is_cloud": false,
+            "id": n.id,
+            "name": if n.name.is_empty() { n.url } else { n.name },
+            "source_tag": n.engine,
+            "status_group": group,
+            "status_label": label,
+            "percent": pct,
+            "downloaded_text": fmt_bytes(n.downloaded),
+            "total_text": if n.size > 0 { fmt_bytes(n.size) } else { "—".to_string() },
+            "speed_text": if n.speed > 0 { format!("{}/s", fmt_bytes(n.speed)) } else { "—".to_string() },
+            "error": n.err,
+        }));
+    }
+
+    let filtered: Vec<Value> = rows
+        .into_iter()
+        .filter(|r| {
+            let g = r["status_group"].as_i64().unwrap_or(0);
+            match filter {
+                "active" => g == 1 || g == 2,
+                "done" => g == 3,
+                "failed" => g == 4,
+                _ => true,
+            }
+        })
+        .collect();
+
+    let mut ctx = base_ctx(state, "downloads");
+    ctx.insert("filter", filter);
+    ctx.insert("rows", &filtered);
+    ctx.insert("active_count", &active_count);
+    ctx.insert("done_count", &done_count);
+    ctx.insert(
+        "total_speed_text",
+        &if total_speed > 0 {
+            format!("{}/s", fmt_bytes(total_speed))
+        } else {
+            "0 B/s".to_string()
+        },
+    );
+    ctx.insert("aria2", &aria2);
+    ctx
+}
+
+async fn page_drive(State(state): State<Arc<AppState>>) -> Response {
+    let rt = state.runtime.clone();
+    let accounts = tokio::task::spawn_blocking(move || rt.core.accounts_list().unwrap_or_default())
+        .await
+        .unwrap_or_default();
+    let platforms: Vec<Value> = CLOUD_PLATFORMS
+        .iter()
+        .map(|(k, n, _)| {
+            let logged = accounts.iter().any(|a| a.platform.eq_ignore_ascii_case(k));
+            let short = match *k {
+                "quark" => "夸克",
+                "uc" => "UC",
+                "xunlei" => "迅雷",
+                "baidu" => "百度",
+                "c139" => "139",
+                "pan123" => "123",
+                "pan115" => "115",
+                "guangya" => "光鸭",
+                "ilanzou" => "优享",
+                _ => "蓝奏",
+            };
+            json!({ "key": k, "name": n, "short": short, "logged": logged })
+        })
+        .collect();
+    let mut ctx = base_ctx(&state, "drive");
+    ctx.insert("platforms", &platforms);
+    ctx.insert("active_platform", "quark");
+    render_html(&state, "drive.html", &ctx)
+}
+
+async fn page_video(State(state): State<Arc<AppState>>) -> Response {
+    let ctx = base_ctx(&state, "video");
+    render_html(&state, "video.html", &ctx)
+}
+
+async fn page_accounts(State(state): State<Arc<AppState>>) -> Response {
+    let mut ctx = build_accounts_ctx(&state).await;
+    let cdp_cloud: Vec<Value> = CLOUD_PLATFORMS
+        .iter()
+        .filter(|(_, _, cdp)| *cdp)
+        .map(|(k, n, _)| json!({ "key": k, "name": n }))
+        .collect();
+    let cdp_video: Vec<Value> = VIDEO_CDP_PLATFORMS
+        .iter()
+        .map(|(k, n)| json!({ "key": k, "name": n }))
+        .collect();
+    ctx.insert("cdp_cloud_platforms", &cdp_cloud);
+    ctx.insert("cdp_video_platforms", &cdp_video);
+    ctx.insert("cli_downloads", &state.config.resolve_cli_downloads());
+    render_html(&state, "accounts.html", &ctx)
+}
+
+async fn build_accounts_ctx(state: &AppState) -> TeraCtx {
+    let rt = state.runtime.clone();
+    let (cloud, video) = tokio::task::spawn_blocking(move || {
+        let c = rt.core.accounts_list().unwrap_or_default();
+        let v = rt.core.video_accounts_list().unwrap_or_default();
+        (c, v)
+    })
+    .await
+    .unwrap_or_default();
+    let mut ctx = base_ctx(state, "accounts");
+    ctx.insert("cloud_accounts", &cloud);
+    ctx.insert("video_accounts", &video);
+    ctx
+}
+
+async fn api_accounts_list_partial(State(state): State<Arc<AppState>>) -> Response {
+    let ctx = build_accounts_ctx(&state).await;
+    render_html(&state, "partials/accounts_list.html", &ctx)
+}
+
+async fn page_settings(State(state): State<Arc<AppState>>) -> Response {
+    let rt = state.runtime.clone();
+    let (settings, plugins, bookmarks, browser_custom, detected) = tokio::task::spawn_blocking(move || {
+        let s = rt.core.settings_list().unwrap_or_default();
+        let (p, _) = rt.plugins.lock().unwrap_or_else(|e| e.into_inner()).list();
+        let b = rt.core.bookmark_list().unwrap_or_default();
+        let bp = rt.core.kv_get("settings.browserPath").unwrap_or_default();
+        let det = yunx_cdp::find_chromium(if bp.is_empty() { None } else { Some(&bp) })
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "未检测到".to_string());
+        (s, p, b, bp, det)
+    })
+    .await
+    .unwrap_or_default();
+
+    let mut ctx = base_ctx(&state, "settings");
+    ctx.insert("settings", &settings);
+    ctx.insert("download_dir", &safe_dir(&state, "").unwrap_or_default());
+    ctx.insert("plugins", &plugins);
+    ctx.insert("bookmarks", &bookmarks);
+    ctx.insert("browser_path_custom", &browser_custom);
+    ctx.insert("detected_browser", &detected);
+    render_html(&state, "settings.html", &ctx)
+}
+
+// ---- Directory picker API ----
+
+#[derive(Deserialize)]
+struct DirQuery {
+    target: String,
+    path: Option<String>,
+}
+
+async fn api_dirs(State(state): State<Arc<AppState>>, Query(q): Query<DirQuery>) -> Response {
+    let fallback = state.runtime.default_save_dir();
+    let req = q.path.unwrap_or_default();
+    let mut ctx = TeraCtx::new();
+    ctx.insert("target", &q.target);
+    match list_subdirs(&req, state.config.download_root.as_deref(), &fallback) {
+        Ok((current, parent, entries)) => {
+            ctx.insert("current", &current);
+            ctx.insert("parent", &parent);
+            ctx.insert("entries", &entries);
+            ctx.insert("error", &Option::<String>::None);
+        }
+        Err(e) => {
+            ctx.insert("current", &fallback);
+            ctx.insert("parent", &Option::<String>::None);
+            ctx.insert("entries", &Vec::<Value>::new());
+            ctx.insert("error", &e);
+        }
+    }
+    render_html(&state, "partials/dir_picker.html", &ctx)
+}
+
+// ---- Resolve API ----
+
+#[derive(Deserialize)]
+struct ResolveForm {
+    input: String,
+    #[serde(default)]
+    pwd: String,
+    #[serde(default)]
+    save_dir: String,
+}
+
+async fn api_resolve(State(state): State<Arc<AppState>>, Form(form): Form<ResolveForm>) -> Response {
+    let mut raw = form.input.trim().to_string();
+    let mut ctx = TeraCtx::new();
+    if raw.is_empty() {
+        ctx.insert("error", "请输入链接");
+        return render_html(&state, "partials/resolve_result.html", &ctx);
+    }
+    let save_dir = match safe_dir(&state, &form.save_dir) {
+        Ok(d) => d,
+        Err(e) => {
+            ctx.insert("error", &e);
+            return render_html(&state, "partials/resolve_result.html", &ctx);
+        }
+    };
+    ctx.insert("save_dir", &save_dir);
+    ctx.insert("raw_url", &raw);
+    ctx.insert("pwd", &form.pwd);
+
+    let mut was_private = false;
+    match yunx_downloadd::decode_private_link(&raw) {
+        Ok(Some(unwrapped)) => {
+            raw = unwrapped;
+            was_private = true;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            ctx.insert("error", &e);
+            return render_html(&state, "partials/resolve_result.html", &ctx);
+        }
+    }
+    let lower = raw.to_ascii_lowercase();
+
+    if [
+        "bilibili.com", "b23.tv", "douyin.com", "xiaohongshu.com", "xhslink.com", "weibo.com",
+        "kuaishou.com", "acfun.cn", "pixiv.net",
+    ]
+    .iter()
+    .any(|d| lower.contains(d))
+    {
+        ctx.insert("error", &Option::<String>::None);
+        ctx.insert("kind", "video_redirect");
+        return render_html(&state, "partials/resolve_result.html", &ctx);
+    }
+
+    if lower.starts_with("magnet:?") {
+        let nd = state.runtime.normal_dl.clone();
+        let r = raw.clone();
+        let res = tokio::task::spawn_blocking(move || nd.magnet_resolve(&r))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        return match res {
+            Ok(info) => {
+                let files: Vec<Value> = info
+                    .files
+                    .iter()
+                    .map(|f| json!({ "index": f.index, "path": f.path, "size_text": fmt_bytes(f.length) }))
+                    .collect();
+                if let Ok(mut g) = state.last_magnet.lock() {
+                    *g = Some(info.clone());
+                }
+                ctx.insert("error", &Option::<String>::None);
+                ctx.insert("kind", "magnet");
+                ctx.insert("magnet", &json!({ "resolveId": info.resolve_id, "name": info.name, "files": files }));
+                render_html(&state, "partials/resolve_result.html", &ctx)
+            }
+            Err(e) => {
+                ctx.insert("error", &format!("磁力解析失败: {e}"));
+                render_html(&state, "partials/resolve_result.html", &ctx)
+            }
+        };
+    }
+
+    let is_direct = lower.starts_with("ed2k://")
+        || lower.starts_with("ftp://")
+        || lower.starts_with("ftps://")
+        || lower.starts_with("sftp://")
+        || lower.ends_with(".torrent")
+        || lower.ends_with(".metalink")
+        || lower.ends_with(".meta4");
+    let is_cloud_share = [
+        "pan.quark.cn", "drive.uc.cn", "pan.baidu.com", "yun.139.com", "123pan", "115.com",
+        "guangyapan", "ilanzou", "lanzou", "pan.xunlei.com",
+    ]
+    .iter()
+    .any(|d| lower.contains(d));
+    if is_direct
+        || (was_private
+            && !is_cloud_share
+            && (lower.starts_with("http://") || lower.starts_with("https://")))
+    {
+        let nd = state.runtime.normal_dl.clone();
+        let d = save_dir.clone();
+        let r = raw.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            nd.submit_opts(
+                &r,
+                &d,
+                yunx_downloadd::SubmitOpts {
+                    if_exists: IfExists::Rename,
+                },
+            )
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        return match res {
+            Ok(sr) => {
+                ctx.insert("error", &Option::<String>::None);
+                ctx.insert("kind", "message");
+                ctx.insert("message", &format!("已提交下载任务：{}", sr.name));
+                render_html_toast(&state, "partials/resolve_result.html", &ctx, "已加入下载队列", "success")
+            }
+            Err(e) => {
+                ctx.insert("error", &e);
+                render_html(&state, "partials/resolve_result.html", &ctx)
+            }
+        };
+    }
+
+    if lower.contains("github.com/") {
+        let core = state.runtime.core.clone();
+        let r = raw.clone();
+        let res = tokio::task::spawn_blocking(move || core.github_resolve(&r).map_err(|e| e.to_string()))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        return match res {
+            Ok(gh) if gh.ok => {
+                let assets: Vec<Value> = gh
+                    .assets
+                    .iter()
+                    .map(|a| json!({ "name": a.name, "url": a.url, "size_text": fmt_bytes(a.size) }))
+                    .collect();
+                ctx.insert("error", &Option::<String>::None);
+                ctx.insert("kind", "github");
+                ctx.insert("github", &json!({ "repo": gh.repo, "tag": gh.tag, "assets": assets }));
+                render_html(&state, "partials/resolve_result.html", &ctx)
+            }
+            Ok(gh) => {
+                ctx.insert("error", &gh.error.unwrap_or_else(|| "GitHub 解析失败".into()));
+                render_html(&state, "partials/resolve_result.html", &ctx)
+            }
+            Err(e) => {
+                ctx.insert("error", &e);
+                render_html(&state, "partials/resolve_result.html", &ctx)
+            }
+        };
+    }
+
+    // Plugin match
+    let matched_plugin = {
+        let pm = state.runtime.plugins.lock().unwrap_or_else(|e| e.into_inner());
+        let (list, _) = pm.list();
+        list.into_iter()
+            .find(|p| p.enabled && p.matches.iter().any(|m| yunx_pluginsys::glob_match(m, &raw)))
+    };
+    if let Some(p) = matched_plugin {
+        let pm = state.runtime.plugins.clone();
+        let r = raw.clone();
+        let pid = p.id.clone();
+        let pname = p.name.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            pm.lock().unwrap_or_else(|e| e.into_inner()).parse(&pid, &r)
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        return match res {
+            Ok(pr) if pr.ok => {
+                ctx.insert("error", &Option::<String>::None);
+                ctx.insert("kind", "plugin");
+                ctx.insert("plugin_name", &pname);
+                ctx.insert("plugin", &pr);
+                render_html(&state, "partials/resolve_result.html", &ctx)
+            }
+            Ok(pr) => {
+                ctx.insert("error", &pr.error);
+                render_html(&state, "partials/resolve_result.html", &ctx)
+            }
+            Err(e) => {
+                ctx.insert("error", &e);
+                render_html(&state, "partials/resolve_result.html", &ctx)
+            }
+        };
+    }
+
+    // Default: cloud share resolve
+    let core = state.runtime.core.clone();
+    let r = raw.clone();
+    let pwd = form.pwd.clone();
+    let res = tokio::task::spawn_blocking(move || core.share_resolve(&r, &pwd).map_err(|e| e.to_string()))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(detail) if detail.ok => {
+            let files_val = share_files_json(&detail.files);
+            if let Ok(mut g) = state.share_cache.lock() {
+                g.detail = Some(detail.clone());
+                g.files = detail.files.clone();
+                g.crumbs.clear();
+            }
+            ctx.insert("error", &Option::<String>::None);
+            ctx.insert("kind", "share");
+            ctx.insert("detail", &detail);
+            ctx.insert("files", &files_val);
+            ctx.insert("crumbs", &Vec::<(String, String)>::new());
+            render_html(&state, "partials/resolve_result.html", &ctx)
+        }
+        Ok(detail) => {
+            ctx.insert("error", &detail.error.unwrap_or_else(|| "分享解析失败".into()));
+            render_html(&state, "partials/resolve_result.html", &ctx)
+        }
+        Err(e) => {
+            ctx.insert("error", &e);
+            render_html(&state, "partials/resolve_result.html", &ctx)
+        }
+    }
+}
+
+fn share_files_json(files: &[yunx_core::ShareFile]) -> Vec<Value> {
+    files
+        .iter()
+        .map(|f| {
+            json!({
+                "fid": f.fid,
+                "fname": f.fname,
+                "fsize": f.fsize,
+                "isdir": f.isdir,
+                "fidToken": f.fid_token,
+                "size_text": fmt_bytes(f.fsize),
+            })
+        })
+        .collect()
+}
+
+async fn api_history_clear(State(state): State<Arc<AppState>>) -> Response {
+    let core = state.runtime.core.clone();
+    let _ = tokio::task::spawn_blocking(move || core.link_history_clear()).await;
+    let mut ctx = TeraCtx::new();
+    ctx.insert("error", &Option::<String>::None);
+    ctx.insert("kind", "history");
+    render_html_toast(&state, "partials/resolve_result.html", &ctx, "历史已清空", "info")
+}
+
+#[derive(Deserialize)]
+struct BookmarkForm {
+    link: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    platform: String,
+    #[serde(default)]
+    pwd: String,
+}
+
+async fn api_bookmark_add(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<BookmarkForm>,
+) -> Response {
+    let core = state.runtime.core.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        core.bookmark_add(&form.link, &form.title, &form.platform, &form.pwd, "分享")
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) if json_ok(&v) => toast_only("已加入收藏夹", "success"),
+        _ => toast_only("收藏失败", "error"),
+    }
+}
+
+#[derive(Deserialize)]
+struct ShareOpenForm {
+    fid: String,
+    name: String,
+}
+
+async fn api_share_open(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<ShareOpenForm>,
+) -> Response {
+    let core = state.runtime.core.clone();
+    let fid = form.fid.clone();
+    let res = tokio::task::spawn_blocking(move || core.share_list(&fid).map_err(|e| e.to_string()))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    let mut ctx = TeraCtx::new();
+    match res {
+        Ok(files) => {
+            let (detail, crumbs) = {
+                let mut g = state.share_cache.lock().unwrap_or_else(|e| e.into_inner());
+                g.files = files.clone();
+                g.crumbs.push((form.fid, form.name));
+                (g.detail.clone(), g.crumbs.clone())
+            };
+            ctx.insert("error", &Option::<String>::None);
+            ctx.insert("kind", "share");
+            ctx.insert("detail", &detail);
+            ctx.insert("files", &share_files_json(&files));
+            ctx.insert("crumbs", &crumbs);
+            ctx.insert("save_dir", &safe_dir(&state, "").unwrap_or_default());
+            ctx.insert("raw_url", "");
+            ctx.insert("pwd", "");
+            render_html(&state, "partials/resolve_result.html", &ctx)
+        }
+        Err(e) => {
+            ctx.insert("error", &e);
+            render_html(&state, "partials/resolve_result.html", &ctx)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ShareNavForm {
+    depth: usize,
+}
+
+async fn api_share_nav(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<ShareNavForm>,
+) -> Response {
+    let (target_fid, detail, crumbs) = {
+        let mut g = state.share_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if form.depth == 0 {
+            g.crumbs.clear();
+            let root = g
+                .detail
+                .as_ref()
+                .map(|d| d.dir_fid.clone())
+                .unwrap_or_else(|| "0".to_string());
+            (root, g.detail.clone(), g.crumbs.clone())
+        } else {
+            g.crumbs.truncate(form.depth);
+            let fid = g
+                .crumbs
+                .last()
+                .map(|(id, _)| id.clone())
+                .unwrap_or_else(|| "0".to_string());
+            (fid, g.detail.clone(), g.crumbs.clone())
+        }
+    };
+    let core = state.runtime.core.clone();
+    let res = tokio::task::spawn_blocking(move || core.share_list(&target_fid).map_err(|e| e.to_string()))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    let mut ctx = TeraCtx::new();
+    match res {
+        Ok(files) => {
+            if let Ok(mut g) = state.share_cache.lock() {
+                g.files = files.clone();
+            }
+            ctx.insert("error", &Option::<String>::None);
+            ctx.insert("kind", "share");
+            ctx.insert("detail", &detail);
+            ctx.insert("files", &share_files_json(&files));
+            ctx.insert("crumbs", &crumbs);
+            ctx.insert("save_dir", &safe_dir(&state, "").unwrap_or_default());
+            ctx.insert("raw_url", "");
+            ctx.insert("pwd", "");
+            render_html(&state, "partials/resolve_result.html", &ctx)
+        }
+        Err(e) => {
+            ctx.insert("error", &e);
+            render_html(&state, "partials/resolve_result.html", &ctx)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ShareOneForm {
+    idx: usize,
+    #[serde(default)]
+    save_dir: String,
+}
+
+async fn api_share_download_one(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<ShareOneForm>,
+) -> Response {
+    let dir = match safe_dir(&state, &form.save_dir) {
+        Ok(d) => d,
+        Err(e) => return toast_only(&e, "error"),
+    };
+    let file_opt = state
+        .share_cache
+        .lock()
+        .ok()
+        .and_then(|g| g.files.get(form.idx).cloned());
+    let Some(f) = file_opt else {
+        return toast_only("未找到该文件，请重新解析", "error");
+    };
+    let core = state.runtime.core.clone();
+    let fname = f.fname.clone();
+    let res = tokio::task::spawn_blocking(move || core.share_download(&f, &dir)).await;
+    match res {
+        Ok(Ok(v)) if json_ok(&v) => toast_only(&format!("已加入下载：{fname}"), "success"),
+        Ok(Ok(v)) => toast_only(&json_error(&v), "error"),
+        _ => toast_only("提交下载失败", "error"),
+    }
+}
+
+async fn api_share_download_batch(
+    State(state): State<Arc<AppState>>,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let mut save_dir = String::new();
+    let mut indices = Vec::new();
+    for (k, v) in pairs {
+        if k == "save_dir" {
+            save_dir = v;
+        } else if k == "idx"
+            && let Ok(i) = v.parse::<usize>()
+        {
+            indices.push(i);
+        }
+    }
+    if indices.is_empty() {
+        return toast_only("请先勾选要下载的项目", "warning");
+    }
+    let dir = match safe_dir(&state, &save_dir) {
+        Ok(d) => d,
+        Err(e) => return toast_only(&e, "error"),
+    };
+    let files: Vec<yunx_core::ShareFile> = state
+        .share_cache
+        .lock()
+        .ok()
+        .map(|g| indices.iter().filter_map(|i| g.files.get(*i).cloned()).collect())
+        .unwrap_or_default();
+    let count = files.len();
+    let core = state.runtime.core.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        for f in files {
+            if f.isdir {
+                let _ = core.share_folder_download(&f.fid, &f.fname, &dir);
+            } else {
+                let _ = core.share_download(&f, &dir);
+            }
+        }
+    })
+    .await;
+    toast_only(&format!("已提交 {count} 个任务到下载队列"), "success")
+}
+
+#[derive(Deserialize)]
+struct ShareFolderForm {
+    fid: String,
+    fname: String,
+    #[serde(default)]
+    save_dir: String,
+}
+
+async fn api_share_download_folder(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<ShareFolderForm>,
+) -> Response {
+    let dir = match safe_dir(&state, &form.save_dir) {
+        Ok(d) => d,
+        Err(e) => return toast_only(&e, "error"),
+    };
+    let core = state.runtime.core.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        core.share_folder_download(&form.fid, &form.fname, &dir)
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) if json_ok(&v) => toast_only("已发起整夹下载", "success"),
+        Ok(Ok(v)) => toast_only(&json_error(&v), "error"),
+        _ => toast_only("整夹下载失败", "error"),
+    }
+}
+
+#[derive(Deserialize)]
+struct GithubDlForm {
+    url: String,
+    name: String,
+    #[serde(default)]
+    save_dir: String,
+}
+
+async fn api_github_download(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<GithubDlForm>,
+) -> Response {
+    let dir = match safe_dir(&state, &form.save_dir) {
+        Ok(d) => d,
+        Err(e) => return toast_only(&e, "error"),
+    };
+    let core = state.runtime.core.clone();
+    let name = form.name.clone();
+    let res = tokio::task::spawn_blocking(move || core.github_download(&form.url, &form.name, &dir))
+        .await;
+    match res {
+        Ok(Ok(v)) if json_ok(&v) => toast_only(&format!("已加入下载：{name}"), "success"),
+        _ => toast_only("提交失败", "error"),
+    }
+}
+
+async fn api_magnet_submit(
+    State(state): State<Arc<AppState>>,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let mut resolve_id = String::new();
+    let mut save_dir = String::new();
+    let mut selected = Vec::new();
+    for (k, v) in pairs {
+        match k.as_str() {
+            "resolve_id" => resolve_id = v,
+            "save_dir" => save_dir = v,
+            "selected" => {
+                if let Ok(i) = v.parse::<i32>() {
+                    selected.push(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    let dir = match safe_dir(&state, &save_dir) {
+        Ok(d) => d,
+        Err(e) => return toast_only(&e, "error"),
+    };
+    let nd = state.runtime.normal_dl.clone();
+    let res = tokio::task::spawn_blocking(move || nd.magnet_submit(&resolve_id, &dir, &selected, ""))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(sr) => toast_only(&format!("已提交磁力任务：{}", sr.name), "success"),
+        Err(e) => toast_only(&e, "error"),
+    }
+}
+
+// ---- Downloads API ----
+
+async fn api_downloads_add(State(state): State<Arc<AppState>>, mut mp: Multipart) -> Response {
+    let mut source = String::new();
+    let mut save_dir = String::new();
+    let mut if_exists = "rename".to_string();
+    let mut ignore_ssl = false;
+    let mut uploaded_path: Option<std::path::PathBuf> = None;
+
+    while let Ok(Some(field)) = mp.next_field().await {
+        let name = field.name().unwrap_or_default().to_string();
+        match name.as_str() {
+            "source" => source = field.text().await.unwrap_or_default(),
+            "save_dir" => save_dir = field.text().await.unwrap_or_default(),
+            "if_exists" => if_exists = field.text().await.unwrap_or_else(|_| "rename".into()),
+            "ignore_ssl" => {
+                let v = field.text().await.unwrap_or_default();
+                ignore_ssl = matches!(v.as_str(), "1" | "true" | "on");
+            }
+            "file" => {
+                let fname = field.file_name().unwrap_or("upload.torrent").to_string();
+                if let Ok(bytes) = field.bytes().await
+                    && !bytes.is_empty()
+                {
+                    let up_dir = state.runtime.data_dir.join("uploads");
+                    let _ = std::fs::create_dir_all(&up_dir);
+                    let ts = chrono::Utc::now().timestamp_millis();
+                    let safe_name = yunx_downloadd::manager::sanitize_file_name(&fname);
+                    let dst = up_dir.join(format!("{ts}-{safe_name}"));
+                    if std::fs::write(&dst, &bytes).is_ok() {
+                        uploaded_path = Some(dst);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let final_src = if let Some(p) = uploaded_path {
+        p.to_string_lossy().into_owned()
+    } else {
+        source.trim().to_string()
+    };
+    let dir = match safe_dir(&state, &save_dir) {
+        Ok(d) => d,
+        Err(e) => {
+            let ctx = build_downloads_ctx(&state, "all").await;
+            return render_html_toast(&state, "partials/downloads_panel.html", &ctx, &e, "error");
+        }
+    };
+
+    // Apply inline ignore_ssl toggle immediately across runtime.
+    let rt = state.runtime.clone();
+    let _ = rt.core.settings_set("ignoreSslCert", if ignore_ssl { "true" } else { "false" });
+    rt.sync_ignore_ssl(ignore_ssl);
+
+    let nd = rt.normal_dl.clone();
+    let ie = IfExists::parse(&if_exists);
+    let res = tokio::task::spawn_blocking(move || {
+        nd.submit_opts(&final_src, &dir, yunx_downloadd::SubmitOpts { if_exists: ie })
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+
+    let ctx = build_downloads_ctx(&state, "all").await;
+    match res {
+        Ok(sr) => render_html_toast(
+            &state,
+            "partials/downloads_panel.html",
+            &ctx,
+            &format!("已加入下载：{}", sr.name),
+            "success",
+        ),
+        Err(e) => render_html_toast(&state, "partials/downloads_panel.html", &ctx, &e, "error"),
+    }
+}
+
+#[derive(Deserialize)]
+struct SubmitUrlForm {
+    source: String,
+    #[serde(default)]
+    save_dir: String,
+}
+
+async fn api_downloads_submit_url(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<SubmitUrlForm>,
+) -> Response {
+    let dir = match safe_dir(&state, &form.save_dir) {
+        Ok(d) => d,
+        Err(e) => return toast_only(&e, "error"),
+    };
+    let nd = state.runtime.normal_dl.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        nd.submit_opts(
+            &form.source,
+            &dir,
+            yunx_downloadd::SubmitOpts {
+                if_exists: IfExists::Rename,
+            },
+        )
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(sr) => toast_only(&format!("已加入下载：{}", sr.name), "success"),
+        Err(e) => toast_only(&e, "error"),
+    }
+}
+
+#[derive(Deserialize)]
+struct DlActionForm {
+    action: String,
+    #[serde(default)]
+    is_cloud: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    delete_local: String,
+    #[serde(default)]
+    filter: String,
+}
+
+async fn api_downloads_action(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<DlActionForm>,
+) -> Response {
+    let is_cloud = form.is_cloud == "1";
+    let del = form.delete_local == "1";
+    let id: i64 = form.id.parse().unwrap_or(0);
+    let rt = state.runtime.clone();
+    let action = form.action.clone();
+    let _ = tokio::task::spawn_blocking(move || match action.as_str() {
+        "pause" if is_cloud => {
+            let _ = rt.core.download_pause(id);
+        }
+        "pause" => {
+            let _ = rt.normal_dl.pause(id);
+        }
+        "resume" if is_cloud => {
+            let _ = rt.core.download_resume(id);
+        }
+        "resume" => {
+            let _ = rt.normal_dl.resume(id);
+        }
+        "redownload" if is_cloud => {
+            let _ = rt.core.download_redownload(id);
+        }
+        "remove" if is_cloud => {
+            let _ = rt.core.download_remove(id, del);
+        }
+        "remove" => {
+            if del {
+                let _ = rt.normal_dl.remove_file(id);
+            } else {
+                let _ = rt.normal_dl.remove(id);
+            }
+        }
+        "pause_all" => {
+            let _ = rt.core.download_pause_all();
+            rt.normal_dl.pause_all();
+        }
+        "resume_all" => {
+            let _ = rt.core.download_resume_all();
+            rt.normal_dl.resume_all();
+        }
+        "clear_completed" => {
+            let _ = rt.core.download_remove_completed(del);
+            let _ = rt.normal_dl.remove_completed(del);
+        }
+        _ => {}
+    })
+    .await;
+
+    let filter = if form.filter.is_empty() { "all" } else { form.filter.as_str() };
+    let ctx = build_downloads_ctx(&state, filter).await;
+    render_html(&state, "partials/downloads_panel.html", &ctx)
+}
+
+// ---- Drive API ----
+
+#[derive(Deserialize)]
+struct DriveQuery {
+    platform: String,
+    #[serde(default)]
+    dir_fid: String,
+}
+
+async fn api_drive_files(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DriveQuery>,
+) -> Response {
+    let dir_fid = if q.dir_fid.is_empty() { "0".to_string() } else { q.dir_fid };
+    let ctx = build_drive_ctx(&state, &q.platform, &dir_fid).await;
+    render_html(&state, "partials/drive_files.html", &ctx)
+}
+
+async fn build_drive_ctx(state: &AppState, platform: &str, dir_fid: &str) -> TeraCtx {
+    let rt = state.runtime.clone();
+    let p = platform.to_string();
+    let d = dir_fid.to_string();
+    let (res, quotas) = tokio::task::spawn_blocking(move || {
+        let l = rt.core.cloud_list(&p, &d).map_err(|e| e.to_string());
+        let q = rt.core.cloud_quota().unwrap_or_default();
+        (l, q)
+    })
+    .await
+    .unwrap_or_else(|e| (Err(e.to_string()), HashMap::new()));
+
+    let plat_name = CLOUD_PLATFORMS
+        .iter()
+        .find(|(k, _, _)| k.eq_ignore_ascii_case(platform))
+        .map(|(_, n, _)| *n)
+        .unwrap_or(platform);
+    let quota_text = quotas
+        .get(platform)
+        .and_then(|o| o.as_ref())
+        .map(|q| format!("{} / {}", fmt_bytes(q.used), fmt_bytes(q.total)))
+        .unwrap_or_default();
+
+    let mut ctx = TeraCtx::new();
+    ctx.insert("platform", platform);
+    ctx.insert("platform_name", plat_name);
+    ctx.insert("dir_fid", dir_fid);
+    ctx.insert("quota_text", &quota_text);
+    match res {
+        Ok(r) if r.ok => {
+            ctx.insert("error", &Option::<String>::None);
+            ctx.insert("files", &share_files_json(&r.files));
+        }
+        Ok(r) => {
+            ctx.insert("error", &r.error.unwrap_or_else(|| "加载目录失败".into()));
+            ctx.insert("files", &Vec::<Value>::new());
+        }
+        Err(e) => {
+            ctx.insert("error", &e);
+            ctx.insert("files", &Vec::<Value>::new());
+        }
+    }
+    ctx
+}
+
+#[derive(Deserialize)]
+struct DriveMkdirForm {
+    platform: String,
+    dir_fid: String,
+    name: String,
+}
+
+async fn api_drive_mkdir(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<DriveMkdirForm>,
+) -> Response {
+    let core = state.runtime.core.clone();
+    let p = form.platform.clone();
+    let d = form.dir_fid.clone();
+    let n = form.name.clone();
+    let _ = tokio::task::spawn_blocking(move || core.cloud_mkdir(&p, &n, &d)).await;
+    let ctx = build_drive_ctx(&state, &form.platform, &form.dir_fid).await;
+    render_html_toast(&state, "partials/drive_files.html", &ctx, "文件夹已创建", "success")
+}
+
+#[derive(Deserialize)]
+struct DriveDownloadForm {
+    platform: String,
+    fid: String,
+    fname: String,
+    #[serde(default)]
+    fsize: i64,
+    #[serde(default)]
+    fid_token: String,
+}
+
+async fn api_drive_download(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<DriveDownloadForm>,
+) -> Response {
+    let dir = match safe_dir(&state, "") {
+        Ok(d) => d,
+        Err(e) => return toast_only(&e, "error"),
+    };
+    let f = yunx_core::ShareFile {
+        fid: form.fid,
+        fname: form.fname.clone(),
+        fsize: form.fsize,
+        fid_token: form.fid_token,
+        ..Default::default()
+    };
+    let core = state.runtime.core.clone();
+    let p = form.platform;
+    let res = tokio::task::spawn_blocking(move || core.cloud_download(&p, &f, &dir)).await;
+    match res {
+        Ok(Ok(v)) if json_ok(&v) => toast_only(&format!("已加入下载：{}", form.fname), "success"),
+        Ok(Ok(v)) => toast_only(&json_error(&v), "error"),
+        _ => toast_only("下载提交失败", "error"),
+    }
+}
+
+#[derive(Deserialize)]
+struct DriveDeleteForm {
+    platform: String,
+    dir_fid: String,
+    fid: String,
+    fname: String,
+    #[serde(default)]
+    isdir: String,
+}
+
+async fn api_drive_delete(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<DriveDeleteForm>,
+) -> Response {
+    let f = yunx_core::ShareFile {
+        fid: form.fid,
+        fname: form.fname,
+        isdir: form.isdir == "1",
+        ..Default::default()
+    };
+    let core = state.runtime.core.clone();
+    let p = form.platform.clone();
+    let _ = tokio::task::spawn_blocking(move || core.cloud_delete(&p, &[f])).await;
+    let ctx = build_drive_ctx(&state, &form.platform, &form.dir_fid).await;
+    render_html_toast(&state, "partials/drive_files.html", &ctx, "已删除", "info")
+}
+
+// ---- Video API ----
+
+#[derive(Deserialize)]
+struct VideoParseForm {
+    url: String,
+    #[serde(default)]
+    mode: String,
+}
+
+async fn api_video_parse(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<VideoParseForm>,
+) -> Response {
+    let core = state.runtime.core.clone();
+    let u = form.url.clone();
+    let res = tokio::task::spawn_blocking(move || core.video_parse(&u, "").map_err(|e| e.to_string()))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    let mut ctx = TeraCtx::new();
+    ctx.insert("url", &form.url);
+    ctx.insert("mode", if form.mode.is_empty() { "merge" } else { &form.mode });
+    ctx.insert("default_dir", &safe_dir(&state, "").unwrap_or_default());
+    match res {
+        Ok(v) if v.ok => {
+            let medias: Vec<Value> = v
+                .medias
+                .iter()
+                .map(|m| {
+                    json!({
+                        "media_type": m.media_type,
+                        "url": m.url,
+                        "label": m.label,
+                        "isHls": m.is_hls,
+                        "size_text": if m.size > 0 { fmt_bytes(m.size) } else { "大小未知".into() },
+                    })
+                })
+                .collect();
+            ctx.insert("error", &Option::<String>::None);
+            ctx.insert(
+                "video",
+                &json!({
+                    "platform": v.platform,
+                    "title": v.title,
+                    "author": v.author,
+                    "content": v.content,
+                    "publishTime": v.publish_time,
+                    "qualities": v.qualities,
+                    "medias": medias,
+                }),
+            );
+        }
+        Ok(v) => {
+            ctx.insert("error", &v.error.unwrap_or_else(|| "视频解析失败".into()));
+        }
+        Err(e) => {
+            ctx.insert("error", &e);
+        }
+    }
+    render_html(&state, "partials/video_result.html", &ctx)
+}
+
+#[derive(Deserialize)]
+struct VideoDlForm {
+    url: String,
+    #[serde(default)]
+    quality_id: String,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    save_dir: String,
+}
+
+async fn api_video_download(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<VideoDlForm>,
+) -> Response {
+    let dir = match safe_dir(&state, &form.save_dir) {
+        Ok(d) => d,
+        Err(e) => return toast_only(&e, "error"),
+    };
+    let core = state.runtime.core.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        core.video_download(&form.url, &form.quality_id, &dir, &form.mode)
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) if json_ok(&v) => toast_only("视频下载任务已入队", "success"),
+        Ok(Ok(v)) => toast_only(&json_error(&v), "error"),
+        _ => toast_only("提交失败", "error"),
+    }
+}
+
+// ---- Accounts & Remote CDP Login API ----
+
+#[derive(Deserialize)]
+struct RemoteLoginStartForm {
+    platform: String,
+    #[serde(default)]
+    new_account: String,
+}
+
+async fn api_remote_login_start(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<RemoteLoginStartForm>,
+) -> Response {
+    let (is_video, plat) = if let Some(rest) = form.platform.strip_prefix("video:") {
+        (true, rest.to_string())
+    } else {
+        (false, form.platform.clone())
+    };
+    let new_account = form.new_account == "1";
+    let entry = state.auth.create_once_token(&plat, is_video, new_account);
+
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("127.0.0.1:8787");
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("http");
+    let server_url = format!("{scheme}://{host}");
+
+    let extra = format!(
+        "{}{}",
+        if is_video { " --video" } else { "" },
+        if new_account { " --new-account" } else { "" }
+    );
+    let cmd_local = format!(
+        "./yunx-cli remote-login --server {server_url} --token {} --platform {}{extra}",
+        entry.token, entry.platform
+    );
+    let has_cli = !state.config.resolve_cli_downloads().is_empty();
+    let cmd_oneliner = if has_cli {
+        format!(
+            "curl -fsSL '{server_url}/downloads/yunx-cli?token={}' -o /tmp/yunx-cli && chmod +x /tmp/yunx-cli && /tmp/yunx-cli remote-login --server {server_url} --token {} --platform {}{extra}",
+            entry.token, entry.token, entry.platform
+        )
+    } else {
+        String::new()
+    };
+
+    let mut ctx = TeraCtx::new();
+    ctx.insert("state", "pending");
+    ctx.insert("token", &entry.token);
+    ctx.insert("platform", &entry.platform);
+    ctx.insert("cmd_local", &cmd_local);
+    ctx.insert("cmd_oneliner", &cmd_oneliner);
+    render_html(&state, "partials/remote_login_status.html", &ctx)
+}
+
+async fn api_remote_login_status(
+    State(state): State<Arc<AppState>>,
+    Path(token): Path<String>,
+) -> Response {
+    let mut ctx = TeraCtx::new();
+    match state.auth.get_once_token(&token) {
+        Some(entry) => match entry.state {
+            OnceTokenState::Pending => {
+                ctx.insert("state", "pending");
+                ctx.insert("token", &entry.token);
+                ctx.insert("platform", &entry.platform);
+                ctx.insert("cmd_local", "（请在终端保持执行刚才生成的命令）");
+                ctx.insert("cmd_oneliner", "");
+            }
+            OnceTokenState::Success(msg) => {
+                ctx.insert("state", "success");
+                ctx.insert("message", &msg);
+            }
+            OnceTokenState::Failed(err) => {
+                ctx.insert("state", "failed");
+                ctx.insert("message", &err);
+            }
+        },
+        None => {
+            ctx.insert("state", "failed");
+            ctx.insert("message", "一次性登录 Token 已过期，请重新生成");
+        }
+    }
+    render_html(&state, "partials/remote_login_status.html", &ctx)
+}
+
+async fn api_remote_login_callback(
+    State(state): State<Arc<AppState>>,
+    Path(token): Path<String>,
+    Json(payload): Json<CredentialExportFile>,
+) -> Response {
+    let Some(entry) = state.auth.consume_once_token(&token) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"ok": false, "error": "Token 无效、已使用或已过期"})),
+        )
+            .into_response();
+    };
+    if payload.format != CRED_EXPORT_FORMAT || payload.credential.trim().is_empty() {
+        let msg = "凭证 JSON 格式无效".to_string();
+        state.auth.finish_once_token(&token, Err(msg.clone()));
+        return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": msg}))).into_response();
+    }
+    let core = state.runtime.core.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        if entry.is_video {
+            core.video_login_cookie(&entry.platform, &payload.credential)
+        } else {
+            core.account_login_cookie(&entry.platform, &payload.credential, entry.new_account)
+        }
+    })
+    .await;
+
+    match res {
+        Ok(Ok(v)) if json_ok(&v) => {
+            let msg = format!("{} 账号已通过本机 CLI 成功授权并保存", token_label(&state, &token));
+            state.auth.finish_once_token(&token, Ok(msg.clone()));
+            Json(json!({"ok": true, "message": msg})).into_response()
+        }
+        Ok(Ok(v)) => {
+            let err = json_error(&v);
+            state.auth.finish_once_token(&token, Err(err.clone()));
+            (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": err}))).into_response()
+        }
+        Ok(Err(e)) => {
+            let err = e.to_string();
+            state.auth.finish_once_token(&token, Err(err.clone()));
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": err}))).into_response()
+        }
+        Err(e) => {
+            let err = e.to_string();
+            state.auth.finish_once_token(&token, Err(err.clone()));
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": err}))).into_response()
+        }
+    }
+}
+
+fn token_label(state: &AppState, token: &str) -> String {
+    state
+        .auth
+        .get_once_token(token)
+        .map(|e| e.platform)
+        .unwrap_or_default()
+}
+
+async fn api_accounts_import_file(
+    State(state): State<Arc<AppState>>,
+    mut mp: Multipart,
+) -> Response {
+    let mut bytes = Vec::new();
+    let mut force_new = false;
+    while let Ok(Some(field)) = mp.next_field().await {
+        match field.name().unwrap_or_default() {
+            "file" => bytes = field.bytes().await.unwrap_or_default().to_vec(),
+            "new_account" => {
+                force_new = matches!(field.text().await.unwrap_or_default().as_str(), "1" | "on" | "true");
+            }
+            _ => {}
+        }
+    }
+    let parsed: CredentialExportFile = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            let ctx = build_accounts_ctx(&state).await;
+            return render_html_toast(
+                &state,
+                "partials/accounts_list.html",
+                &ctx,
+                &format!("解析凭证文件失败: {e}"),
+                "error",
+            );
+        }
+    };
+    if parsed.format != CRED_EXPORT_FORMAT || parsed.credential.trim().is_empty() {
+        let ctx = build_accounts_ctx(&state).await;
+        return render_html_toast(
+            &state,
+            "partials/accounts_list.html",
+            &ctx,
+            "不是有效的 yunx-cred-v1 凭证文件",
+            "error",
+        );
+    }
+    let new_acct = force_new || parsed.new_account;
+    let core = state.runtime.core.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        if parsed.is_video {
+            core.video_login_cookie(&parsed.platform, &parsed.credential)
+        } else {
+            core.account_login_cookie(&parsed.platform, &parsed.credential, new_acct)
+        }
+    })
+    .await;
+    let ctx = build_accounts_ctx(&state).await;
+    match res {
+        Ok(Ok(v)) if json_ok(&v) => render_html_toast(
+            &state,
+            "partials/accounts_list.html",
+            &ctx,
+            "凭证文件导入成功",
+            "success",
+        ),
+        Ok(Ok(v)) => render_html_toast(
+            &state,
+            "partials/accounts_list.html",
+            &ctx,
+            &json_error(&v),
+            "error",
+        ),
+        _ => render_html_toast(
+            &state,
+            "partials/accounts_list.html",
+            &ctx,
+            "凭证导入失败",
+            "error",
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct CookieLoginForm {
+    platform: String,
+    credential: String,
+    #[serde(default)]
+    new_account: String,
+}
+
+async fn api_accounts_cookie(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<CookieLoginForm>,
+) -> Response {
+    let (is_video, plat) = if let Some(rest) = form.platform.strip_prefix("video:") {
+        (true, rest.to_string())
+    } else {
+        (false, form.platform)
+    };
+    let new_acct = form.new_account == "1";
+    let core = state.runtime.core.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        if is_video {
+            core.video_login_cookie(&plat, &form.credential)
+        } else {
+            core.account_login_cookie(&plat, &form.credential, new_acct)
+        }
+    })
+    .await;
+    let ctx = build_accounts_ctx(&state).await;
+    match res {
+        Ok(Ok(v)) if json_ok(&v) => {
+            render_html_toast(&state, "partials/accounts_list.html", &ctx, "凭证已保存", "success")
+        }
+        Ok(Ok(v)) => render_html_toast(
+            &state,
+            "partials/accounts_list.html",
+            &ctx,
+            &json_error(&v),
+            "error",
+        ),
+        _ => render_html_toast(&state, "partials/accounts_list.html", &ctx, "保存失败", "error"),
+    }
+}
+
+#[derive(Deserialize)]
+struct PasswordLoginForm {
+    platform: String,
+    account: String,
+    password: String,
+}
+
+async fn api_accounts_password(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<PasswordLoginForm>,
+) -> Response {
+    let core = state.runtime.core.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        core.account_login_password(&form.platform, &form.account, &form.password)
+    })
+    .await;
+    let ctx = build_accounts_ctx(&state).await;
+    match res {
+        Ok(Ok(v)) if json_ok(&v) => {
+            render_html_toast(&state, "partials/accounts_list.html", &ctx, "登录成功", "success")
+        }
+        Ok(Ok(v)) => render_html_toast(
+            &state,
+            "partials/accounts_list.html",
+            &ctx,
+            &json_error(&v),
+            "error",
+        ),
+        _ => render_html_toast(&state, "partials/accounts_list.html", &ctx, "登录失败", "error"),
+    }
+}
+
+#[derive(Deserialize)]
+struct AccountIdForm {
+    platform: String,
+    id: String,
+}
+
+async fn api_accounts_primary(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<AccountIdForm>,
+) -> Response {
+    let core = state.runtime.core.clone();
+    let _ = tokio::task::spawn_blocking(move || core.account_set_primary(&form.platform, &form.id)).await;
+    let ctx = build_accounts_ctx(&state).await;
+    render_html_toast(&state, "partials/accounts_list.html", &ctx, "已切换主账号", "success")
+}
+
+async fn api_accounts_remove(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<AccountIdForm>,
+) -> Response {
+    let core = state.runtime.core.clone();
+    let _ = tokio::task::spawn_blocking(move || core.account_remove(&form.platform, &form.id)).await;
+    let ctx = build_accounts_ctx(&state).await;
+    render_html_toast(&state, "partials/accounts_list.html", &ctx, "已移除账号", "info")
+}
+
+async fn api_accounts_backup_import(
+    State(state): State<Arc<AppState>>,
+    mut mp: Multipart,
+) -> Response {
+    let mut bytes = Vec::new();
+    let mut password = String::new();
+    while let Ok(Some(field)) = mp.next_field().await {
+        match field.name().unwrap_or_default() {
+            "file" => bytes = field.bytes().await.unwrap_or_default().to_vec(),
+            "password" => password = field.text().await.unwrap_or_default(),
+            _ => {}
+        }
+    }
+    let tmp = state
+        .runtime
+        .data_dir
+        .join(format!("import-backup-{}.enc", chrono::Utc::now().timestamp_millis()));
+    let _ = std::fs::write(&tmp, &bytes);
+    let core = state.runtime.core.clone();
+    let path_str = tmp.to_string_lossy().into_owned();
+    let res = tokio::task::spawn_blocking(move || core.auth_import(&path_str, &password)).await;
+    let _ = std::fs::remove_file(&tmp);
+    let ctx = build_accounts_ctx(&state).await;
+    match res {
+        Ok(Ok(v)) if json_ok(&v) => render_html_toast(
+            &state,
+            "partials/accounts_list.html",
+            &ctx,
+            "备份导入成功",
+            "success",
+        ),
+        Ok(Ok(v)) => render_html_toast(
+            &state,
+            "partials/accounts_list.html",
+            &ctx,
+            &json_error(&v),
+            "error",
+        ),
+        _ => render_html_toast(&state, "partials/accounts_list.html", &ctx, "导入失败", "error"),
+    }
+}
+
+#[derive(Deserialize)]
+struct BackupExportForm {
+    password: String,
+}
+
+async fn api_accounts_backup_export(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<BackupExportForm>,
+) -> Response {
+    let tmp = state
+        .runtime
+        .data_dir
+        .join(format!("export-backup-{}.enc", chrono::Utc::now().timestamp_millis()));
+    let core = state.runtime.core.clone();
+    let p_str = tmp.to_string_lossy().into_owned();
+    let res = tokio::task::spawn_blocking(move || core.auth_export(&p_str, &form.password)).await;
+    let out = match res {
+        Ok(Ok(v)) if json_ok(&v) => stream_file_download(&tmp, "yunx-auth-backup.enc"),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "导出备份失败").into_response(),
+    };
+    let _ = std::fs::remove_file(&tmp);
+    out
+}
+
+// ---- Settings & Plugins API ----
+
+#[derive(Deserialize)]
+struct SettingsForm {
+    #[serde(default)]
+    download_dir: String,
+    #[serde(default)]
+    download_threads: String,
+    #[serde(default)]
+    max_concurrent: String,
+    #[serde(default)]
+    proxy_mode: String,
+    #[serde(default)]
+    proxy_host: String,
+    #[serde(default)]
+    proxy_port: String,
+    #[serde(default)]
+    ignore_ssl: String,
+    #[serde(default)]
+    bt_dht: String,
+    #[serde(default)]
+    http2: String,
+    #[serde(default)]
+    browser_path: String,
+    #[serde(default)]
+    bt_trackers: String,
+}
+
+async fn api_settings_save(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<SettingsForm>,
+) -> Response {
+    let dl_dir = match safe_dir(&state, &form.download_dir) {
+        Ok(d) => d,
+        Err(e) => return toast_only(&e, "error"),
+    };
+    let ignore_ssl = matches!(form.ignore_ssl.as_str(), "1" | "on" | "true");
+    let bt_dht = matches!(form.bt_dht.as_str(), "1" | "on" | "true");
+    let http2 = matches!(form.http2.as_str(), "1" | "on" | "true");
+    let rt = state.runtime.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = rt.core.settings_set("downloadDirUri", &dl_dir);
+        if !form.download_threads.is_empty() {
+            let _ = rt.core.settings_set("downloadThreads", &form.download_threads);
+        }
+        if !form.max_concurrent.is_empty() {
+            let _ = rt.core.settings_set("maxConcurrentDownloads", &form.max_concurrent);
+        }
+        let _ = rt.core.settings_set("ignoreSslCert", if ignore_ssl { "true" } else { "false" });
+        rt.sync_ignore_ssl(ignore_ssl);
+        let _ = rt.core.settings_set("btDhtEnabled", if bt_dht { "true" } else { "false" });
+        let _ = rt.core.settings_set("http2Enabled", if http2 { "true" } else { "false" });
+        let _ = rt.core.settings_set("btTrackers", &form.bt_trackers);
+        let _ = rt.core.kv_put("settings.browserPath", form.browser_path.trim());
+        if let Ok(mut g) = rt.browser_path.write() {
+            *g = if form.browser_path.trim().is_empty() {
+                None
+            } else {
+                Some(form.browser_path.trim().to_string())
+            };
+        }
+        let port: i32 = form.proxy_port.trim().parse().unwrap_or(0);
+        let _ = yunx_host::set_proxy(&rt.core, &form.proxy_mode, &form.proxy_host, port);
+        let _ = rt.normal_dl.apply_global_options();
+    })
+    .await;
+    toast_only("设置已保存并立即生效", "success")
+}
+
+async fn api_settings_fetch_trackers() -> Response {
+    let res = tokio::task::spawn_blocking(|| {
+        yunx_host::fetch_url("https://cf.trackerslist.com/best.txt")
+            .map(|b| yunx_downloadd::manager::normalize_tracker_list(&b))
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(list) => (StatusCode::OK, list).into_response(),
+        Err(e) => toast_only(&format!("拉取 Tracker 失败: {e}"), "error"),
+    }
+}
+
+fn render_plugins_html(state: &AppState) -> Response {
+    let list = state
+        .runtime
+        .plugins
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .list()
+        .0;
+    let mut html = String::new();
+    for p in list {
+        let name = tera::escape_html(&p.name);
+        let ver = tera::escape_html(&p.version);
+        let id_esc = tera::escape_html(&p.id);
+        let matches = tera::escape_html(&p.matches.join(", "));
+        let id_json = serde_json::to_string(&p.id).unwrap_or_else(|_| "\"\"".into());
+        let next_en = if p.enabled { "0" } else { "1" };
+        let btn_cls = if p.enabled { "btn-success" } else { "btn-outline" };
+        let btn_txt = if p.enabled { "已启用" } else { "已停用" };
+        html.push_str(&format!(
+            r##"<div class="flex items-center justify-between p-3 rounded-lg" style="background: oklch(var(--b2));"><div class="min-w-0"><div class="font-medium text-sm">{name} <span class="badge badge-xs">v{ver}</span></div><div class="text-xs opacity-60 mono truncate">{matches}</div></div><div class="flex gap-2 shrink-0"><button type="button" class="btn btn-xs {btn_cls}" hx-post="/api/plugins/toggle" hx-vals='{{"id":{id_json},"enabled":"{next_en}"}}' hx-target="#plugins-box" title="{id_esc}">{btn_txt}</button><button type="button" class="btn btn-xs btn-ghost text-error" hx-post="/api/plugins/delete" hx-vals='{{"id":{id_json}}}' hx-target="#plugins-box">删除</button></div></div>"##
+        ));
+    }
+    Html(html).into_response()
+}
+
+#[derive(Deserialize)]
+struct PluginUrlForm {
+    url: String,
+}
+
+async fn api_plugins_install_url(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<PluginUrlForm>,
+) -> Response {
+    let pm = state.runtime.plugins.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let body = yunx_host::fetch_url(&form.url)?;
+        pm.lock().unwrap_or_else(|e| e.into_inner()).install("", &body)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    let mut resp = render_plugins_html(&state);
+    match res {
+        Ok(p) => attach_toast(&mut resp, &format!("已安装插件：{}", p.name), "success"),
+        Err(e) => attach_toast(&mut resp, &format!("安装失败：{e}"), "error"),
+    }
+    resp
+}
+
+async fn api_plugins_install_file(
+    State(state): State<Arc<AppState>>,
+    mut mp: Multipart,
+) -> Response {
+    let mut stem = String::new();
+    let mut body = String::new();
+    while let Ok(Some(field)) = mp.next_field().await {
+        if field.name() == Some("file") {
+            stem = field
+                .file_name()
+                .unwrap_or("plugin")
+                .trim_end_matches(".user.js")
+                .trim_end_matches(".js")
+                .to_string();
+            body = field.text().await.unwrap_or_default();
+        }
+    }
+    let pm = state.runtime.plugins.clone();
+    let res = pm.lock().unwrap_or_else(|e| e.into_inner()).install(&stem, &body);
+    let mut resp = render_plugins_html(&state);
+    match res {
+        Ok(p) => attach_toast(&mut resp, &format!("已安装插件：{}", p.name), "success"),
+        Err(e) => attach_toast(&mut resp, &format!("安装失败：{e}"), "error"),
+    }
+    resp
+}
+
+#[derive(Deserialize)]
+struct PluginToggleForm {
+    id: String,
+    enabled: String,
+}
+
+async fn api_plugins_toggle(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<PluginToggleForm>,
+) -> Response {
+    let _ = state
+        .runtime
+        .plugins
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_enabled(&form.id, form.enabled == "1");
+    render_plugins_html(&state)
+}
+
+#[derive(Deserialize)]
+struct PluginDeleteForm {
+    id: String,
+}
+
+async fn api_plugins_delete(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<PluginDeleteForm>,
+) -> Response {
+    let _ = state
+        .runtime
+        .plugins
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .delete(&form.id);
+    let mut resp = render_plugins_html(&state);
+    attach_toast(&mut resp, "已删除插件", "info");
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn templates_compile_and_render_smoke() {
+        let tera = crate::templates::build_tera().expect("build tera");
+        let must_render = |tpl: &str, ctx: &TeraCtx| -> String {
+            match tera.render(tpl, ctx) {
+                Ok(s) => s,
+                Err(e) => {
+                    let mut msg = format!("{e}");
+                    let mut src = std::error::Error::source(&e);
+                    while let Some(c) = src {
+                        msg.push_str(&format!("\n  caused by: {c}"));
+                        src = c.source();
+                    }
+                    panic!("failed to render {tpl}: {msg}");
+                }
+            }
+        };
+
+        let make_base = |nav: &str| {
+            let mut ctx = TeraCtx::new();
+            ctx.insert("version", "1.3.4");
+            ctx.insert("nav", nav);
+            ctx.insert("auth_required", &true);
+            ctx.insert("ignore_ssl", &false);
+            ctx
+        };
+
+        // login.html
+        let mut ctx = make_base("login");
+        ctx.insert("error", &Option::<String>::None);
+        let html = must_render("login.html", &ctx);
+        assert!(html.contains("云析 YunX"));
+        assert!(html.contains("/assets/daisyui.min.css"));
+
+        // resolve.html
+        let mut ctx = make_base("resolve");
+        ctx.insert("default_dir", "/downloads");
+        ctx.insert(
+            "history",
+            &vec![yunx_core::LinkHistoryItem {
+                id: 1,
+                url: "https://pan.quark.cn/s/abc".into(),
+                title: "测试分享".into(),
+                platform: "quark".into(),
+                pwd: "1234".into(),
+                create_time: 0,
+            }],
+        );
+        must_render("resolve.html", &ctx);
+
+        // downloads.html (+ partials/downloads_panel.html)
+        let mut ctx = make_base("downloads");
+        ctx.insert("default_dir", "/downloads");
+        ctx.insert("filter", "all");
+        ctx.insert("active_count", &1usize);
+        ctx.insert("done_count", &1usize);
+        ctx.insert("total_speed_text", "1.2 MB/s");
+        ctx.insert(
+            "aria2",
+            &yunx_downloadd::Aria2StatusInfo {
+                running: true,
+                version: "1.37".into(),
+                port: 6800,
+                bin_path: "/usr/bin/aria2c".into(),
+                found: true,
+            },
+        );
+        ctx.insert(
+            "rows",
+            &vec![json!({
+                "is_cloud": false,
+                "id": 1,
+                "name": "test.iso",
+                "source_tag": "ftps",
+                "status_group": 1,
+                "status_label": "下载中",
+                "percent": 42,
+                "downloaded_text": "42 MB",
+                "total_text": "100 MB",
+                "speed_text": "1.2 MB/s",
+                "error": "",
+            })],
+        );
+        must_render("downloads.html", &ctx);
+        must_render("partials/downloads_panel.html", &ctx);
+
+        // drive.html
+        let mut ctx = make_base("drive");
+        ctx.insert("active_platform", "quark");
+        ctx.insert(
+            "platforms",
+            &vec![json!({ "key": "quark", "name": "夸克网盘", "short": "夸克", "logged": true })],
+        );
+        must_render("drive.html", &ctx);
+
+        // partials/drive_files.html with real share_files_json output
+        let sample_files = vec![
+            yunx_core::ShareFile {
+                fid: "d1".into(),
+                fname: "Movies".into(),
+                fsize: 0,
+                isdir: true,
+                fid_token: "".into(),
+                modify_time: "".into(),
+            },
+            yunx_core::ShareFile {
+                fid: "f1".into(),
+                fname: "movie.mkv".into(),
+                fsize: 2048,
+                isdir: false,
+                fid_token: "tok123".into(),
+                modify_time: "".into(),
+            },
+        ];
+        let mut dctx = TeraCtx::new();
+        dctx.insert("platform", "quark");
+        dctx.insert("platform_name", "夸克网盘");
+        dctx.insert("dir_fid", "0");
+        dctx.insert("quota_text", "10 GB / 100 GB");
+        dctx.insert("error", &Option::<String>::None);
+        dctx.insert("files", &share_files_json(&sample_files));
+        let dhtml = must_render("partials/drive_files.html", &dctx);
+        assert!(dhtml.contains("tok123"));
+
+        // video.html (+ partials/video_result.html)
+        let vctx = make_base("video");
+        must_render("video.html", &vctx);
+        let mut vrctx = TeraCtx::new();
+        vrctx.insert("error", &Option::<String>::None);
+        vrctx.insert("url", "https://www.bilibili.com/video/BV1xx");
+        vrctx.insert("mode", "merge");
+        vrctx.insert("default_dir", "/downloads");
+        vrctx.insert(
+            "video",
+            &json!({
+                "platform": "BILIBILI",
+                "title": "示例视频",
+                "author": "UP",
+                "content": "简介",
+                "publishTime": "2026-01-01",
+                "qualities": vec![yunx_core::VideoQuality { id: "80".into(), label: "1080P".into() }],
+                "medias": vec![json!({ "media_type": "video", "url": "https://x/v.mp4", "label": "1080P", "isHls": false, "size_text": "10 MB" })],
+            }),
+        );
+        must_render("partials/video_result.html", &vrctx);
+
+        // accounts.html (+ partials/accounts_list.html) with real CliDownloadEntry & AccountEntry
+        let mut actx = make_base("accounts");
+        actx.insert(
+            "cdp_cloud_platforms",
+            &vec![json!({ "key": "quark", "name": "夸克网盘" })],
+        );
+        actx.insert(
+            "cdp_video_platforms",
+            &vec![json!({ "key": "BILIBILI", "name": "哔哩哔哩" })],
+        );
+        actx.insert(
+            "cli_downloads",
+            &vec![crate::config::CliDownloadEntry {
+                name: "yunx-cli".into(),
+                path: std::path::PathBuf::from("/tmp/yunx-cli"),
+                size: 1024,
+                size_text: "1.0 KB".into(),
+            }],
+        );
+        actx.insert(
+            "cloud_accounts",
+            &vec![yunx_core::AccountEntry {
+                platform: "quark".into(),
+                id: "u1".into(),
+                nickname: "张三".into(),
+                remark: "".into(),
+                is_primary: true,
+                updated_at: 0,
+            }],
+        );
+        actx.insert(
+            "video_accounts",
+            &vec![yunx_core::VideoAccount {
+                platform: "BILIBILI".into(),
+                id: "b1".into(),
+                nickname: "B站号".into(),
+                is_primary: true,
+                remark: "".into(),
+            }],
+        );
+        let ahtml = must_render("accounts.html", &actx);
+        assert!(ahtml.contains("1.0 KB"));
+        must_render("partials/accounts_list.html", &actx);
+
+        // settings.html with real AppSettings, Plugin, BookmarkItem
+        let mut sctx = make_base("settings");
+        sctx.insert("settings", &yunx_core::AppSettings::default());
+        sctx.insert("download_dir", "/downloads");
+        sctx.insert("browser_path_custom", "");
+        sctx.insert("detected_browser", "/usr/bin/chromium");
+        sctx.insert(
+            "plugins",
+            &vec![yunx_pluginsys::Plugin {
+                id: "p1".into(),
+                name: "dytt8899".into(),
+                namespace: "ns".into(),
+                version: "1.0".into(),
+                matches: vec!["*://dytt8899.com/*".into()],
+                enabled: true,
+                file: "dytt8899.user.js".into(),
+                source: String::new(),
+            }],
+        );
+        sctx.insert(
+            "bookmarks",
+            &vec![yunx_core::BookmarkItem {
+                id: 1,
+                link: "https://example.com".into(),
+                title: String::new(),
+                platform: "quark".into(),
+                pwd: "abcd".into(),
+                category: "分享".into(),
+                create_time: 0,
+            }],
+        );
+        let shtml = must_render("settings.html", &sctx);
+        assert!(shtml.contains("example.com") && shtml.contains("abcd"));
+
+        // partials/remote_login_status.html (all 3 states)
+        for (st, msg) in [
+            ("pending", ""),
+            ("success", "授权成功"),
+            ("failed", "已过期"),
+        ] {
+            let mut rctx = TeraCtx::new();
+            rctx.insert("state", st);
+            rctx.insert("token", "tok");
+            rctx.insert("platform", "quark");
+            rctx.insert("cmd_local", "./yunx-cli remote-login ...");
+            rctx.insert("cmd_oneliner", "curl ...");
+            rctx.insert("message", msg);
+            must_render("partials/remote_login_status.html", &rctx);
+        }
+
+        // partials/dir_picker.html
+        let mut pctx = TeraCtx::new();
+        pctx.insert("target", "resolve-save-dir");
+        pctx.insert("current", "/downloads");
+        pctx.insert("parent", &Some("/".to_string()));
+        pctx.insert("error", &Option::<String>::None);
+        pctx.insert(
+            "entries",
+            &vec![crate::path_guard::DirEntryInfo {
+                name: "movies".into(),
+                path: "/downloads/movies".into(),
+            }],
+        );
+        must_render("partials/dir_picker.html", &pctx);
+
+        // partials/resolve_result.html (share, github, plugin with omitted optional fields, magnet, video_redirect, message, history, error)
+        let mut rctx = TeraCtx::new();
+        rctx.insert("error", &Option::<String>::None);
+        rctx.insert("kind", "share");
+        rctx.insert("raw_url", "https://pan.quark.cn/s/abc");
+        rctx.insert("pwd", "1234");
+        rctx.insert("save_dir", "/downloads");
+        rctx.insert("crumbs", &vec![("d1".to_string(), "目录".to_string())]);
+        rctx.insert(
+            "detail",
+            &yunx_core::ShareDetail {
+                ok: true,
+                error: None,
+                platform: "quark".into(),
+                title: "分享标题".into(),
+                share_id: "abc".into(),
+                guest: true,
+                dir_fid: "0".into(),
+                files: sample_files.clone(),
+            },
+        );
+        rctx.insert("files", &share_files_json(&sample_files));
+        must_render("partials/resolve_result.html", &rctx);
+
+        let mut p_res = TeraCtx::new();
+        p_res.insert("error", &Option::<String>::None);
+        p_res.insert("kind", "plugin");
+        p_res.insert("plugin_name", "dytt8899");
+        p_res.insert("save_dir", "/downloads");
+        p_res.insert(
+            "plugin",
+            &yunx_pluginsys::ParseResult {
+                ok: true,
+                title: String::new(), // omitted by skip_serializing_if
+                links: vec![yunx_pluginsys::Link {
+                    url: "magnet:?xt=urn:btih:123".into(),
+                    name: String::new(),
+                    size: String::new(),
+                }],
+                error: String::new(),
+            },
+        );
+        must_render("partials/resolve_result.html", &p_res);
+
+        let mut g_res = TeraCtx::new();
+        g_res.insert("error", &Option::<String>::None);
+        g_res.insert("kind", "github");
+        g_res.insert("save_dir", "/downloads");
+        g_res.insert("github", &json!({ "repo": "a/b", "tag": "v1.0", "assets": [{ "name": "app.tar.gz", "url": "https://x/a", "size_text": "5 MB" }] }));
+        must_render("partials/resolve_result.html", &g_res);
+
+        let mut m_res = TeraCtx::new();
+        m_res.insert("error", &Option::<String>::None);
+        m_res.insert("kind", "magnet");
+        m_res.insert("save_dir", "/downloads");
+        m_res.insert("magnet", &json!({ "resolveId": "r1", "name": "tor", "files": [{ "index": 0, "path": "a.mp4", "size_text": "50 MB" }] }));
+        must_render("partials/resolve_result.html", &m_res);
+
+        for kind in ["video_redirect", "message", "history"] {
+            let mut kctx = TeraCtx::new();
+            kctx.insert("error", &Option::<String>::None);
+            kctx.insert("kind", kind);
+            kctx.insert("message", "已提交");
+            must_render("partials/resolve_result.html", &kctx);
+        }
+        let mut ectx = TeraCtx::new();
+        ectx.insert("error", "出错了");
+        must_render("partials/resolve_result.html", &ectx);
+    }
+
+    #[test]
+    fn cred_export_schema_compatible_with_cli() {
+        let raw = r#"{"format":"yunx-cred-v1","platform":"quark","isVideo":false,"newAccount":true,"credential":"__pus=x","createdAt":123}"#;
+        let parsed: CredentialExportFile = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.format, CRED_EXPORT_FORMAT);
+        assert_eq!(parsed.platform, "quark");
+        assert!(parsed.new_account);
+    }
+}

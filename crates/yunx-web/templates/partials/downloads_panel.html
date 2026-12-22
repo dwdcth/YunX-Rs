@@ -1,0 +1,88 @@
+<div class="space-y-4">
+  <!-- KPI cards -->
+  <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+    <div class="yunx-stat">
+      <div class="text-xs opacity-60">实时总速度</div>
+      <div class="text-xl font-bold mono mt-1">{{ total_speed_text }}</div>
+    </div>
+    <div class="yunx-stat">
+      <div class="text-xs opacity-60">进行中任务</div>
+      <div class="text-xl font-bold mono mt-1">{{ active_count }}</div>
+    </div>
+    <div class="yunx-stat">
+      <div class="text-xs opacity-60">已完成任务</div>
+      <div class="text-xl font-bold mono mt-1">{{ done_count }}</div>
+    </div>
+    <div class="yunx-stat">
+      <div class="text-xs opacity-60">aria2 引擎</div>
+      <div class="text-xl font-bold mt-1">{% if aria2.running %}运行中{% elif aria2.found %}就绪{% else %}未找到{% endif %}</div>
+    </div>
+  </div>
+
+  <!-- Filter tabs -->
+  <div class="flex flex-wrap items-center justify-between gap-2">
+    <div class="tabs tabs-boxed">
+      <a href="/downloads?filter=all" class="tab tab-sm {% if filter == 'all' %}tab-active{% endif %}">全部</a>
+      <a href="/downloads?filter=active" class="tab tab-sm {% if filter == 'active' %}tab-active{% endif %}">下载中</a>
+      <a href="/downloads?filter=done" class="tab tab-sm {% if filter == 'done' %}tab-active{% endif %}">已完成</a>
+      <a href="/downloads?filter=failed" class="tab tab-sm {% if filter == 'failed' %}tab-active{% endif %}">失败</a>
+    </div>
+    <span class="text-xs opacity-50">每 2 秒自动刷新</span>
+  </div>
+
+  <!-- Task list -->
+  <div class="yunx-card space-y-3">
+    {% if rows | length == 0 %}
+      <div class="text-center py-10 opacity-60 text-sm">当前筛选下没有下载任务</div>
+    {% else %}
+      {% for r in rows %}
+      <div class="p-3 rounded-xl space-y-2 border" style="background: oklch(var(--b2)/0.55);">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2 min-w-0 flex-1">
+            <span class="badge badge-outline badge-xs">{{ r.source_tag }}</span>
+            <span class="font-semibold text-sm truncate">{{ r.name }}</span>
+            <span class="badge badge-xs {% if r.status_group == 3 %}badge-success{% elif r.status_group == 1 %}badge-primary{% elif r.status_group == 2 %}badge-warning{% else %}badge-error{% endif %}">{{ r.status_label }}</span>
+          </div>
+          <div class="flex flex-wrap gap-1 shrink-0">
+            {% if r.status_group == 1 %}
+              <button type="button" class="btn btn-ghost btn-xs"
+                      hx-post="/api/downloads/action"
+                      hx-vals='{"action":"pause","is_cloud":"{% if r.is_cloud %}1{% else %}0{% endif %}","id":"{{ r.id }}","filter":"{{ filter }}"}'
+                      hx-target="#downloads-panel">暂停</button>
+            {% elif r.status_group == 2 or r.status_group == 4 %}
+              <button type="button" class="btn btn-primary btn-xs"
+                      hx-post="/api/downloads/action"
+                      hx-vals='{"action":"resume","is_cloud":"{% if r.is_cloud %}1{% else %}0{% endif %}","id":"{{ r.id }}","filter":"{{ filter }}"}'
+                      hx-target="#downloads-panel">继续</button>
+            {% endif %}
+            {% if r.is_cloud and r.status_group == 3 %}
+              <button type="button" class="btn btn-ghost btn-xs"
+                      hx-post="/api/downloads/action"
+                      hx-vals='{"action":"redownload","is_cloud":"1","id":"{{ r.id }}","filter":"{{ filter }}"}'
+                      hx-target="#downloads-panel">重下</button>
+            {% endif %}
+            <button type="button" class="btn btn-ghost btn-xs"
+                    hx-post="/api/downloads/action"
+                    hx-vals='{"action":"remove","is_cloud":"{% if r.is_cloud %}1{% else %}0{% endif %}","id":"{{ r.id }}","delete_local":"0","filter":"{{ filter }}"}'
+                    hx-target="#downloads-panel">移除</button>
+            <button type="button" class="btn btn-error btn-xs"
+                    hx-post="/api/downloads/action"
+                    hx-vals='{"action":"remove","is_cloud":"{% if r.is_cloud %}1{% else %}0{% endif %}","id":"{{ r.id }}","delete_local":"1","filter":"{{ filter }}"}'
+                    hx-target="#downloads-panel">删文件</button>
+          </div>
+        </div>
+
+        <progress class="progress progress-primary w-full h-2" value="{{ r.percent }}" max="100"></progress>
+
+        <div class="flex flex-wrap items-center justify-between text-xs opacity-70 mono">
+          <span>{{ r.downloaded_text }} / {{ r.total_text }} ({{ r.percent }}%)</span>
+          <span>{% if r.speed_text != '—' %}{{ r.speed_text }}{% endif %}</span>
+        </div>
+        {% if r.error %}
+        <div class="text-xs text-error">错误：{{ r.error }}</div>
+        {% endif %}
+      </div>
+      {% endfor %}
+    {% endif %}
+  </div>
+</div>

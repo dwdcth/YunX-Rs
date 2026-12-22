@@ -1,0 +1,16 @@
+[package]
+name = "yunx-cli"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+yunx-cdp = { path = "../yunx-cdp" }
+yunx-core = { path = "../yunx-core" }
+yunx-downloadd = { path = "../yunx-downloadd" }
+yunx-pluginsys = { path = "../yunx-pluginsys" }

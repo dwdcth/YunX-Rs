@@ -1,0 +1,150 @@
+{% extends "base.html" %}
+{% block title %}设置与插件 · 云析 YunX{% endblock %}
+{% block page_title %}设置与插件{% endblock %}
+{% block page_subtitle %}下载参数、TLS 证书校验、代理、服务端无头浏览器、UserScript 插件与收藏夹{% endblock %}
+
+{% block content %}
+<div class="space-y-5">
+  <!-- Core download & TLS settings -->
+  <form class="yunx-card space-y-4" hx-post="/api/settings/save" hx-swap="none">
+    <h2 class="font-bold text-base m-0">下载与网络设置</h2>
+
+    <div class="flex flex-wrap items-center gap-2">
+      <label class="text-sm w-36 shrink-0">默认保存目录</label>
+      <input type="text" id="settings-dl-dir" name="download_dir" value="{{ download_dir }}"
+             class="input input-bordered input-sm flex-1 mono">
+      <button type="button" class="btn btn-outline btn-sm"
+              hx-get="/api/dirs?target=settings-dl-dir"
+              hx-target="#dir-picker-body"
+              onclick="document.getElementById('dir-picker-dialog').showModal()">浏览</button>
+    </div>
+
+    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+      <label class="form-control">
+        <span class="label-text text-xs mb-1">单任务线程数 (1-32)</span>
+        <input type="number" name="download_threads" min="1" max="32" value="{{ settings.downloadThreads }}"
+               class="input input-bordered input-sm">
+      </label>
+      <label class="form-control">
+        <span class="label-text text-xs mb-1">最大并发任务数 (1-16)</span>
+        <input type="number" name="max_concurrent" min="1" max="16" value="{{ settings.maxConcurrentDownloads }}"
+               class="input input-bordered input-sm">
+      </label>
+      <label class="form-control">
+        <span class="label-text text-xs mb-1">代理模式</span>
+        <select name="proxy_mode" class="select select-bordered select-sm">
+          <option value="direct" {% if settings.proxyMode == 'direct' %}selected{% endif %}>直连</option>
+          <option value="system" {% if settings.proxyMode == 'system' %}selected{% endif %}>跟随系统</option>
+          <option value="manual" {% if settings.proxyMode == 'manual' %}selected{% endif %}>手动配置</option>
+        </select>
+      </label>
+      <div class="flex gap-2 items-end">
+        <label class="form-control flex-1">
+          <span class="label-text text-xs mb-1">代理主机</span>
+          <input type="text" name="proxy_host" value="{{ settings.proxyHost }}" class="input input-bordered input-sm" placeholder="127.0.0.1">
+        </label>
+        <label class="form-control w-24">
+          <span class="label-text text-xs mb-1">端口</span>
+          <input type="number" name="proxy_port" value="{{ settings.proxyPort }}" class="input input-bordered input-sm">
+        </label>
+      </div>
+    </div>
+
+    <div class="flex flex-col gap-2">
+      <label class="label cursor-pointer justify-between p-3 rounded-lg" style="background: oklch(var(--b2));">
+        <div>
+          <div class="font-medium text-sm">忽略 SSL/TLS 证书错误</div>
+          <div class="text-xs opacity-70">对 FTPS、aria2 HTTPS、远程种子、插件请求与预览代理实时生效（自签名/内网服务器可用）</div>
+        </div>
+        <input type="checkbox" name="ignore_ssl" value="1" class="toggle toggle-warning toggle-sm"
+               {% if settings.ignoreSslCert %}checked{% endif %}>
+      </label>
+      <div class="flex flex-wrap gap-6 px-2">
+        <label class="label cursor-pointer gap-2">
+          <input type="checkbox" name="bt_dht" value="1" class="toggle toggle-primary toggle-sm"
+                 {% if settings.btDhtEnabled %}checked{% endif %}>
+          <span class="label-text text-sm">启用 BT DHT</span>
+        </label>
+        <label class="label cursor-pointer gap-2">
+          <input type="checkbox" name="http2" value="1" class="toggle toggle-primary toggle-sm"
+                 {% if settings.http2Enabled %}checked{% endif %}>
+          <span class="label-text text-sm">启用 HTTP/2</span>
+        </label>
+      </div>
+    </div>
+
+    <label class="form-control">
+      <span class="label-text text-xs mb-1">服务端 Chromium/Chrome 路径（留空自动探测，用于抖音无头解析）</span>
+      <input type="text" name="browser_path" value="{{ browser_path_custom }}"
+             class="input input-bordered input-sm mono" placeholder="当前探测: {{ detected_browser }}">
+    </label>
+
+    <label class="form-control">
+      <div class="flex items-center justify-between mb-1">
+        <span class="label-text text-xs">BT Tracker 列表</span>
+        <button type="button" class="btn btn-ghost btn-xs" hx-post="/api/settings/fetch-trackers" hx-target="#tracker-box">更新推荐列表</button>
+      </div>
+      <textarea id="tracker-box" name="bt_trackers" rows="3" class="textarea textarea-bordered mono text-xs">{{ settings.btTrackers }}</textarea>
+    </label>
+
+    <div class="flex justify-end">
+      <button type="submit" class="btn btn-primary btn-sm">保存全部设置</button>
+    </div>
+  </form>
+
+  <!-- Plugins -->
+  <div class="yunx-card space-y-4">
+    <h2 class="font-bold text-base m-0">UserScript 解析插件（QuickJS 沙箱）</h2>
+    <div class="flex flex-wrap gap-3">
+      <form class="flex gap-2 flex-1" hx-post="/api/plugins/install-url" hx-target="#plugins-box">
+        <input type="url" name="url" class="input input-bordered input-sm flex-1" placeholder="输入远程 .user.js URL 安装…">
+        <button type="submit" class="btn btn-outline btn-sm">远程安装</button>
+      </form>
+      <form class="flex gap-2 items-center" hx-post="/api/plugins/install-file" hx-encoding="multipart/form-data" hx-target="#plugins-box">
+        <input type="file" name="file" accept=".js" class="file-input file-input-bordered file-input-xs w-56" required>
+        <button type="submit" class="btn btn-primary btn-sm">上传插件</button>
+      </form>
+    </div>
+    <div id="plugins-box" class="space-y-2">
+      {% for p in plugins %}
+      <div class="flex items-center justify-between p-3 rounded-lg" style="background: oklch(var(--b2));">
+        <div class="min-w-0">
+          <div class="font-medium text-sm">{{ p.name }} <span class="badge badge-xs">v{{ p.version }}</span></div>
+          <div class="text-xs opacity-60 mono truncate">{{ p.match | join(sep=", ") }}</div>
+        </div>
+        <div class="flex gap-2 shrink-0">
+          <button type="button" class="btn btn-xs {% if p.enabled %}btn-success{% else %}btn-outline{% endif %}"
+                  hx-post="/api/plugins/toggle"
+                  hx-vals='{"id": {{ p.id | json_encode() }}, "enabled": {% if p.enabled %}"0"{% else %}"1"{% endif %}}'
+                  hx-target="#plugins-box">{% if p.enabled %}已启用{% else %}已停用{% endif %}</button>
+          <button type="button" class="btn btn-xs btn-ghost text-error"
+                  hx-post="/api/plugins/delete"
+                  hx-vals='{"id": {{ p.id | json_encode() }}}'
+                  hx-target="#plugins-box">删除</button>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+
+  <!-- Bookmarks -->
+  <div class="yunx-card space-y-3">
+    <h2 class="font-bold text-base m-0">收藏夹（{{ bookmarks | length }}）</h2>
+    {% if bookmarks | length == 0 %}
+      <div class="text-xs opacity-60">暂无收藏条目</div>
+    {% else %}
+      <div class="space-y-2">
+        {% for b in bookmarks %}
+        <div class="flex items-center justify-between gap-2 p-2.5 rounded-lg" style="background: oklch(var(--b2));">
+          <div class="min-w-0 flex-1">
+            <div class="text-sm font-medium truncate">{% if b.title %}{{ b.title }}{% else %}{{ b.link }}{% endif %}</div>
+            <div class="text-xs opacity-60 mono truncate">{{ b.link }}{% if b.pwd %} · 提取码 {{ b.pwd }}{% endif %}</div>
+          </div>
+          <a href="/?q={{ b.link | urlencode }}" class="btn btn-outline btn-xs">去解析</a>
+        </div>
+        {% endfor %}
+      </div>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

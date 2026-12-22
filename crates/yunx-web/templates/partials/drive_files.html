@@ -1,0 +1,67 @@
+<div class="yunx-card space-y-4">
+  <div class="flex flex-wrap items-center justify-between gap-2">
+    <div class="flex items-center gap-2">
+      <span class="badge badge-primary">{{ platform_name }}</span>
+      {% if quota_text %}<span class="text-xs opacity-70 mono">{{ quota_text }}</span>{% endif %}
+    </div>
+    <div class="flex gap-2">
+      <form class="flex gap-1.5" hx-post="/api/drive/mkdir" hx-target="#drive-panel">
+        <input type="hidden" name="platform" value="{{ platform }}">
+        <input type="hidden" name="dir_fid" value="{{ dir_fid }}">
+        <input type="text" name="name" class="input input-bordered input-xs w-36" placeholder="新文件夹名" required>
+        <button type="submit" class="btn btn-outline btn-xs">新建</button>
+      </form>
+      <button type="button" class="btn btn-ghost btn-xs"
+              hx-get="/api/drive/files?platform={{ platform }}&dir_fid={{ dir_fid }}"
+              hx-target="#drive-panel">刷新</button>
+    </div>
+  </div>
+
+  {% if error %}
+    <div class="alert alert-warning text-sm py-2 px-3">{{ error }}</div>
+  {% elif files | length == 0 %}
+    <div class="text-center py-10 opacity-60 text-sm">当前目录为空（若未登录，请前往「账号与远程登录」授权）</div>
+  {% else %}
+    <div class="overflow-x-auto">
+      <table class="table table-sm">
+        <thead>
+          <tr>
+            <th>文件名</th>
+            <th class="text-right">大小</th>
+            <th class="text-right">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for f in files %}
+          <tr>
+            <td class="max-w-md truncate">
+              {% if f.isdir %}
+                <a href="#" class="link link-primary"
+                   hx-get="/api/drive/files?platform={{ platform }}&dir_fid={{ f.fid }}"
+                   hx-target="#drive-panel">📁 {{ f.fname }}</a>
+              {% else %}
+                <span>📄 {{ f.fname }}</span>
+              {% endif %}
+            </td>
+            <td class="text-right mono text-xs opacity-70">{% if f.isdir %}文件夹{% else %}{{ f.size_text }}{% endif %}</td>
+            <td class="text-right">
+              <div class="flex justify-end gap-1">
+                {% if not f.isdir %}
+                <button type="button" class="btn btn-primary btn-xs"
+                        hx-post="/api/drive/download"
+                        hx-vals='{"platform": {{ platform | json_encode() }}, "fid": {{ f.fid | json_encode() }}, "fname": {{ f.fname | json_encode() }}, "fsize": "{{ f.fsize }}", "fid_token": {{ f.fidToken | json_encode() }}}'
+                        hx-swap="none">下载</button>
+                {% endif %}
+                <button type="button" class="btn btn-ghost btn-xs text-error"
+                        hx-post="/api/drive/delete"
+                        hx-vals='{"platform": {{ platform | json_encode() }}, "dir_fid": {{ dir_fid | json_encode() }}, "fid": {{ f.fid | json_encode() }}, "fname": {{ f.fname | json_encode() }}, "isdir": "{% if f.isdir %}1{% else %}0{% endif %}"}'
+                        hx-target="#drive-panel">删除</button>
+              </div>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% endif %}
+</div>

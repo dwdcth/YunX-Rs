@@ -1,0 +1,163 @@
+{% extends "base.html" %}
+{% block title %}账号与远程登录 · 云析 YunX{% endblock %}
+{% block page_title %}账号与远程登录{% endblock %}
+{% block page_subtitle %}下载本机 yunx-cli 获取 HttpOnly Cookie / 迅雷 localStorage，一键回传或文件导入{% endblock %}
+
+{% block content %}
+<div class="space-y-5" x-data="{ tab: 'cli' }">
+  <!-- Download yunx-cli banner -->
+  <div class="yunx-card flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+    <div class="space-y-1">
+      <div class="font-bold flex items-center gap-2">
+        <span>🛠️ 本机登录助手：yunx-cli</span>
+        <span class="badge badge-primary badge-outline badge-xs">零 WebView · 直走本机 IP</span>
+      </div>
+      <p class="text-xs opacity-70 m-0">
+        在你自己电脑运行 <span class="mono">yunx-cli remote-login</span> 或 <span class="mono">yunx-cli login-export</span>，拉起系统浏览器安全抓取完整 Cookie / localStorage。
+      </p>
+    </div>
+    <div class="flex flex-wrap gap-2 shrink-0">
+      {% if cli_downloads | length == 0 %}
+        <span class="badge badge-warning badge-outline">未检测到 yunx-cli 二进制（可用 --cli-bin 或 --cli-dir 指定）</span>
+      {% else %}
+        {% for f in cli_downloads %}
+        <a href="/downloads/yunx-cli/{{ f.name }}" class="btn btn-primary btn-sm">
+          下载 {{ f.name }} ({{ f.sizeText }})
+        </a>
+        {% endfor %}
+      {% endif %}
+    </div>
+  </div>
+
+  <!-- 4-tab login / import card -->
+  <div class="yunx-card space-y-4">
+    <div role="tablist" class="tabs tabs-boxed w-full flex flex-wrap">
+      <button type="button" role="tab" class="tab flex-1" :class="{ 'tab-active': tab === 'cli' }" @click="tab = 'cli'">1. 本机 CLI 一键回传</button>
+      <button type="button" role="tab" class="tab flex-1" :class="{ 'tab-active': tab === 'file' }" @click="tab = 'file'">2. 导入凭证文件</button>
+      <button type="button" role="tab" class="tab flex-1" :class="{ 'tab-active': tab === 'cookie' }" @click="tab = 'cookie'">3. 粘贴凭证</button>
+      <button type="button" role="tab" class="tab flex-1" :class="{ 'tab-active': tab === 'password' }" @click="tab = 'password'">4. 账号密码</button>
+    </div>
+
+    <!-- Tab 1: Remote CLI one-shot callback -->
+    <div x-show="tab === 'cli'" class="space-y-4">
+      <form class="flex flex-wrap items-end gap-3"
+            hx-post="/api/accounts/remote-login/start"
+            hx-target="#remote-login-panel">
+        <label class="form-control w-56">
+          <span class="label-text text-xs mb-1">选择平台</span>
+          <select name="platform" class="select select-bordered select-sm">
+            {% for p in cdp_cloud_platforms %}
+            <option value="{{ p.key }}">{{ p.name }} ({{ p.key }})</option>
+            {% endfor %}
+            {% for v in cdp_video_platforms %}
+            <option value="video:{{ v.key }}">视频：{{ v.name }} ({{ v.key }})</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label class="label cursor-pointer gap-2">
+          <input type="checkbox" name="new_account" value="1" class="checkbox checkbox-sm">
+          <span class="label-text text-sm">新增为多账号</span>
+        </label>
+        <button type="submit" class="btn btn-primary btn-sm">生成一次性登录命令</button>
+      </form>
+      <div id="remote-login-panel">
+        <p class="text-xs opacity-60 m-0">点击「生成一次性登录命令」后，会生成 5 分钟有效的一次性 Token 与可直接复制的命令。</p>
+      </div>
+    </div>
+
+    <!-- Tab 2: Export/Import JSON credential file & encrypted .enc backup -->
+    <div x-show="tab === 'file'" class="space-y-4" x-cloak>
+      <div class="p-3 rounded-lg space-y-2" style="background: oklch(var(--b2));">
+        <div class="text-sm font-medium">先在自己电脑导出凭证文件（示例：夸克）</div>
+        <div class="flex items-center gap-2">
+          <code class="yunx-code flex-1">./yunx-cli login-export --platform quark --out quark-cred.json</code>
+          <button type="button" class="btn btn-outline btn-xs"
+                  onclick="window.yunxCopy('./yunx-cli login-export --platform quark --out quark-cred.json', '命令')">复制</button>
+        </div>
+        <div class="text-xs opacity-60">视频平台请加 <span class="mono">--video</span>，如 <span class="mono">./yunx-cli login-export --platform BILIBILI --video</span></div>
+      </div>
+
+      <form class="space-y-3"
+            hx-post="/api/accounts/import-file"
+            hx-encoding="multipart/form-data"
+            hx-target="#accounts-list">
+        <div class="flex flex-wrap items-center gap-3">
+          <input type="file" name="file" accept=".json,application/json" class="file-input file-input-bordered file-input-sm flex-1" required>
+          <label class="label cursor-pointer gap-2">
+            <input type="checkbox" name="new_account" value="1" class="checkbox checkbox-sm">
+            <span class="label-text text-sm">强制新增账号</span>
+          </label>
+          <button type="submit" class="btn btn-primary btn-sm">上传并导入</button>
+        </div>
+      </form>
+
+      <div class="border-t pt-4 space-y-3" style="padding-top: 1rem;">
+        <div class="font-medium text-sm">全量加密凭证备份（.enc）</div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <form class="flex flex-wrap gap-2 items-center"
+                hx-post="/api/accounts/backup/import"
+                hx-encoding="multipart/form-data"
+                hx-target="#accounts-list">
+            <input type="file" name="file" class="file-input file-input-bordered file-input-xs w-full" required>
+            <input type="password" name="password" placeholder="备份解密口令" class="input input-bordered input-xs flex-1" required>
+            <button type="submit" class="btn btn-outline btn-xs">导入 .enc</button>
+          </form>
+          <form method="post" action="/api/accounts/backup/export" class="flex flex-wrap gap-2 items-center">
+            <input type="password" name="password" placeholder="设置导出加密口令" class="input input-bordered input-xs flex-1" required>
+            <button type="submit" class="btn btn-outline btn-xs">导出并下载 .enc</button>
+          </form>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab 3: Paste Cookie / localStorage -->
+    <div x-show="tab === 'cookie'" class="space-y-3" x-cloak>
+      <form class="space-y-3" hx-post="/api/accounts/cookie" hx-target="#accounts-list">
+        <div class="flex flex-wrap gap-3 items-center">
+          <select name="platform" class="select select-bordered select-sm w-56">
+            {% for p in cdp_cloud_platforms %}
+            <option value="{{ p.key }}">{{ p.name }}</option>
+            {% endfor %}
+            {% for v in cdp_video_platforms %}
+            <option value="video:{{ v.key }}">视频：{{ v.name }}</option>
+            {% endfor %}
+          </select>
+          <label class="label cursor-pointer gap-2">
+            <input type="checkbox" name="new_account" value="1" class="checkbox checkbox-sm">
+            <span class="label-text text-sm">新增多账号</span>
+          </label>
+        </div>
+        <textarea name="credential" rows="3" class="textarea textarea-bordered w-full mono text-sm"
+                  placeholder="粘贴 Cookie 字符串（或迅雷 localStorage credentials_...）" required></textarea>
+        <div class="flex justify-end">
+          <button type="submit" class="btn btn-primary btn-sm">保存凭证</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Tab 4: Password login -->
+    <div x-show="tab === 'password'" class="space-y-3" x-cloak>
+      <form class="space-y-3" hx-post="/api/accounts/password" hx-target="#accounts-list">
+        <select name="platform" class="select select-bordered select-sm w-56">
+          <option value="pan123">123云盘</option>
+          <option value="guangya">光鸭云盘</option>
+          <option value="ilanzou">蓝奏优享</option>
+          <option value="xunlei">迅雷云盘</option>
+        </select>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <input type="text" name="account" class="input input-bordered input-sm" placeholder="账号 / 手机号 / 邮箱" required>
+          <input type="password" name="password" class="input input-bordered input-sm" placeholder="密码" required>
+        </div>
+        <div class="flex justify-end">
+          <button type="submit" class="btn btn-primary btn-sm">登录</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Connected accounts list -->
+  <div id="accounts-list">
+    {% include "partials/accounts_list.html" %}
+  </div>
+</div>
+{% endblock %}

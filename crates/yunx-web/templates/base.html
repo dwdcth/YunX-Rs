@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{% block title %}云析 YunX 远程 WebUI{% endblock %}</title>
+  <link rel="stylesheet" href="/assets/daisyui.min.css">
+  <link rel="stylesheet" href="/assets/app.css">
+  <script src="/assets/htmx.min.js" defer></script>
+  <script src="/assets/alpine.min.js" defer></script>
+  <script src="/assets/app.js"></script>
+</head>
+<body x-data="{ menuOpen: false, dark: (localStorage.getItem('yunx_theme') || 'light') === 'dark' }">
+  <div class="yunx-shell">
+    <!-- Left Sidebar -->
+    <aside class="yunx-sidebar" :class="{ 'mobile-open': menuOpen }">
+      <div class="yunx-brand">
+        <div class="yunx-logo">云</div>
+        <div class="min-w-0">
+          <div class="font-bold text-base truncate">云析 YunX</div>
+          <div class="text-xs opacity-60">v{{ version }} · WebUI</div>
+        </div>
+      </div>
+
+      <nav class="flex flex-col gap-1 flex-1">
+        <a href="/" class="yunx-nav-item {% if nav == 'resolve' %}active{% endif %}">
+          <span>🔗</span><span>解析中心</span>
+        </a>
+        <a href="/downloads" class="yunx-nav-item {% if nav == 'downloads' %}active{% endif %}">
+          <span>⬇️</span><span>下载管理</span>
+        </a>
+        <a href="/drive" class="yunx-nav-item {% if nav == 'drive' %}active{% endif %}">
+          <span>☁️</span><span>我的网盘</span>
+        </a>
+        <a href="/video" class="yunx-nav-item {% if nav == 'video' %}active{% endif %}">
+          <span>🎬</span><span>视频解析</span>
+        </a>
+        <a href="/accounts" class="yunx-nav-item {% if nav == 'accounts' %}active{% endif %}">
+          <span>👤</span><span>账号与远程登录</span>
+        </a>
+        <a href="/settings" class="yunx-nav-item {% if nav == 'settings' %}active{% endif %}">
+          <span>⚙️</span><span>设置与插件</span>
+        </a>
+      </nav>
+
+      <div class="border-t pt-3 mt-4 flex flex-col gap-2" style="padding-top: 0.75rem;">
+        <div class="flex items-center justify-between px-2 text-xs opacity-70">
+          <span class="flex items-center gap-1.5">
+            <span class="yunx-dot {% if ignore_ssl %}yunx-dot-warn{% else %}yunx-dot-on{% endif %}"></span>
+            {% if ignore_ssl %}证书校验已关闭{% else %}TLS 校验开启{% endif %}
+          </span>
+        </div>
+        <div class="flex gap-1.5">
+          <button type="button" class="btn btn-ghost btn-sm flex-1"
+                  @click="dark = (window.yunxToggleTheme() === 'dark')">
+            <span x-text="dark ? '☀️ 浅色' : '🌙 深色'">🌙 深色</span>
+          </button>
+          {% if auth_required %}
+          <form method="post" action="/logout" class="m-0">
+            <button type="submit" class="btn btn-ghost btn-sm">退出</button>
+          </form>
+          {% endif %}
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main area -->
+    <div class="yunx-main">
+      <header class="yunx-topbar">
+        <div class="flex items-center gap-3 min-w-0">
+          <button type="button" class="btn btn-ghost btn-sm lg:hidden" @click="menuOpen = !menuOpen">☰</button>
+          <div class="min-w-0">
+            <h1 class="text-xl font-bold m-0 truncate">{% block page_title %}云析 YunX{% endblock %}</h1>
+            <p class="text-xs opacity-60 m-0 truncate">{% block page_subtitle %}{% endblock %}</p>
+          </div>
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          {% block header_actions %}{% endblock %}
+        </div>
+      </header>
+
+      <main class="yunx-content">
+        {% block content %}{% endblock %}
+      </main>
+    </div>
+  </div>
+
+  <!-- Server directory picker dialog -->
+  <dialog id="dir-picker-dialog" class="modal">
+    <div class="modal-box max-w-2xl">
+      <h3 class="font-bold text-lg mb-2">选择服务器保存目录</h3>
+      <div id="dir-picker-body"></div>
+      <div class="modal-action">
+        <form method="dialog"><button class="btn btn-outline btn-sm">关闭</button></form>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="yunx-toasts" class="yunx-toast-wrap"></div>
+</body>
+</html>

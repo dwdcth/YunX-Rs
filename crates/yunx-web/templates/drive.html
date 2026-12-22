@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}我的网盘 · 云析 YunX{% endblock %}
+{% block page_title %}我的网盘{% endblock %}
+{% block page_subtitle %}统一浏览与管理 10 大网盘文件，支持远程新建目录、重命名、删除与拉取下载{% endblock %}
+
+{% block header_actions %}
+  <a href="/accounts" class="btn btn-primary btn-sm">管理账号 / 登录</a>
+{% endblock %}
+
+{% block content %}
+<div class="space-y-4">
+  <div class="flex flex-wrap gap-2">
+    {% for p in platforms %}
+    <button type="button"
+            class="btn btn-sm {% if p.key == active_platform %}btn-primary{% else %}btn-outline{% endif %}"
+            hx-get="/api/drive/files?platform={{ p.key }}&dir_fid=0"
+            hx-target="#drive-panel">
+      <span class="yunx-dot {% if p.logged %}yunx-dot-on{% else %}yunx-dot-off{% endif %}"></span>
+      {{ p.short }}
+    </button>
+    {% endfor %}
+  </div>
+
+  <div id="drive-panel"
+       hx-get="/api/drive/files?platform={{ active_platform }}&dir_fid=0"
+       hx-trigger="load"
+       hx-swap="innerHTML">
+    <div class="yunx-card text-center py-10 opacity-60 text-sm">
+      <span class="loading loading-spinner loading-sm"></span> 正在加载网盘目录…
+    </div>
+  </div>
+</div>
+{% endblock %}

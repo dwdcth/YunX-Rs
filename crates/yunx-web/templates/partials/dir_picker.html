@@ -1,0 +1,31 @@
+<div class="space-y-3">
+  <div class="flex items-center justify-between gap-2 p-2.5 rounded-lg" style="background: oklch(var(--b2));">
+    <span class="mono text-xs truncate flex-1">{{ current }}</span>
+    <div class="flex gap-1.5 shrink-0">
+      {% if parent %}
+      <button type="button" class="btn btn-ghost btn-xs"
+              hx-get="/api/dirs?target={{ target }}&path={{ parent | urlencode }}"
+              hx-target="#dir-picker-body">上一级</button>
+      {% endif %}
+      <button type="button" class="btn btn-primary btn-xs"
+              onclick="var el=document.getElementById({{ target | json_encode() }}); if(el){ el.value={{ current | json_encode() }}; } document.getElementById('dir-picker-dialog').close();">选择此目录</button>
+    </div>
+  </div>
+
+  {% if error %}
+    <div class="alert alert-warning text-xs py-2">{{ error }}</div>
+  {% elif entries | length == 0 %}
+    <div class="text-xs opacity-60 text-center py-6">当前目录下没有子文件夹，可直接点击「选择此目录」</div>
+  {% else %}
+    <div class="space-y-1 max-h-64 overflow-y-auto">
+      {% for e in entries %}
+      <div class="flex items-center justify-between px-3 py-1.5 rounded-lg" style="background: oklch(var(--b2)/0.5);">
+        <span class="text-sm truncate">📁 {{ e.name }}</span>
+        <button type="button" class="btn btn-ghost btn-xs"
+                hx-get="/api/dirs?target={{ target }}&path={{ e.path | urlencode }}"
+                hx-target="#dir-picker-body">进入</button>
+      </div>
+      {% endfor %}
+    </div>
+  {% endif %}
+</div>

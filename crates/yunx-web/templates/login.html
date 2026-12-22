@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>登录 · 云析 YunX WebUI</title>
+  <link rel="stylesheet" href="/assets/daisyui.min.css">
+  <link rel="stylesheet" href="/assets/app.css">
+  <script src="/assets/app.js"></script>
+</head>
+<body class="flex items-center justify-center min-h-screen p-4" style="background: oklch(var(--b2));">
+  <div class="yunx-card w-full max-w-md space-y-5 shadow-xl">
+    <div class="flex items-center gap-3">
+      <div class="yunx-logo">云</div>
+      <div>
+        <h1 class="text-xl font-bold m-0">云析 YunX 远程控制</h1>
+        <p class="text-xs opacity-60 m-0">请输入访问密码或 Token 登录（v{{ version }}）</p>
+      </div>
+    </div>
+
+    {% if error %}
+    <div class="alert alert-error text-sm py-2 px-3">{{ error }}</div>
+    {% endif %}
+
+    <form method="post" action="/login" class="space-y-4">
+      <label class="form-control w-full">
+        <div class="label"><span class="label-text font-medium">访问密码 / Token</span></div>
+        <input type="password" name="password" class="input input-bordered w-full"
+               placeholder="输入启动时显示的密码或 YUNX_WEB_PASSWORD" autofocus required>
+      </label>
+      <button type="submit" class="btn btn-primary w-full">登录控制台</button>
+    </form>
+  </div>
+</body>
+</html>

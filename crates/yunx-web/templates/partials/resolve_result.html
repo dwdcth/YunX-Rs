@@ -1,0 +1,160 @@
+{% if error %}
+<div class="alert alert-error text-sm py-2 px-4">{{ error }}</div>
+{% elif kind == "share" %}
+<div class="yunx-card space-y-4">
+  <div class="flex flex-wrap items-center justify-between gap-3">
+    <div class="flex items-center gap-2 min-w-0">
+      <span class="badge badge-primary">{{ detail.platform }}</span>
+      <span class="font-semibold truncate">{% if detail.title %}{{ detail.title }}{% else %}{{ detail.shareId }}{% endif %}</span>
+      {% if detail.guest %}<span class="badge badge-ghost badge-sm">免登录预览</span>{% endif %}
+    </div>
+    <div class="flex items-center gap-2">
+      <button type="button" class="btn btn-outline btn-xs"
+              hx-post="/api/bookmarks/add"
+              hx-vals='{"link": {{ raw_url | json_encode() }}, "title": {{ detail.title | json_encode() }}, "platform": {{ detail.platform | json_encode() }}, "pwd": {{ pwd | json_encode() }}}'
+              hx-swap="none">收藏</button>
+    </div>
+  </div>
+
+  <div class="breadcrumbs text-xs">
+    <ul>
+      <li>
+        <a href="#" hx-post="/api/share/nav" hx-vals='{"depth": 0}' hx-target="#resolve-result">根目录</a>
+      </li>
+      {% for c in crumbs %}
+      <li>
+        <a href="#" hx-post="/api/share/nav" hx-vals='{"depth": {{ loop.index }}}' hx-target="#resolve-result">{{ c.1 }}</a>
+      </li>
+      {% endfor %}
+    </ul>
+  </div>
+
+  <form hx-post="/api/share/download-batch" hx-swap="none" class="space-y-3">
+    <input type="hidden" name="save_dir" value="{{ save_dir }}">
+    <div class="flex items-center justify-between">
+      <span class="text-xs opacity-60">保存目录：<span class="mono">{{ save_dir }}</span></span>
+      <button type="submit" class="btn btn-primary btn-xs">下载选中项</button>
+    </div>
+
+    <div class="overflow-x-auto">
+      <table class="table table-sm">
+        <thead>
+          <tr>
+            <th class="w-10">选</th>
+            <th>文件名</th>
+            <th class="text-right">大小</th>
+            <th class="text-right">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for f in files %}
+          <tr>
+            <td><input type="checkbox" name="idx" value="{{ loop.index0 }}" class="checkbox checkbox-xs"></td>
+            <td class="max-w-md truncate">
+              {% if f.isdir %}
+              <a href="#" class="link link-primary"
+                 hx-post="/api/share/open"
+                 hx-vals='{"fid": {{ f.fid | json_encode() }}, "name": {{ f.fname | json_encode() }}}'
+                 hx-target="#resolve-result">📁 {{ f.fname }}</a>
+              {% else %}
+              <span>📄 {{ f.fname }}</span>
+              {% endif %}
+            </td>
+            <td class="text-right mono text-xs opacity-70">{% if f.isdir %}文件夹{% else %}{{ f.size_text }}{% endif %}</td>
+            <td class="text-right">
+              {% if f.isdir %}
+              <button type="button" class="btn btn-outline btn-xs"
+                      hx-post="/api/share/download-folder"
+                      hx-vals='{"fid": {{ f.fid | json_encode() }}, "fname": {{ f.fname | json_encode() }}, "save_dir": {{ save_dir | json_encode() }}}'
+                      hx-swap="none">整夹下载</button>
+              {% else %}
+              <button type="button" class="btn btn-primary btn-xs"
+                      hx-post="/api/share/download-one"
+                      hx-vals='{"idx": {{ loop.index0 }}, "save_dir": {{ save_dir | json_encode() }}}'
+                      hx-swap="none">下载</button>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </form>
+</div>
+{% elif kind == "github" %}
+<div class="yunx-card space-y-3">
+  <div class="flex items-center gap-2">
+    <span class="badge badge-primary">GitHub</span>
+    <span class="font-semibold">{{ github.repo }} {{ github.tag }}</span>
+  </div>
+  <div class="space-y-2">
+    {% for a in github.assets %}
+    <div class="flex items-center justify-between gap-3 p-3 rounded-lg" style="background: oklch(var(--b2));">
+      <div class="min-w-0">
+        <div class="font-medium text-sm truncate">{{ a.name }}</div>
+        <div class="text-xs opacity-60 mono">{{ a.size_text }}</div>
+      </div>
+      <div class="flex gap-2 shrink-0">
+        <button type="button" class="btn btn-ghost btn-xs" onclick="window.yunxCopy({{ a.url | json_encode() }}, '资产链接')">复制</button>
+        <button type="button" class="btn btn-primary btn-xs"
+                hx-post="/api/github/download"
+                hx-vals='{"url": {{ a.url | json_encode() }}, "name": {{ a.name | json_encode() }}, "save_dir": {{ save_dir | json_encode() }}}'
+                hx-swap="none">下载</button>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+</div>
+{% elif kind == "plugin" %}
+<div class="yunx-card space-y-3">
+  <div class="flex items-center gap-2">
+    <span class="badge badge-success">{{ plugin_name }}</span>
+    <span class="font-semibold">{{ plugin.title | default(value="") }}</span>
+  </div>
+  <div class="space-y-2">
+    {% for l in plugin.links | default(value=[]) %}
+    {% set l_name = l.name | default(value="") %}
+    {% set l_size = l.size | default(value="") %}
+    <div class="flex items-center justify-between gap-3 p-3 rounded-lg" style="background: oklch(var(--b2));">
+      <div class="min-w-0 flex-1">
+        <div class="font-medium text-sm truncate">{% if l_name %}{{ l_name }}{% else %}{{ l.url }}{% endif %}</div>
+        <div class="text-xs opacity-60 mono truncate">{% if l_size %}{{ l_size }} · {% endif %}{{ l.url }}</div>
+      </div>
+      <button type="button" class="btn btn-primary btn-xs"
+              hx-post="/api/downloads/submit-url"
+              hx-vals='{"source": {{ l.url | json_encode() }}, "save_dir": {{ save_dir | json_encode() }}}'
+              hx-swap="none">下载</button>
+    </div>
+    {% endfor %}
+  </div>
+</div>
+{% elif kind == "magnet" %}
+<form class="yunx-card space-y-3" hx-post="/api/magnet/submit" hx-swap="none">
+  <input type="hidden" name="resolve_id" value="{{ magnet.resolveId }}">
+  <input type="hidden" name="save_dir" value="{{ save_dir }}">
+  <div class="flex items-center justify-between">
+    <div class="font-semibold truncate">磁力文件选择：{{ magnet.name }}</div>
+    <button type="submit" class="btn btn-primary btn-xs">下载选中文件</button>
+  </div>
+  <div class="space-y-1.5">
+    {% for f in magnet.files %}
+    <label class="flex items-center justify-between p-2 rounded-lg cursor-pointer" style="background: oklch(var(--b2));">
+      <span class="flex items-center gap-2 min-w-0">
+        <input type="checkbox" name="selected" value="{{ f.index }}" class="checkbox checkbox-xs" checked>
+        <span class="text-sm truncate">{{ f.path }}</span>
+      </span>
+      <span class="text-xs opacity-60 mono shrink-0">{{ f.size_text }}</span>
+    </label>
+    {% endfor %}
+  </div>
+</form>
+{% elif kind == "video_redirect" %}
+<div class="yunx-card flex items-center justify-between gap-3">
+  <div class="text-sm">已识别为视频链接，点击前往视频解析页继续：</div>
+  <a href="/video" class="btn btn-primary btn-sm">前往视频解析</a>
+</div>
+{% elif kind == "message" %}
+<div class="alert alert-success text-sm py-2 px-4">{{ message }}</div>
+{% elif kind == "history" %}
+<div class="yunx-card text-center py-8 opacity-60 text-sm">历史记录已清空</div>
+{% endif %}

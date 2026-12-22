@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% block title %}解析中心 · 云析 YunX{% endblock %}
+{% block page_title %}解析中心{% endblock %}
+{% block page_subtitle %}统一识别网盘分享、视频链接、magnet / ed2k / FTP / FTPS / SFTP、迅雷专用链、GitHub Release 与插件{% endblock %}
+
+{% block header_actions %}
+  <a href="/downloads" class="btn btn-outline btn-sm">查看下载队列</a>
+{% endblock %}
+
+{% block content %}
+<div class="space-y-5">
+  <form class="yunx-card space-y-4"
+        hx-post="/api/resolve"
+        hx-target="#resolve-result"
+        hx-indicator="#resolve-spinner">
+    <div class="flex items-center justify-between">
+      <span class="font-semibold">智能链接解析</span>
+      <span id="resolve-spinner" class="htmx-indicator items-center gap-1.5 text-xs opacity-70">
+        <span class="loading loading-spinner loading-xs"></span> 正在解析…
+      </span>
+    </div>
+
+    <textarea name="input" rows="3" class="textarea textarea-bordered w-full mono text-sm"
+              placeholder="粘贴夸克 / UC / 百度 / 139 / 123 / 115 / 光鸭 / 蓝奏 / 迅雷分享，或 B站/抖音/小红书、magnet:?、ftp://、ftps://、sftp://、thunder://、flashget://、qqdl://、GitHub 链接…"></textarea>
+
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="flex flex-wrap items-center gap-2">
+        <input type="text" name="pwd" class="input input-bordered input-sm w-36" placeholder="提取码（可选）">
+        <div class="flex items-center gap-1.5">
+          <input type="text" id="resolve-save-dir" name="save_dir"
+                 value="{{ default_dir }}"
+                 class="input input-bordered input-sm w-60 mono" placeholder="保存目录">
+          <button type="button" class="btn btn-outline btn-sm"
+                  hx-get="/api/dirs?target=resolve-save-dir"
+                  hx-target="#dir-picker-body"
+                  onclick="document.getElementById('dir-picker-dialog').showModal()">选目录</button>
+        </div>
+      </div>
+      <button type="submit" class="btn btn-primary btn-sm">开始解析</button>
+    </div>
+
+    <div class="flex flex-wrap gap-1.5 text-xs">
+      <span class="badge badge-ghost badge-sm">夸克 / UC / 百度</span>
+      <span class="badge badge-ghost badge-sm">迅雷 / 115 / 123 / 139</span>
+      <span class="badge badge-ghost badge-sm">B站 / 抖音 / 小红书</span>
+      <span class="badge badge-ghost badge-sm">FTP / FTPS / SFTP</span>
+      <span class="badge badge-ghost badge-sm">magnet / ed2k / .torrent</span>
+      <span class="badge badge-ghost badge-sm">thunder / flashget / qqdl</span>
+      <span class="badge badge-ghost badge-sm">GitHub Release</span>
+      <span class="badge badge-ghost badge-sm">UserScript 插件</span>
+    </div>
+  </form>
+
+  <div id="resolve-result">
+    <div class="yunx-card space-y-3">
+      <div class="flex items-center justify-between">
+        <h2 class="font-semibold text-base m-0">最近解析历史</h2>
+        {% if history | length > 0 %}
+        <button type="button" class="btn btn-ghost btn-xs text-error"
+                hx-post="/api/history/clear" hx-target="#resolve-result">清空历史</button>
+        {% endif %}
+      </div>
+      {% if history | length == 0 %}
+        <div class="text-center py-10 opacity-60 text-sm">输入任意链接开始解析，或前往「账号与远程登录」授权网盘</div>
+      {% else %}
+        <div class="space-y-2">
+          {% for h in history %}
+          <div class="flex items-center justify-between gap-3 p-3 rounded-lg" style="background: oklch(var(--b2));">
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-2">
+                <span class="badge badge-primary badge-outline badge-xs">{{ h.platform }}</span>
+                <span class="font-medium text-sm truncate">{% if h.title %}{{ h.title }}{% else %}{{ h.url }}{% endif %}</span>
+              </div>
+              <div class="text-xs opacity-60 mono truncate mt-1">{{ h.url }}{% if h.pwd %} · 提取码 {{ h.pwd }}{% endif %}</div>
+            </div>
+            <button type="button" class="btn btn-outline btn-xs"
+                    hx-post="/api/resolve"
+                    hx-vals='{"input": {{ h.url | json_encode() }}, "pwd": {{ h.pwd | json_encode() }}}'
+                    hx-target="#resolve-result">再次解析</button>
+          </div>
+          {% endfor %}
+        </div>
+      {% endif %}
+    </div>
+  </div>
+</div>
+{% endblock %}

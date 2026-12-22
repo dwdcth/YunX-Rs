@@ -1,0 +1,16 @@
+[package]
+name = "yunx-pluginsys"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+encoding_rs.workspace = true
+reqwest.workspace = true
+rquickjs = "0.9"
+scraper = "0.23"
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

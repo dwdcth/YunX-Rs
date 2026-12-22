@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}视频解析 · 云析 YunX{% endblock %}
+{% block page_title %}视频解析{% endblock %}
+{% block page_subtitle %}B站 (?p= 分P)、抖音（服务器 CDP 无头解析）、小红书、微博、快手、AcFun、Pixiv{% endblock %}
+
+{% block header_actions %}
+  <a href="/accounts" class="btn btn-outline btn-sm">视频平台账号</a>
+{% endblock %}
+
+{% block content %}
+<div class="space-y-5">
+  <form class="yunx-card space-y-3"
+        hx-post="/api/video/parse"
+        hx-target="#video-result"
+        hx-indicator="#video-spinner">
+    <div class="flex flex-wrap gap-2 items-center">
+      <input type="text" name="url" class="input input-bordered flex-1 mono text-sm"
+             placeholder="粘贴视频 / 图文链接（例如 https://www.bilibili.com/video/BV...?p=2）" required>
+      <select name="mode" class="select select-bordered select-sm w-36">
+        <option value="merge">音视频合并</option>
+        <option value="video">仅视频</option>
+        <option value="audio">仅音频</option>
+      </select>
+      <button type="submit" class="btn btn-primary btn-sm">解析</button>
+    </div>
+    <div class="flex items-center justify-between text-xs opacity-70">
+      <span>提示：抖音依赖服务端安装 Chromium/Chrome；B站高清建议先在「账号与远程登录」授权。</span>
+      <span id="video-spinner" class="htmx-indicator items-center gap-1.5">
+        <span class="loading loading-spinner loading-xs"></span> 解析中…
+      </span>
+    </div>
+  </form>
+
+  <div id="video-result">
+    <div class="yunx-card text-center py-10 opacity-60 text-sm">粘贴视频链接并点击「解析」</div>
+  </div>
+</div>
+{% endblock %}

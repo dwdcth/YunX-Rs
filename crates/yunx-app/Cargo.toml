@@ -1,0 +1,30 @@
+[package]
+name = "yunx-app"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "yunx"
+path = "src/main.rs"
+
+[dependencies]
+arboard.workspace = true
+chrono.workspace = true
+cpui.workspace = true
+cpui-desktop.workspace = true
+cpui-notify.workspace = true
+dirs.workspace = true
+open.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+yunx-cdp = { path = "../yunx-cdp" }
+yunx-core = { path = "../yunx-core" }
+yunx-downloadd = { path = "../yunx-downloadd" }
+yunx-host = { path = "../yunx-host" }
+yunx-pluginsys = { path = "../yunx-pluginsys" }
+yunx-web = { path = "../yunx-web" }
+
+[dev-dependencies]
+tempfile.workspace = true

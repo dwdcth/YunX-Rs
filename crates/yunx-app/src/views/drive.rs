@@ -1,0 +1,477 @@
+use cpui::{Align, Color, IconName, Style, TableColumn, Ui};
+use yunx_core::ShareFile;
+
+use crate::app::YunxApp;
+use crate::bus::ToastKind;
+use crate::theme::{CLOUD_PLATFORMS, card_style, empty_state, fmt_bytes, page_header};
+
+pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
+    let cur_plat = app.drive_platform.clone();
+    let plat_meta = CLOUD_PLATFORMS
+        .iter()
+        .find(|p| p.key == cur_plat)
+        .copied()
+        .unwrap_or(CLOUD_PLATFORMS[0]);
+
+    page_header(
+        ui,
+        "我的网盘",
+        "多网盘统一浏览、管理、转存、分享与流媒体预览",
+        |ui| {
+            if ui.button("刷新").outline().icon(IconName::Refresh).clicked() {
+                app.load_cloud_list(&cur_plat, &app.drive_dir_fid.clone(), None);
+                app.load_quotas();
+            }
+            if ui
+                .button(if app.has_account(&cur_plat) {
+                    "账号与登录"
+                } else {
+                    "登录网盘"
+                })
+                .primary()
+                .icon(IconName::LogIn)
+                .clicked()
+            {
+                app.open_login_modal(&cur_plat, false, false);
+                ui.open_dialog("login_modal");
+            }
+        },
+    );
+
+    let t = ui.theme();
+    let accent = t.accent;
+    let success = t.success;
+    let muted_fg = t.muted_foreground;
+
+    ui.scroll().w_fill().h_fill().p(24).gap(14).children(|ui| {
+        // Platform pill strip with login status dots
+        ui.flow().gap(6).children(|ui| {
+            for p in CLOUD_PLATFORMS {
+                let selected = p.key == cur_plat;
+                let logged = app.has_account(p.key);
+                let dot = if logged { success } else { muted_fg.alpha(0.45) };
+                ui.key(p.key, |ui| {
+                    let resp = ui
+                        .container(
+                            Style::row()
+                                .px(12)
+                                .py(7)
+                                .gap(6)
+                                .items_center()
+                                .bg(if selected {
+                                    accent.alpha(0.14)
+                                } else {
+                                    t.surface
+                                })
+                                .border(
+                                    1,
+                                    if selected { accent } else { t.border },
+                                )
+                                .rounded(999),
+                        )
+                        .children(|ui| {
+                            ui.container(Style::row().w(7).h(7).rounded(999).bg(dot))
+                                .children(|_| {});
+                            let btn = ui.button(p.short).ghost().small();
+                            btn.clicked()
+                        });
+                    if resp {
+                        app.drive_platform = p.key.to_string();
+                        app.drive_crumbs.clear();
+                        app.drive_dir_fid = "0".to_string();
+                        app.drive_selected.clear();
+                        app.load_cloud_list(p.key, "0", None);
+                    }
+                });
+            }
+        });
+
+        // Account & quota card
+        let accounts = app.accounts_for(&cur_plat);
+        let quota = app.quotas.get(&cur_plat).and_then(|q| q.clone());
+        ui.container(card_style(&t)).children(|ui| {
+            ui.row().w_fill().items_center().justify_between().gap(16).children(|ui| {
+                ui.row().gap(12).items_center().children(|ui| {
+                    ui.container(
+                        Style::row()
+                            .w(40)
+                            .h(40)
+                            .items_center()
+                            .justify_center()
+                            .bg(Color::hex(plat_meta.color).alpha(0.14))
+                            .rounded(10),
+                    )
+                    .children(|ui| {
+                        ui.icon(IconName::Cloud)
+                            .size(20)
+                            .text_color(Color::hex(plat_meta.color));
+                    });
+                    ui.column().gap(2).children(|ui| {
+                        ui.row().gap(8).items_center().children(|ui| {
+                            ui.text(plat_meta.name).font_semibold();
+                            if let Some(primary) = accounts.iter().find(|a| a.is_primary).or_else(|| accounts.first()) {
+                                ui.badge(if primary.nickname.is_empty() {
+                                    &primary.id
+                                } else {
+                                    &primary.nickname
+                                })
+                                .success();
+                            } else {
+                                ui.badge("未登录");
+                            }
+                        });
+                        if let Some(q) = &quota {
+                            let pct = if q.total > 0 {
+                                ((q.used as f64 / q.total as f64) * 100.0).clamp(0.0, 100.0)
+                            } else {
+                                0.0
+                            };
+                            ui.text(format!(
+                                "已用 {} / {}（{pct:.1}%）",
+                                fmt_bytes(q.used),
+                                fmt_bytes(q.total)
+                            ))
+                            .text_sm()
+                            .muted()
+                            .mono();
+                        } else {
+                            ui.text(if accounts.is_empty() {
+                                "点击右侧「登录网盘」通过系统浏览器一键授权"
+                            } else {
+                                "暂未获取到容量信息"
+                            })
+                            .text_sm()
+                            .muted();
+                        }
+                    });
+                });
+
+                ui.row().gap(8).items_center().children(|ui| {
+                    if accounts.len() > 1 {
+                        let mut cur_id = accounts
+                            .iter()
+                            .find(|a| a.is_primary)
+                            .map(|a| a.id.clone())
+                            .unwrap_or_default();
+                        let opts: Vec<(String, String)> = accounts
+                            .iter()
+                            .map(|a| {
+                                let label = if !a.remark.is_empty() {
+                                    a.remark.clone()
+                                } else if !a.nickname.is_empty() {
+                                    a.nickname.clone()
+                                } else {
+                                    a.id.clone()
+                                };
+                                (a.id.clone(), label)
+                            })
+                            .collect();
+                        if ui.select(&mut cur_id, &opts).changed() {
+                            app.set_primary_account(&cur_plat, &cur_id);
+                        }
+                    }
+                    if ui.button("新增账号").outline().small().icon(IconName::Plus).clicked() {
+                        app.open_login_modal(&cur_plat, false, true);
+                        ui.open_dialog("login_modal");
+                    }
+                });
+            });
+            if let Some(q) = &quota
+                && q.total > 0
+            {
+                let frac = (q.used as f64 / q.total as f64).clamp(0.0, 1.0);
+                ui.progress(frac);
+            }
+        });
+
+        // Main file browser card
+        ui.container(card_style(&t)).children(|ui| {
+            // Toolbar
+            ui.row().w_fill().items_center().justify_between().gap(10).children(|ui| {
+                let mut jump_to: Option<usize> = None;
+                ui.breadcrumb().children(|b| {
+                    if b.item("根目录").icon(IconName::Home).clicked() {
+                        jump_to = Some(0);
+                    }
+                    for (idx, (_, name)) in app.drive_crumbs.iter().enumerate() {
+                        if idx + 1 == app.drive_crumbs.len() {
+                            b.current(name);
+                        } else if b.item(name).clicked() {
+                            jump_to = Some(idx + 1);
+                        }
+                    }
+                });
+                if let Some(d) = jump_to {
+                    app.navigate_drive_crumb(d);
+                }
+
+                ui.row().gap(6).items_center().children(|ui| {
+                    ui.container(Style::row().w(180)).children(|ui| {
+                        ui.text_input(&mut app.drive_filter)
+                            .placeholder("筛选当前目录…")
+                            .clearable()
+                            .w_fill();
+                    });
+                    if ui.button("新建文件夹").outline().small().icon(IconName::FolderPlus).clicked() {
+                        app.mkdir_name.clear();
+                        ui.open_dialog("drive_mkdir_modal");
+                    }
+                    if !app.drive_selected.is_empty() {
+                        if ui.button("移动").outline().small().icon(IconName::Move).clicked() {
+                            app.open_dir_picker_for_move(&cur_plat);
+                            ui.open_dialog("dir_picker_modal");
+                        }
+                        if ui.button("分享").outline().small().icon(IconName::Share).clicked() {
+                            app.share_create_title.clear();
+                            app.share_create_pass.clear();
+                            ui.open_dialog("drive_share_modal");
+                        }
+                        if ui.button("删除").danger().small().icon(IconName::Trash).clicked() {
+                            ui.open_dialog("drive_delete_confirm");
+                        }
+                    }
+                });
+            });
+
+            let filter = app.drive_filter.trim().to_ascii_lowercase();
+            let filtered: Vec<(usize, ShareFile)> = app
+                .drive_files
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| filter.is_empty() || f.fname.to_ascii_lowercase().contains(&filter))
+                .map(|(i, f)| (i, f.clone()))
+                .collect();
+
+            if app.drive_loading {
+                ui.row().w_fill().py(40).justify_center().gap(8).items_center().children(|ui| {
+                    ui.spinner();
+                    ui.text("正在加载目录…").muted();
+                });
+            } else if filtered.is_empty() {
+                empty_state(
+                    ui,
+                    IconName::Folder,
+                    if accounts.is_empty() {
+                        "尚未登录该网盘"
+                    } else {
+                        "当前目录为空"
+                    },
+                    if accounts.is_empty() {
+                        "请先登录账号后再浏览云盘文件"
+                    } else {
+                        "可点击右上角新建文件夹或刷新目录"
+                    },
+                );
+            } else {
+                let cols = [
+                    TableColumn::new("选").w(44),
+                    TableColumn::new("文件名").w_fill(),
+                    TableColumn::new("大小").w(104).align(Align::End),
+                    TableColumn::new("修改时间").w(140),
+                    TableColumn::new("操作").w(220).align(Align::End),
+                ];
+                let table_h = ((filtered.len() as f32) * t.row_height + 40.0).clamp(220.0, 480.0);
+                let mut enter_dir: Option<ShareFile> = None;
+                let mut dl_file: Option<ShareFile> = None;
+                let mut preview_file: Option<ShareFile> = None;
+                let mut rename_file: Option<ShareFile> = None;
+                ui.table(&cols, filtered.len())
+                    .h(table_h)
+                    .row_height(t.row_height)
+                    .show(|row, idx| {
+                        let (orig_i, f) = &filtered[idx];
+                        let mut chk = app.drive_selected.contains(orig_i);
+                        row.cell(|ui| {
+                            if ui.checkbox(&mut chk, "").changed() {
+                                if chk {
+                                    app.drive_selected.insert(*orig_i);
+                                } else {
+                                    app.drive_selected.remove(orig_i);
+                                }
+                            }
+                        });
+                        row.cell(|ui| {
+                            ui.row().gap(6).items_center().w_fill().children(|ui| {
+                                ui.icon(if f.isdir {
+                                    IconName::Folder
+                                } else {
+                                    IconName::File
+                                })
+                                .size(15)
+                                .text_color(if f.isdir { accent } else { muted_fg });
+                                if f.isdir {
+                                    if ui.button(&f.fname).link().small().clicked() {
+                                        enter_dir = Some(f.clone());
+                                    }
+                                } else {
+                                    ui.text(&f.fname).text_sm().truncate();
+                                }
+                            });
+                        });
+                        row.cell(|ui| {
+                            ui.text(if f.isdir {
+                                "文件夹".to_string()
+                            } else {
+                                fmt_bytes(f.fsize)
+                            })
+                            .text_sm()
+                            .muted()
+                            .mono();
+                        });
+                        row.cell(|ui| {
+                            ui.text(if f.modify_time.is_empty() {
+                                "—".to_string()
+                            } else {
+                                f.modify_time.clone()
+                            })
+                            .text_sm()
+                            .muted()
+                            .truncate();
+                        });
+                        row.cell(|ui| {
+                            ui.row().gap(4).items_center().children(|ui| {
+                                if !f.isdir {
+                                    if ui.button("下载").primary().small().clicked() {
+                                        dl_file = Some(f.clone());
+                                    }
+                                    if is_media_name(&f.fname)
+                                        && ui.button("预览").outline().small().clicked()
+                                    {
+                                        preview_file = Some(f.clone());
+                                    }
+                                }
+                                if ui.button("重命名").ghost().small().clicked() {
+                                    rename_file = Some(f.clone());
+                                }
+                            });
+                        });
+                    });
+
+                if let Some(dir) = enter_dir {
+                    let fid = dir.fid.clone();
+                    let name = dir.fname.clone();
+                    app.drive_selected.clear();
+                    app.load_cloud_list(&cur_plat, &fid, Some((fid.clone(), name)));
+                }
+                if let Some(f) = dl_file {
+                    app.cloud_download_file(&cur_plat, f);
+                }
+                if let Some(f) = preview_file {
+                    app.cloud_preview_file(&cur_plat, f);
+                }
+                if let Some(f) = rename_file {
+                    app.rename_new_name = f.fname.clone();
+                    app.rename_target = Some(f);
+                    ui.open_dialog("drive_rename_modal");
+                }
+            }
+        });
+    });
+
+    // Mkdir dialog
+    ui.dialog("drive_mkdir_modal").title("新建文件夹").children(|ui| {
+        ui.text_input(&mut app.mkdir_name)
+            .placeholder("请输入文件夹名称")
+            .w_fill();
+        ui.row().w_fill().justify_end().gap(8).children(|ui| {
+            if ui.button("取消").outline().clicked() {
+                ui.close_dialog("drive_mkdir_modal");
+            }
+            if ui
+                .button("创建")
+                .primary()
+                .disabled(app.mkdir_name.trim().is_empty())
+                .clicked()
+            {
+                let name = app.mkdir_name.trim().to_string();
+                app.cloud_mkdir(&cur_plat, &name);
+                ui.close_dialog("drive_mkdir_modal");
+            }
+        });
+    });
+
+    // Rename dialog
+    ui.dialog("drive_rename_modal").title("重命名").children(|ui| {
+        ui.text_input(&mut app.rename_new_name)
+            .placeholder("新名称")
+            .w_fill();
+        ui.row().w_fill().justify_end().gap(8).children(|ui| {
+            if ui.button("取消").outline().clicked() {
+                ui.close_dialog("drive_rename_modal");
+            }
+            if ui
+                .button("确认")
+                .primary()
+                .disabled(app.rename_new_name.trim().is_empty())
+                .clicked()
+            {
+                if let Some(target) = app.rename_target.take() {
+                    let nn = app.rename_new_name.trim().to_string();
+                    app.cloud_rename(&cur_plat, target, &nn);
+                }
+                ui.close_dialog("drive_rename_modal");
+            }
+        });
+    });
+
+    // Share create dialog
+    ui.dialog("drive_share_modal").title("创建分享链接").children(|ui| {
+        ui.text(format!("已选 {} 个项目", app.drive_selected.len())).text_sm().muted();
+        ui.text_input(&mut app.share_create_title)
+            .placeholder("分享标题（可选）")
+            .w_fill();
+        ui.text_input(&mut app.share_create_pass)
+            .placeholder("提取码（可选）")
+            .w_fill();
+        ui.row().w_fill().justify_end().gap(8).children(|ui| {
+            if ui.button("取消").outline().clicked() {
+                ui.close_dialog("drive_share_modal");
+            }
+            if ui.button("生成链接").primary().clicked() {
+                app.cloud_create_share(&cur_plat);
+                ui.close_dialog("drive_share_modal");
+            }
+        });
+    });
+
+    // Delete confirm alert
+    let count = app.drive_selected.len();
+    if ui
+        .alert_dialog("drive_delete_confirm", "确认删除网盘文件？")
+        .description(format!("将删除选中的 {count} 个项目，操作可能无法撤销。"))
+        .cancel("取消")
+        .confirm("删除")
+        .danger()
+        .confirmed()
+    {
+        app.cloud_delete_selected(&cur_plat);
+    }
+
+    if app.show_created_share_modal {
+        app.show_created_share_modal = false;
+        ui.open_dialog("created_share_modal");
+    }
+    if let Some(ref link) = app.created_share_url.clone() {
+        ui.dialog("created_share_modal").title("分享已创建").children(|ui| {
+            let mut val = link.clone();
+            ui.text_input(&mut val).read_only().multiline(2).w_fill();
+            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                if ui.button("复制").primary().clicked() {
+                    ui.copy_text(link);
+                    app.push_toast("分享链接已复制", ToastKind::Success);
+                }
+                if ui.button("关闭").outline().clicked() {
+                    app.created_share_url = None;
+                    ui.close_dialog("created_share_modal");
+                }
+            });
+        });
+    }
+}
+
+fn is_media_name(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    [".mp4", ".mkv", ".mov", ".webm", ".flv", ".mp3", ".flac", ".m4a", ".wav"]
+        .iter()
+        .any(|ext| l.ends_with(ext))
+}

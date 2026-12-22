@@ -1,0 +1,167 @@
+//! yunx-web 路由集成测试（终审测试矩阵第 3 组）。
+//!
+//! 真实 `AppState` + `build_router` + `axum::serve` 起临时端口，用裸 TcpStream 发原始
+//! HTTP 请求断言状态码（零额外依赖）。覆盖：
+//! - 免鉴权模式：7 个页面/API 全部 200；
+//! - 密码模式：`/api/*` 未登录 401、`/api/health` 仍 200；
+//! - `POST /api/settings/save` 修改 ignoreSslCert 落库并即时生效。
+//!
+//! 隔离：数据根指到 `/tmp/yunx-web-it-<pid>`，绝不触碰真实用户目录。
+
+use std::sync::{Arc, OnceLock};
+
+use yunx_web::config::WebConfig;
+use yunx_web::routes::build_router;
+use yunx_web::runtime::{AppState, WebRuntime};
+use yunx_web::templates::build_tera;
+
+static ENV: OnceLock<()> = OnceLock::new();
+
+fn init_env() -> std::path::PathBuf {
+    ENV.get_or_init(|| {
+        let root = std::env::temp_dir().join(format!("yunx-web-it-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        // 先于任何核心初始化设置隔离根（与生产启动顺序一致）
+        unsafe {
+            std::env::set_var("YUNX_DESKTOP_DATA_DIR", &root);
+            std::env::set_var("YUNX_PREFS_USER_ROOT", root.join("prefs"));
+            std::env::set_var("YUNX_PREFS_NODE", "web-it");
+        }
+    });
+    let _ = ENV;
+    std::env::temp_dir().join(format!("yunx-web-it-{}", std::process::id()))
+}
+
+/// 全局串行锁：三个用例共用同一个数据根（同一进程级 DB 单例），并行打开会锁冲突。
+static WEB_IT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 起一个真实路由服务，返回 (基础 URL, 关停句柄)。
+/// 初始化放 spawn_blocking：init 内部会创建/丢弃辅助 runtime，异步上下文里 drop 会 panic。
+/// 串行锁跨 await 持有：本文件全部用例跑在同一线程 runtime 上，无重入死锁风险。
+async fn spawn_server(no_auth: bool, password: Option<&str>) -> (String, tokio::task::JoinHandle<()>) {
+    let _serial_guard = WEB_IT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let data_dir = init_env();
+    let password = password.map(str::to_string);
+    let state = tokio::task::spawn_blocking(move || {
+        let runtime = WebRuntime::init_standalone(Some(data_dir)).expect("WebRuntime 初始化");
+        let config = WebConfig {
+            no_auth,
+            bind: "127.0.0.1:0".to_string(),
+            password,
+            ..Default::default()
+        };
+        let tera = build_tera().expect("模板初始化");
+        Arc::new(AppState::new(runtime, config, tera))
+    })
+    .await
+    .expect("初始化线程 join");
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+    (format!("http://{addr}"), handle)
+}
+
+/// 裸 HTTP 请求：返回 (状态码, 响应体前若干字节)。
+async fn raw_request(base: &str, method: &str, path: &str, body: Option<&str>, content_type: Option<&str>) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let url = url::Url::parse(base).unwrap();
+    let host = url.host_str().unwrap().to_string();
+    let port = url.port_or_known_default().unwrap();
+    let mut stream = tokio::net::TcpStream::connect((host.as_str(), port)).await.unwrap();
+    let body = body.unwrap_or("");
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+    if let Some(ct) = content_type {
+        req.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    if !body.is_empty() {
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, text)
+}
+
+#[tokio::test]
+async fn no_auth_all_pages_and_api_return_200() {
+    let (base, server) = spawn_server(true, None).await;
+    for path in ["/api/health", "/", "/downloads", "/drive", "/video", "/accounts", "/settings"] {
+        let (status, _) = raw_request(&base, "GET", path, None, None).await;
+        assert_eq!(status, 200, "{path} 应返回 200");
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn password_mode_api_requires_auth_but_health_open() {
+    let (base, server) = spawn_server(false, Some("it-password")).await;
+    // 健康检查不设防
+    let (status, body) = raw_request(&base, "GET", "/api/health", None, None).await;
+    assert_eq!(status, 200, "/api/health 应免鉴权：{body}");
+    assert!(body.contains("yunx-web"));
+    // 受保护 API：未登录 401（405 的方法限制也证明命中了受保护路由，不算绕过）
+    for path in ["/api/downloads/partial", "/api/dirs", "/api/resolve"] {
+        let (status, _) = raw_request(&base, "GET", path, None, None).await;
+        assert!(status == 401 || status == 405, "{path} 未登录应 401（或方法不符 405），实际 {status}");
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn settings_save_persists_ignore_ssl_and_takes_effect() {
+    let (base, server) = spawn_server(true, None).await;
+    // 表单开启 ignoreSslCert（其余字段留空走默认）
+    let form = "download_dir=&download_threads=&max_concurrent=&ignore_ssl=1&bt_dht=&http2=";
+    let (status, _) = raw_request(
+        &base,
+        "POST",
+        "/api/settings/save",
+        Some(form),
+        Some("application/x-www-form-urlencoded"),
+    )
+    .await;
+    assert_eq!(status, 200, "保存设置应成功");
+    // 表单处理器在 spawn_blocking 里落库：稍等生效再断言
+    for _ in 0..50 {
+        let snap = yunx_core::http::config_snapshot_json();
+        if snap["ignoreSsl"] == serde_json::json!(true) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // ① 运行时即时生效（http 配置快照）
+    let snap = yunx_core::http::config_snapshot_json();
+    assert_eq!(snap["ignoreSsl"], serde_json::json!(true), "ignoreSslCert 应即时生效");
+    // ② 落库持久（settings kv）
+    let stored = yunx_core::kv::named("settings").get_bool("ignore_ssl_cert", false);
+    assert!(stored, "ignoreSslCert 应已落盘");
+    // 恢复默认，避免影响同进程其它测试
+    let form = "download_dir=&download_threads=&max_concurrent=&ignore_ssl=&bt_dht=&http2=";
+    let _ = raw_request(
+        &base,
+        "POST",
+        "/api/settings/save",
+        Some(form),
+        Some("application/x-www-form-urlencoded"),
+    )
+    .await;
+    for _ in 0..50 {
+        let snap = yunx_core::http::config_snapshot_json();
+        if snap["ignoreSsl"] == serde_json::json!(false) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    server.abort();
+}

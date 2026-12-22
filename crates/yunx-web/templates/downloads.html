@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+{% block title %}下载管理 · 云析 YunX{% endblock %}
+{% block page_title %}下载管理{% endblock %}
+{% block page_subtitle %}云盘分片引擎 + aria2-next (HTTP/BT/磁力/ed2k/SFTP/Metalink) + 原生 FTP / FTPS{% endblock %}
+
+{% block header_actions %}
+  <button type="button" class="btn btn-primary btn-sm"
+          onclick="document.getElementById('add-dl-dialog').showModal()">+ 新建下载</button>
+  <button type="button" class="btn btn-outline btn-sm"
+          hx-post="/api/downloads/action" hx-vals='{"action":"pause_all"}' hx-target="#downloads-panel">全部暂停</button>
+  <button type="button" class="btn btn-outline btn-sm"
+          hx-post="/api/downloads/action" hx-vals='{"action":"resume_all"}' hx-target="#downloads-panel">全部开始</button>
+  <button type="button" class="btn btn-ghost btn-sm"
+          onclick="document.getElementById('clear-done-dialog').showModal()">清理已完成</button>
+{% endblock %}
+
+{% block content %}
+<div id="downloads-panel"
+     hx-get="/api/downloads/partial?filter={{ filter }}"
+     hx-trigger="every 2s"
+     hx-swap="innerHTML">
+  {% include "partials/downloads_panel.html" %}
+</div>
+
+<!-- Add normal download modal -->
+<dialog id="add-dl-dialog" class="modal">
+  <div class="modal-box max-w-2xl space-y-4">
+    <h3 class="font-bold text-lg m-0">新建普通下载</h3>
+    <p class="text-xs opacity-70 m-0">支持 HTTP/HTTPS、magnet:?、ed2k://、ftp/ftps/sftp、thunder/flashget/qqdl 及上传 .torrent / .metalink</p>
+
+    <form class="space-y-3"
+          hx-post="/api/downloads/add"
+          hx-target="#downloads-panel"
+          hx-encoding="multipart/form-data"
+          hx-on::after-request="if(event.detail.successful) document.getElementById('add-dl-dialog').close()">
+      <label class="form-control">
+        <span class="label-text text-sm mb-1">下载链接（与上传文件二选一）</span>
+        <textarea name="source" rows="2" class="textarea textarea-bordered w-full mono text-sm"
+                  placeholder="粘贴链接…"></textarea>
+      </label>
+
+      <label class="form-control">
+        <span class="label-text text-sm mb-1">或上传本地 .torrent / .metalink 文件</span>
+        <input type="file" name="file" accept=".torrent,.metalink,.meta4" class="file-input file-input-bordered file-input-sm w-full">
+      </label>
+
+      <div class="flex items-center gap-2">
+        <input type="text" id="dl-save-dir" name="save_dir" value="{{ default_dir }}"
+               class="input input-bordered input-sm flex-1 mono" placeholder="保存目录">
+        <button type="button" class="btn btn-outline btn-sm"
+                hx-get="/api/dirs?target=dl-save-dir"
+                hx-target="#dir-picker-body"
+                onclick="document.getElementById('dir-picker-dialog').showModal()">选目录</button>
+      </div>
+
+      <div class="flex items-center justify-between">
+        <label class="label cursor-pointer gap-2">
+          <input type="checkbox" name="ignore_ssl" value="1" class="toggle toggle-warning toggle-sm"
+                 {% if ignore_ssl %}checked{% endif %}>
+          <span class="label-text text-sm">忽略 SSL/TLS 证书错误（自签名 / 内网 HTTPS / FTPS）</span>
+        </label>
+        <select name="if_exists" class="select select-bordered select-sm w-36">
+          <option value="rename">重名自动改名</option>
+          <option value="overwrite">覆盖已有文件</option>
+          <option value="skip">跳过</option>
+        </select>
+      </div>
+
+      <div class="modal-action">
+        <button type="button" class="btn btn-outline btn-sm" onclick="document.getElementById('add-dl-dialog').close()">取消</button>
+        <button type="submit" class="btn btn-primary btn-sm">提交下载</button>
+      </div>
+    </form>
+  </div>
+</dialog>
+
+<!-- Clear completed modal -->
+<dialog id="clear-done-dialog" class="modal">
+  <div class="modal-box">
+    <h3 class="font-bold text-lg m-0">清理已完成任务</h3>
+    <p class="text-sm opacity-70 mt-2">请选择仅移除列表记录，或同时删除对应的本地已下载文件。</p>
+    <div class="modal-action">
+      <button type="button" class="btn btn-outline btn-sm" onclick="document.getElementById('clear-done-dialog').close()">取消</button>
+      <button type="button" class="btn btn-outline btn-sm"
+              hx-post="/api/downloads/action" hx-vals='{"action":"clear_completed","delete_local":"0"}'
+              hx-target="#downloads-panel"
+              onclick="document.getElementById('clear-done-dialog').close()">仅移除记录</button>
+      <button type="button" class="btn btn-error btn-sm"
+              hx-post="/api/downloads/action" hx-vals='{"action":"clear_completed","delete_local":"1"}'
+              hx-target="#downloads-panel"
+              onclick="document.getElementById('clear-done-dialog').close()">移除并删文件</button>
+    </div>
+  </div>
+</dialog>
+{% endblock %}

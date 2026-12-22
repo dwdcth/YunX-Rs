@@ -1,0 +1,20 @@
+[package]
+name = "yunx-host"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+arboard.workspace = true
+dirs.workspace = true
+open.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+yunx-core = { path = "../yunx-core" }
+yunx-cdp = { path = "../yunx-cdp" }
+rand.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

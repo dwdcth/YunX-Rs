@@ -1,0 +1,43 @@
+{% if state == "pending" %}
+<div class="p-4 rounded-xl border space-y-3"
+     style="background: oklch(var(--b2)/0.65);"
+     hx-get="/api/accounts/remote-login/status/{{ token }}"
+     hx-trigger="every 2s"
+     hx-swap="outerHTML">
+  <div class="flex items-center gap-2 text-sm font-semibold">
+    <span class="loading loading-spinner loading-xs text-primary"></span>
+    <span>等待本机 yunx-cli 回传 {{ platform }} 凭证（5 分钟内有效）…</span>
+  </div>
+
+  <div class="space-y-1.5">
+    <div class="text-xs opacity-70">方式 A：已有 yunx-cli，直接复制执行：</div>
+    <div class="flex items-center gap-2">
+      <code class="yunx-code flex-1">{{ cmd_local }}</code>
+      <button type="button" class="btn btn-primary btn-xs"
+              onclick="window.yunxCopy({{ cmd_local | json_encode() }}, '登录命令')">复制</button>
+    </div>
+  </div>
+
+  {% if cmd_oneliner %}
+  <div class="space-y-1.5">
+    <div class="text-xs opacity-70">方式 B：Linux / macOS 一行命令自动下载并执行：</div>
+    <div class="flex items-center gap-2">
+      <code class="yunx-code flex-1">{{ cmd_oneliner }}</code>
+      <button type="button" class="btn btn-outline btn-xs"
+              onclick="window.yunxCopy({{ cmd_oneliner | json_encode() }}, '一行命令')">复制</button>
+    </div>
+  </div>
+  {% endif %}
+</div>
+{% elif state == "success" %}
+<div class="alert alert-success text-sm py-2 px-4"
+     hx-get="/api/accounts/list-partial"
+     hx-trigger="load"
+     hx-target="#accounts-list">
+  <span>✅ {{ message }}</span>
+</div>
+{% else %}
+<div class="alert alert-error text-sm py-2 px-4">
+  <span>❌ {{ message }}</span>
+</div>
+{% endif %}

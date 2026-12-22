@@ -1,0 +1,3123 @@
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::time::{Duration, Instant};
+
+use cpui::{
+    App, AppControl, IconName, Locale, Options, Sizing, Style, ToastPosition, Ui, Window,
+};
+use cpui_desktop::{SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
+use cpui_notify::{Notification, Notifications};
+use yunx_core::{
+    AccountEntry, AnnouncementDetailResult, AnnouncementItem, AppSettings, BatchTask, BookmarkItem,
+    CloudQuota, CoreClient, DebugInfo, DirectLinkResult, DownloadTask, GithubAsset,
+    GithubResolveResult, LinkHistoryItem, ShareDetail, ShareFile, UpdateInfo, VideoAccount,
+    VideoParseResult, json_error, json_ok,
+};
+use yunx_downloadd::{Aria2StatusInfo, IfExists, MagnetInfo, Manager as NormalManager, Task as NormalTask};
+use yunx_host::{BrowserBridge, HookRequest, ImportStatus};
+use yunx_pluginsys::{Manager as PluginManager, ParseResult as PluginParseResult, Plugin};
+
+use crate::bus::{AppMsg, ToastKind, UiBus};
+use crate::theme::{
+    brand_logo, build_theme, fallback_tray_icon, fmt_speed, load_app_icon,
+};
+use crate::views;
+
+pub const APP_ID: &str = "yunx-desktop";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Resolve,
+    Drive,
+    Video,
+    Download,
+    Bookmarks,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadFilter {
+    All,
+    Active,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    Appearance,
+    Download,
+    Network,
+    Accounts,
+    Plugins,
+    Storage,
+    About,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginTab {
+    BrowserCdp,
+    Cookie,
+    Password,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingNormalSubmit {
+    pub source: String,
+    pub save_dir: String,
+    pub existing_path: String,
+}
+
+pub struct YunxApp {
+    // Runtime handles (None in headless Offscreen demo mode)
+    pub core: Option<CoreClient>,
+    pub normal_dl: Option<Arc<NormalManager>>,
+    pub plugins: Option<Arc<Mutex<PluginManager>>>,
+    pub browser_path_shared: Option<Arc<RwLock<Option<String>>>>,
+    pub web_server: Option<yunx_web::WebServerHandle>,
+    single_instance: Option<SingleInstance>,
+    tray: Option<Tray>,
+    notifications: Option<Notifications>,
+    bridge: Option<Arc<BrowserBridge>>,
+    pub bus: Option<UiBus>,
+    rx: Option<mpsc::Receiver<AppMsg>>,
+    bg_started: bool,
+    main_closed_to_tray: bool,
+    reopen_main: bool,
+    last_refresh: Instant,
+    last_countdown_tick: Instant,
+    was_downloading: bool,
+
+    // Navigation & UI state
+    pub active_tab: Tab,
+    pub settings_tab: SettingsTab,
+    pub compact_mode: bool,
+    pub version: String,
+    pub busy: bool,
+    pub pending_toasts: Vec<(String, ToastKind)>,
+
+    // Core data
+    pub settings: AppSettings,
+    pub host_status: serde_json::Value,
+    pub bridge_port: u16,
+    pub accounts: Vec<AccountEntry>,
+    pub quotas: HashMap<String, Option<CloudQuota>>,
+    pub video_accounts: Vec<VideoAccount>,
+    pub plugins_list: Vec<Plugin>,
+
+    // Resolve page state
+    pub resolve_input: String,
+    pub resolve_pwd: String,
+    pub clipboard_suggestion: Option<String>,
+    pub share_detail: Option<ShareDetail>,
+    pub share_files: Vec<ShareFile>,
+    pub share_crumbs: Vec<(String, String)>,
+    pub share_selected: HashSet<usize>,
+    pub github_result: Option<GithubResolveResult>,
+    pub plugin_result: Option<(String, PluginParseResult)>,
+    pub direct_link_result: Option<DirectLinkResult>,
+    pub history: Vec<LinkHistoryItem>,
+    pub magnet_resolving: bool,
+    pub magnet_info: Option<MagnetInfo>,
+    pub magnet_selected: HashSet<i32>,
+    pub show_magnet_modal: bool,
+
+    // Drive page state
+    pub drive_platform: String,
+    pub drive_dir_fid: String,
+    pub drive_crumbs: Vec<(String, String)>,
+    pub drive_files: Vec<ShareFile>,
+    pub drive_selected: HashSet<usize>,
+    pub drive_filter: String,
+    pub drive_loading: bool,
+    pub mkdir_name: String,
+    pub rename_target: Option<ShareFile>,
+    pub rename_new_name: String,
+    pub share_create_title: String,
+    pub share_create_pass: String,
+    pub created_share_url: Option<String>,
+    pub show_created_share_modal: bool,
+
+    // Video page state
+    pub video_input: String,
+    pub video_busy: bool,
+    pub video_quality: String,
+    pub video_mode: String,
+    pub video_result: Option<VideoParseResult>,
+
+    // Download page state
+    pub download_filter: DownloadFilter,
+    pub cloud_tasks: Vec<DownloadTask>,
+    pub normal_tasks: Vec<NormalTask>,
+    pub merge_percent: i32,
+    pub aria2_status: Aria2StatusInfo,
+    pub batches: Vec<BatchTask>,
+    pub normal_dl_input: String,
+    pub normal_dl_dir: String,
+    pub pending_normal_conflict: Option<PendingNormalSubmit>,
+    pub show_conflict_modal: bool,
+    pub debug_info: Option<DebugInfo>,
+    pub debug_export_path: String,
+    pub shutdown_countdown: Option<i32>,
+    pub show_shutdown_modal: bool,
+
+    // Bookmarks page state
+    pub bookmarks: Vec<BookmarkItem>,
+    pub bm_filter_cat: String,
+    pub bm_search: String,
+    pub bm_new_link: String,
+    pub bm_new_title: String,
+    pub bm_new_pwd: String,
+    pub bm_new_cat: String,
+
+    // Settings draft state
+    pub aria2_path_draft: String,
+    pub ffmpeg_path_draft: String,
+    pub browser_path_draft: String,
+    pub migrate_target_dir: String,
+    pub auth_backup_path: String,
+    pub auth_backup_pwd: String,
+    pub plugin_url_draft: String,
+    pub update_info: Option<UpdateInfo>,
+
+    // Embedded remote WebUI state
+    pub web_bind_draft: String,
+    pub web_password_draft: String,
+    pub web_download_root_draft: String,
+    pub web_running_url: Option<String>,
+    pub web_effective_password: Option<String>,
+
+    // Global modals state
+    pub show_login_modal: bool,
+    pub login_platform: String,
+    pub login_is_video: bool,
+    pub login_new_account: bool,
+    pub login_tab: LoginTab,
+    pub login_in_progress: bool,
+    pub login_status: String,
+    pub login_cancel: Option<Arc<AtomicBool>>,
+    pub login_cookie_input: String,
+    pub login_account_input: String,
+    pub login_password_input: String,
+
+    pub legacy_status: Option<ImportStatus>,
+    pub show_legacy_modal: bool,
+
+    pub bridge_hook_queue: Vec<HookRequest>,
+    pub show_bridge_modal: bool,
+
+    pub dir_picker_for_share: bool,
+    pub dir_picker_platform: String,
+    pub dir_picker_fid: String,
+    pub dir_picker_crumbs: Vec<(String, String)>,
+    pub dir_picker_files: Vec<ShareFile>,
+
+    pub announcements: Vec<AnnouncementItem>,
+    pub announcement_detail: Option<AnnouncementDetailResult>,
+}
+
+impl YunxApp {
+    pub fn new(
+        core: CoreClient,
+        normal_dl: Arc<NormalManager>,
+        plugins: Arc<Mutex<PluginManager>>,
+        browser_path_shared: Arc<RwLock<Option<String>>>,
+        single_instance: Option<SingleInstance>,
+    ) -> Self {
+        let mut app = Self::base_empty();
+        app.core = Some(core);
+        app.normal_dl = Some(normal_dl);
+        app.plugins = Some(plugins);
+        app.browser_path_shared = Some(browser_path_shared);
+        app.single_instance = single_instance;
+        app
+    }
+
+    pub fn base_empty() -> Self {
+        Self {
+            core: None,
+            normal_dl: None,
+            plugins: None,
+            browser_path_shared: None,
+            web_server: None,
+            single_instance: None,
+            tray: None,
+            notifications: None,
+            bridge: None,
+            bus: None,
+            rx: None,
+            bg_started: false,
+            main_closed_to_tray: false,
+            reopen_main: false,
+            last_refresh: Instant::now() - Duration::from_secs(10),
+            last_countdown_tick: Instant::now(),
+            was_downloading: false,
+            active_tab: Tab::Resolve,
+            settings_tab: SettingsTab::Appearance,
+            compact_mode: false,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            busy: false,
+            pending_toasts: Vec::new(),
+            settings: AppSettings::default(),
+            host_status: serde_json::json!({}),
+            bridge_port: 0,
+            accounts: Vec::new(),
+            quotas: HashMap::new(),
+            video_accounts: Vec::new(),
+            plugins_list: Vec::new(),
+            resolve_input: String::new(),
+            resolve_pwd: String::new(),
+            clipboard_suggestion: None,
+            share_detail: None,
+            share_files: Vec::new(),
+            share_crumbs: Vec::new(),
+            share_selected: HashSet::new(),
+            github_result: None,
+            plugin_result: None,
+            direct_link_result: None,
+            history: Vec::new(),
+            magnet_resolving: false,
+            magnet_info: None,
+            magnet_selected: HashSet::new(),
+            show_magnet_modal: false,
+            drive_platform: "quark".to_string(),
+            drive_dir_fid: "0".to_string(),
+            drive_crumbs: Vec::new(),
+            drive_files: Vec::new(),
+            drive_selected: HashSet::new(),
+            drive_filter: String::new(),
+            drive_loading: false,
+            mkdir_name: String::new(),
+            rename_target: None,
+            rename_new_name: String::new(),
+            share_create_title: String::new(),
+            share_create_pass: String::new(),
+            created_share_url: None,
+            show_created_share_modal: false,
+            video_input: String::new(),
+            video_busy: false,
+            video_quality: String::new(),
+            video_mode: "merge".to_string(),
+            video_result: None,
+            download_filter: DownloadFilter::All,
+            cloud_tasks: Vec::new(),
+            normal_tasks: Vec::new(),
+            merge_percent: 0,
+            aria2_status: Aria2StatusInfo::default(),
+            batches: Vec::new(),
+            normal_dl_input: String::new(),
+            normal_dl_dir: String::new(),
+            pending_normal_conflict: None,
+            show_conflict_modal: false,
+            debug_info: None,
+            debug_export_path: String::new(),
+            shutdown_countdown: None,
+            show_shutdown_modal: false,
+            bookmarks: Vec::new(),
+            bm_filter_cat: String::new(),
+            bm_search: String::new(),
+            bm_new_link: String::new(),
+            bm_new_title: String::new(),
+            bm_new_pwd: String::new(),
+            bm_new_cat: String::new(),
+            aria2_path_draft: String::new(),
+            ffmpeg_path_draft: String::new(),
+            browser_path_draft: String::new(),
+            migrate_target_dir: String::new(),
+            auth_backup_path: String::new(),
+            auth_backup_pwd: String::new(),
+            plugin_url_draft: String::new(),
+            update_info: None,
+            web_bind_draft: "127.0.0.1:8787".to_string(),
+            web_password_draft: String::new(),
+            web_download_root_draft: String::new(),
+            web_running_url: None,
+            web_effective_password: None,
+            show_login_modal: false,
+            login_platform: "quark".to_string(),
+            login_is_video: false,
+            login_new_account: false,
+            login_tab: LoginTab::BrowserCdp,
+            login_in_progress: false,
+            login_status: String::new(),
+            login_cancel: None,
+            login_cookie_input: String::new(),
+            login_account_input: String::new(),
+            login_password_input: String::new(),
+            legacy_status: None,
+            show_legacy_modal: false,
+            bridge_hook_queue: Vec::new(),
+            show_bridge_modal: false,
+            dir_picker_for_share: false,
+            dir_picker_platform: String::new(),
+            dir_picker_fid: "0".to_string(),
+            dir_picker_crumbs: Vec::new(),
+            dir_picker_files: Vec::new(),
+            announcements: Vec::new(),
+            announcement_detail: None,
+        }
+    }
+
+    pub fn main_window_options() -> Options {
+        let mut opts = Options::new("云析 YunX")
+            .app_id(APP_ID)
+            .size(1240, 800)
+            .min_size(960, 620)
+            .locale(Locale::zh_cn());
+        if let Some(icon) = load_app_icon() {
+            opts = opts.icon(icon);
+        }
+        opts
+    }
+
+    pub fn push_toast(&mut self, text: impl Into<String>, kind: ToastKind) {
+        self.pending_toasts.push((text.into(), kind));
+    }
+
+    pub fn is_dark(&self, ui: &Ui<'_>) -> bool {
+        match self.settings.dark_mode {
+            1 => false,
+            2 => true,
+            _ => ui.theme().is_dark(),
+        }
+    }
+
+    pub fn download_kpis(&self) -> (usize, usize, usize, i64) {
+        let mut active = 0usize;
+        let mut done = 0usize;
+        let mut fail = 0usize;
+        let mut speed = 0i64;
+        for c in &self.cloud_tasks {
+            match c.status {
+                0 | 1 => {
+                    active += 1;
+                    speed += c.speed.max(0);
+                }
+                3 => done += 1,
+                2 => {}
+                _ => fail += 1,
+            }
+        }
+        for n in &self.normal_tasks {
+            match n.status.as_str() {
+                "active" | "pending" | "queued" => {
+                    active += 1;
+                    speed += n.speed.max(0);
+                }
+                "done" | "completed" => done += 1,
+                "paused" => {}
+                _ => fail += 1,
+            }
+        }
+        (active, done, fail, speed)
+    }
+
+    pub fn has_account(&self, platform: &str) -> bool {
+        self.accounts
+            .iter()
+            .any(|a| a.platform.eq_ignore_ascii_case(platform))
+    }
+
+    pub fn accounts_for(&self, platform: &str) -> Vec<AccountEntry> {
+        self.accounts
+            .iter()
+            .filter(|a| a.platform.eq_ignore_ascii_case(platform))
+            .cloned()
+            .collect()
+    }
+
+    pub fn default_save_dir(&self) -> String {
+        if let Some(ref d) = self.settings.download_dir_uri
+            && !d.trim().is_empty()
+        {
+            return d.trim_start_matches("file://").to_string();
+        }
+        if let Some(ref nd) = self.normal_dl {
+            return nd.default_dir();
+        }
+        dirs::download_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    fn init_runtime_once(&mut self, app: &mut AppControl<'_>) {
+        if self.bg_started || self.core.is_none() {
+            return;
+        }
+        self.bg_started = true;
+
+        let (tx, rx) = mpsc::channel();
+        let waker = app.waker();
+        if let Some(ref inst) = self.single_instance {
+            inst.wake_with(waker.clone());
+        }
+        let bus = UiBus::new(tx, waker.clone());
+        self.bus = Some(bus.clone());
+        self.rx = Some(rx);
+
+        // System tray
+        let tray_icon = load_app_icon().unwrap_or_else(fallback_tray_icon);
+        if let Ok(tray) = Tray::new(APP_ID, &tray_icon) {
+            tray.set_tooltip("云析 YunX");
+            let menu = TrayMenu::new()
+                .item(TrayItem::new("open", "打开主界面"))
+                .item(TrayItem::new("downloads", "下载管理"))
+                .separator()
+                .item(TrayItem::new("quit", "退出"));
+            tray.set_menu(&menu);
+            tray.wake_with(waker.clone());
+            self.tray = Some(tray);
+        }
+
+        // Desktop notifications
+        if let Ok(n) = Notifications::new("云析 YunX", waker) {
+            self.notifications = Some(n);
+        }
+
+        let Some(core) = self.core.clone() else {
+            return;
+        };
+
+        // Start browser extension bridge (127.0.0.1:37021..=37030)
+        let b_hook = bus.clone();
+        if let Some(bridge) = BrowserBridge::start(core.clone(), move |req| {
+            b_hook.send(AppMsg::BridgeHook(req));
+        }) {
+            bus.send(AppMsg::BridgePort(bridge.port()));
+            self.bridge = Some(bridge);
+        }
+
+        // Start background watchers
+        let b_clip = bus.clone();
+        yunx_host::start_clipboard_watcher(core.clone(), move |link| {
+            b_clip.send(AppMsg::ClipboardLink(link));
+        });
+        let b_done = bus.clone();
+        yunx_host::start_keep_awake_watcher(core.clone(), move |name| {
+            b_done.send(AppMsg::DownloadCompleted(name));
+        });
+
+        // Initial check for legacy ~/.yunx-desktop import gate
+        let gate = core.gate().clone();
+        bus.spawn(move |b| {
+            let st = yunx_host::legacy_import_status(Some(&gate));
+            b.send(AppMsg::LegacyStatus(st));
+        });
+
+        // Kick off initial reads (will wait seamlessly if legacy import gate is armed)
+        self.load_plugins();
+        self.load_version();
+        self.load_settings();
+        self.load_host_status();
+        self.load_accounts();
+        self.load_video_accounts();
+        self.load_bookmarks();
+        self.load_history();
+        self.refresh_downloads();
+        self.load_cloud_list("quark", "0", None);
+        self.load_quotas();
+    }
+
+    fn drain_messages(&mut self) {
+        let Some(rx) = self.rx.take() else {
+            return;
+        };
+        while let Ok(msg) = rx.try_recv() {
+            self.handle_msg(msg);
+        }
+        self.rx = Some(rx);
+    }
+
+    fn handle_msg(&mut self, msg: AppMsg) {
+        match msg {
+            AppMsg::Toast { text, kind } => self.push_toast(text, kind),
+            AppMsg::LegacyStatus(st) => {
+                if st.available {
+                    self.show_legacy_modal = true;
+                }
+                self.legacy_status = Some(st);
+            }
+            AppMsg::LegacyDecided(res) => {
+                if res.ok {
+                    self.push_toast(
+                        if res.imported {
+                            "已从原版导入数据"
+                        } else {
+                            "已跳过原版数据导入"
+                        },
+                        ToastKind::Success,
+                    );
+                    self.load_settings();
+                    self.load_accounts();
+                    self.load_bookmarks();
+                    self.refresh_downloads();
+                } else {
+                    self.push_toast(format!("导入失败：{}", res.error), ToastKind::Error);
+                }
+            }
+            AppMsg::VersionLoaded(v) => self.version = v,
+            AppMsg::SettingsLoaded(s) => {
+                self.sync_ignore_ssl_to_subsystems(s.ignore_ssl_cert);
+                self.settings = s;
+            }
+            AppMsg::HostStatusLoaded(v) => self.host_status = v,
+            AppMsg::BridgePort(p) => self.bridge_port = p,
+            AppMsg::DownloadsLoaded {
+                cloud,
+                normal,
+                merge_percent,
+                aria2,
+                batches,
+            } => {
+                self.cloud_tasks = cloud;
+                self.normal_tasks = normal;
+                self.merge_percent = merge_percent;
+                self.aria2_status = aria2;
+                self.batches = batches;
+
+                let (active, _, _, _) = self.download_kpis();
+                if self.was_downloading
+                    && active == 0
+                    && self.settings.shutdown_when_downloads_complete
+                    && self.shutdown_countdown.is_none()
+                {
+                    self.shutdown_countdown = Some(60);
+                    self.show_shutdown_modal = true;
+                    self.last_countdown_tick = Instant::now();
+                }
+                self.was_downloading = active > 0;
+            }
+            AppMsg::NormalSubmitResult {
+                source,
+                save_dir,
+                result,
+            } => match result {
+                Ok(r) if r.exists => {
+                    self.pending_normal_conflict = Some(PendingNormalSubmit {
+                        source,
+                        save_dir,
+                        existing_path: r.existing_path,
+                    });
+                    self.show_conflict_modal = true;
+                }
+                Ok(r) if r.skipped => {
+                    self.push_toast("文件已存在，已跳过", ToastKind::Info);
+                }
+                Ok(r) => {
+                    self.push_toast(format!("已加入下载：{}", r.name), ToastKind::Success);
+                    self.refresh_downloads();
+                }
+                Err(e) => self.push_toast(format!("提交下载失败：{e}"), ToastKind::Error),
+            },
+            AppMsg::DebugInfoLoaded(res) => match res {
+                Ok(info) => self.debug_info = Some(info),
+                Err(e) => self.push_toast(format!("加载调试信息失败：{e}"), ToastKind::Error),
+            },
+            AppMsg::DebugExported(res) => match res {
+                Ok(path) => {
+                    self.debug_export_path = path.clone();
+                    self.push_toast(format!("诊断报告已导出：{path}"), ToastKind::Success);
+                }
+                Err(e) => self.push_toast(format!("导出失败：{e}"), ToastKind::Error),
+            },
+            AppMsg::DirectLinkLoaded(res) => match res {
+                Ok(r) if r.ok => self.direct_link_result = Some(r),
+                Ok(r) => self.push_toast(r.error.unwrap_or_else(|| "取直链失败".into()), ToastKind::Error),
+                Err(e) => self.push_toast(e, ToastKind::Error),
+            },
+            AppMsg::ShareResolved(res) => {
+                self.busy = false;
+                match res {
+                    Ok(detail) if detail.ok => {
+                        self.share_files = detail.files.clone();
+                        self.share_crumbs.clear();
+                        self.share_selected.clear();
+                        self.github_result = None;
+                        self.plugin_result = None;
+                        self.share_detail = Some(detail);
+                        self.load_history();
+                    }
+                    Ok(detail) => {
+                        self.push_toast(
+                            detail.error.unwrap_or_else(|| "分享解析失败".into()),
+                            ToastKind::Error,
+                        );
+                    }
+                    Err(e) => self.push_toast(e, ToastKind::Error),
+                }
+            }
+            AppMsg::ShareSubdirLoaded {
+                dir_fid,
+                name,
+                files,
+            } => match files {
+                Ok(list) => {
+                    self.share_files = list;
+                    self.share_selected.clear();
+                    if !name.is_empty() {
+                        self.share_crumbs.push((dir_fid, name));
+                    }
+                }
+                Err(e) => self.push_toast(format!("加载子目录失败：{e}"), ToastKind::Error),
+            },
+            AppMsg::ShareTransferDone(res) => match res {
+                Ok(m) => self.push_toast(m, ToastKind::Success),
+                Err(e) => self.push_toast(e, ToastKind::Error),
+            },
+            AppMsg::GithubResolved(res) => {
+                self.busy = false;
+                match res {
+                    Ok(g) if g.ok => {
+                        self.share_detail = None;
+                        self.plugin_result = None;
+                        self.github_result = Some(g);
+                    }
+                    Ok(g) => self.push_toast(g.error.unwrap_or_else(|| "GitHub 解析失败".into()), ToastKind::Error),
+                    Err(e) => self.push_toast(e, ToastKind::Error),
+                }
+            }
+            AppMsg::PluginParseDone {
+                plugin_name,
+                result,
+            } => {
+                self.busy = false;
+                match result {
+                    Ok(pr) if pr.ok => {
+                        self.share_detail = None;
+                        self.github_result = None;
+                        self.plugin_result = Some((plugin_name, pr));
+                    }
+                    Ok(pr) => self.push_toast(
+                        if pr.error.is_empty() {
+                            "插件未返回有效结果".into()
+                        } else {
+                            pr.error
+                        },
+                        ToastKind::Error,
+                    ),
+                    Err(e) => self.push_toast(format!("插件执行失败：{e}"), ToastKind::Error),
+                }
+            }
+            AppMsg::PluginsLoaded { plugins, warnings } => {
+                self.plugins_list = plugins;
+                for w in warnings {
+                    self.push_toast(format!("插件警告：{w}"), ToastKind::Warning);
+                }
+            }
+            AppMsg::MagnetResolved(res) => {
+                self.magnet_resolving = false;
+                match res {
+                    Ok(info) => {
+                        self.magnet_selected = info.files.iter().map(|f| f.index).collect();
+                        self.magnet_info = Some(info);
+                        self.show_magnet_modal = true;
+                    }
+                    Err(e) => self.push_toast(format!("磁力解析失败：{e}"), ToastKind::Error),
+                }
+            }
+            AppMsg::MagnetSubmitted(res) => match res {
+                Ok(n) => {
+                    self.push_toast(format!("已提交磁力任务：{n}"), ToastKind::Success);
+                    self.refresh_downloads();
+                }
+                Err(e) => self.push_toast(format!("提交失败：{e}"), ToastKind::Error),
+            },
+            AppMsg::HistoryLoaded(h) => self.history = h,
+            AppMsg::BookmarksLoaded(b) => self.bookmarks = b,
+            AppMsg::AccountsLoaded(a) => self.accounts = a,
+            AppMsg::QuotasLoaded(q) => self.quotas = q,
+            AppMsg::CloudListLoaded {
+                platform,
+                push_crumb,
+                result,
+            } => {
+                self.drive_loading = false;
+                if platform != self.drive_platform {
+                    return;
+                }
+                match result {
+                    Ok(r) if r.ok => {
+                        self.drive_files = r.files;
+                        self.drive_dir_fid = r.dir_fid;
+                        if let Some(c) = push_crumb {
+                            self.drive_crumbs.push(c);
+                        }
+                    }
+                    Ok(r) => self.push_toast(
+                        r.error.unwrap_or_else(|| "加载网盘目录失败".into()),
+                        ToastKind::Error,
+                    ),
+                    Err(e) => self.push_toast(e, ToastKind::Error),
+                }
+            }
+            AppMsg::DirPickerLoaded { push_crumb, result } => match result {
+                Ok(r) if r.ok => {
+                    self.dir_picker_files = r.files;
+                    self.dir_picker_fid = r.dir_fid;
+                    if let Some(c) = push_crumb {
+                        self.dir_picker_crumbs.push(c);
+                    }
+                }
+                Ok(r) => self.push_toast(r.error.unwrap_or_else(|| "加载目录失败".into()), ToastKind::Error),
+                Err(e) => self.push_toast(e, ToastKind::Error),
+            },
+            AppMsg::CloudShareCreated(res) => match res {
+                Ok(url) => {
+                    self.created_share_url = Some(url);
+                    self.show_created_share_modal = true;
+                }
+                Err(e) => self.push_toast(e, ToastKind::Error),
+            },
+            AppMsg::CloudActionDone(res) => match res {
+                Ok(m) => {
+                    self.push_toast(m, ToastKind::Success);
+                    let plat = self.drive_platform.clone();
+                    let dir = self.drive_dir_fid.clone();
+                    self.load_cloud_list(&plat, &dir, None);
+                    self.refresh_downloads();
+                }
+                Err(e) => self.push_toast(e, ToastKind::Error),
+            },
+            AppMsg::VideoAccountsLoaded(a) => self.video_accounts = a,
+            AppMsg::VideoParsed(res) => {
+                self.video_busy = false;
+                match res {
+                    Ok(v) if v.ok => {
+                        if self.video_quality.is_empty()
+                            && let Some(q) = v.qualities.first()
+                        {
+                            self.video_quality = q.id.clone();
+                        }
+                        self.video_result = Some(v);
+                    }
+                    Ok(v) => self.push_toast(
+                        v.error.unwrap_or_else(|| "视频解析失败".into()),
+                        ToastKind::Error,
+                    ),
+                    Err(e) => self.push_toast(e, ToastKind::Error),
+                }
+            }
+            AppMsg::AnnouncementsLoaded { items } => self.announcements = items,
+            AppMsg::AnnouncementDetail(res) => match res {
+                Ok(d) if d.ok => self.announcement_detail = Some(d),
+                Ok(d) => self.push_toast(d.error.unwrap_or_else(|| "读取公告失败".into()), ToastKind::Error),
+                Err(e) => self.push_toast(e, ToastKind::Error),
+            },
+            AppMsg::UpdateChecked(res) => match res {
+                Ok(u) => {
+                    let msg = if u.has_update {
+                        format!("发现新版本 {}", u.latest)
+                    } else {
+                        "当前已是最新版本".into()
+                    };
+                    self.update_info = Some(u);
+                    self.push_toast(msg, ToastKind::Info);
+                }
+                Err(e) => self.push_toast(format!("检查更新失败：{e}"), ToastKind::Error),
+            },
+            AppMsg::TrackersFetched(res) => match res {
+                Ok(tr) => {
+                    self.settings.bt_trackers = tr.clone();
+                    self.update_setting("btTrackers", &tr);
+                    self.reapply_aria2_options();
+                    self.push_toast("已更新推荐 BT Tracker 列表", ToastKind::Success);
+                }
+                Err(e) => self.push_toast(format!("获取 Tracker 失败：{e}"), ToastKind::Error),
+            },
+            AppMsg::StorageMigrated(r) => {
+                if r.ok {
+                    self.push_toast(
+                        format!(
+                            "已迁移 {} 个文件{}",
+                            r.copied_files,
+                            if r.restart_required { "（请重启生效）" } else { "" }
+                        ),
+                        ToastKind::Success,
+                    );
+                } else {
+                    self.push_toast(
+                        r.error.unwrap_or_else(|| "迁移失败".into()),
+                        ToastKind::Error,
+                    );
+                }
+            }
+            AppMsg::EncryptionApplied(res) => match res {
+                Ok(m) => self.push_toast(m, ToastKind::Success),
+                Err(e) => self.push_toast(e, ToastKind::Error),
+            },
+            AppMsg::AuthBackupDone(res) => match res {
+                Ok(m) => {
+                    self.push_toast(m, ToastKind::Success);
+                    self.load_accounts();
+                }
+                Err(e) => self.push_toast(e, ToastKind::Error),
+            },
+            AppMsg::BrowserLoginStatus { status } => {
+                self.login_status = status;
+            }
+            AppMsg::BrowserLoginDone {
+                platform,
+                is_video,
+                result,
+            } => {
+                self.login_in_progress = false;
+                self.login_cancel = None;
+                match result {
+                    Ok(m) => {
+                        self.login_status = m.clone();
+                        self.push_toast(m, ToastKind::Success);
+                        if is_video {
+                            self.load_video_accounts();
+                        } else {
+                            self.load_accounts();
+                            self.load_quotas();
+                            if self.drive_platform.eq_ignore_ascii_case(&platform) {
+                                self.load_cloud_list(&platform, "0", None);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.login_status = format!("失败：{e}");
+                        self.push_toast(format!("登录失败：{e}"), ToastKind::Error);
+                    }
+                }
+            }
+            AppMsg::AccountVerifyDone {
+                platform,
+                is_video,
+                result,
+            } => match result {
+                Ok(()) => {
+                    self.push_toast("凭证已保存", ToastKind::Success);
+                    if is_video {
+                        self.load_video_accounts();
+                    } else {
+                        self.load_accounts();
+                        self.load_quotas();
+                        if self.drive_platform.eq_ignore_ascii_case(&platform) {
+                            self.load_cloud_list(&platform, "0", None);
+                        }
+                    }
+                }
+                Err(e) => self.push_toast(e, ToastKind::Error),
+            },
+            AppMsg::ClipboardLink(link) => {
+                if self.clipboard_suggestion.as_deref() != Some(link.as_str()) {
+                    self.clipboard_suggestion = Some(link);
+                }
+            }
+            AppMsg::DownloadCompleted(name) => {
+                self.push_toast(format!("下载完成：{name}"), ToastKind::Success);
+                if let Some(ref n) = self.notifications {
+                    let _ = n.send(
+                        "dl-done",
+                        Notification::new("云析 YunX · 下载完成").body(name),
+                    );
+                }
+            }
+            AppMsg::BridgeHook(req) => {
+                self.bridge_hook_queue.push(req);
+                self.show_bridge_modal = true;
+            }
+        }
+    }
+
+    // ---- Async action helpers ----
+
+    pub fn load_version(&self) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| {
+                if let Ok(v) = c.version() {
+                    b.send(AppMsg::VersionLoaded(v.version));
+                }
+            });
+        }
+    }
+
+    pub fn load_settings(&self) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            let shared = self.browser_path_shared.clone();
+            b.spawn(move |b| {
+                if let Ok(s) = c.settings_list() {
+                    let bp = c.kv_get("settings.browserPath");
+                    if let Some(sh) = shared
+                        && let Ok(mut g) = sh.write()
+                    {
+                        *g = bp;
+                    }
+                    b.send(AppMsg::SettingsLoaded(s));
+                }
+            });
+        }
+    }
+
+    pub fn load_host_status(&self) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| {
+                let v = yunx_host::host_status(&c);
+                b.send(AppMsg::HostStatusLoaded(v));
+            });
+        }
+    }
+
+    pub fn refresh_downloads(&self) {
+        if let (Some(c), Some(nd), Some(b)) = (
+            self.core.clone(),
+            self.normal_dl.clone(),
+            self.bus.clone(),
+        ) {
+            b.spawn(move |b| {
+                let (cloud, merge_percent) = c
+                    .download_list()
+                    .map(|r| (r.tasks, r.stats.merge_percent))
+                    .unwrap_or_default();
+                let batches = c.batch_list().unwrap_or_default();
+                let normal = nd.list().unwrap_or_default();
+                let aria2 = nd.aria2_status();
+                b.send(AppMsg::DownloadsLoaded {
+                    cloud,
+                    normal,
+                    merge_percent,
+                    aria2,
+                    batches,
+                });
+            });
+        }
+    }
+
+    pub fn load_accounts(&self) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| {
+                if let Ok(list) = c.accounts_list() {
+                    b.send(AppMsg::AccountsLoaded(list));
+                }
+            });
+        }
+    }
+
+    pub fn load_quotas(&self) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| {
+                if let Ok(q) = c.cloud_quota() {
+                    b.send(AppMsg::QuotasLoaded(q));
+                }
+            });
+        }
+    }
+
+    pub fn load_video_accounts(&self) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| {
+                if let Ok(list) = c.video_accounts_list() {
+                    b.send(AppMsg::VideoAccountsLoaded(list));
+                }
+            });
+        }
+    }
+
+    pub fn load_history(&self) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| {
+                if let Ok(h) = c.link_history_list() {
+                    b.send(AppMsg::HistoryLoaded(h));
+                }
+            });
+        }
+    }
+
+    pub fn load_bookmarks(&self) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| {
+                if let Ok(list) = c.bookmark_list() {
+                    b.send(AppMsg::BookmarksLoaded(list));
+                }
+            });
+        }
+    }
+
+    pub fn load_plugins(&self) {
+        if let (Some(pm), Some(b)) = (self.plugins.clone(), self.bus.clone()) {
+            b.spawn(move |b| {
+                let (plugins, warnings) = pm
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .list();
+                b.send(AppMsg::PluginsLoaded { plugins, warnings });
+            });
+        }
+    }
+
+    pub fn sync_ignore_ssl_to_subsystems(&self, enabled: bool) {
+        yunx_host::set_ignore_ssl_cert(enabled);
+        if let Some(ref nd) = self.normal_dl {
+            nd.set_ignore_ssl(enabled);
+        }
+        if let Some(ref pm) = self.plugins
+            && let Ok(m) = pm.lock()
+        {
+            m.set_ignore_ssl(enabled);
+        }
+    }
+
+    pub fn set_ignore_ssl_cert(&mut self, enabled: bool) {
+        self.settings.ignore_ssl_cert = enabled;
+        self.update_setting("ignoreSslCert", if enabled { "true" } else { "false" });
+        self.sync_ignore_ssl_to_subsystems(enabled);
+        self.reapply_aria2_options();
+    }
+
+    pub fn start_web_server(&mut self) {
+        if self.web_server.is_some() {
+            return;
+        }
+        let (Some(core), Some(normal_dl), Some(plugins), Some(bp)) = (
+            self.core.clone(),
+            self.normal_dl.clone(),
+            self.plugins.clone(),
+            self.browser_path_shared.clone(),
+        ) else {
+            self.push_toast("核心尚未初始化", ToastKind::Error);
+            return;
+        };
+        let rt = yunx_web::WebRuntime {
+            core,
+            normal_dl,
+            plugins,
+            browser_path: bp,
+            data_dir: yunx_host::default_data_dir(),
+        };
+        let cfg = yunx_web::WebConfig {
+            bind: self.web_bind_draft.trim().to_string(),
+            password: if self.web_password_draft.trim().is_empty() {
+                None
+            } else {
+                Some(self.web_password_draft.trim().to_string())
+            },
+            no_auth: false,
+            download_root: if self.web_download_root_draft.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(self.web_download_root_draft.trim()))
+            },
+            cli_bin: None,
+            cli_dir: None,
+            data_dir: None,
+        };
+        match yunx_web::WebServerHandle::start(rt, cfg) {
+            Ok(handle) => {
+                let url = handle.url();
+                self.web_effective_password = handle.password.clone();
+                self.web_running_url = Some(url.clone());
+                self.web_server = Some(handle);
+                self.push_toast(format!("远程 WebUI 已启动：{url}"), ToastKind::Success);
+            }
+            Err(e) => {
+                self.push_toast(format!("启动 WebUI 失败：{e}"), ToastKind::Error);
+            }
+        }
+    }
+
+    pub fn stop_web_server(&mut self) {
+        if let Some(mut handle) = self.web_server.take() {
+            handle.stop();
+        }
+        self.web_running_url = None;
+        self.web_effective_password = None;
+        self.push_toast("远程 WebUI 已停止", ToastKind::Info);
+    }
+
+    pub fn update_setting(&self, key: &str, value: &str) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            let k = key.to_string();
+            let v = value.to_string();
+            b.spawn(move |b| {
+                if let Err(e) = c.settings_set(&k, &v) {
+                    b.send(AppMsg::Toast {
+                        text: format!("保存设置失败：{e}"),
+                        kind: ToastKind::Error,
+                    });
+                }
+            });
+        }
+    }
+
+    pub fn save_kv(&self, key: &str, value: &str) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            let k = key.to_string();
+            let v = value.to_string();
+            b.spawn(move |b| match c.kv_put(&k, &v) {
+                Ok(()) => b.send(AppMsg::Toast {
+                    text: "已保存".into(),
+                    kind: ToastKind::Success,
+                }),
+                Err(e) => b.send(AppMsg::Toast {
+                    text: format!("保存失败：{e}"),
+                    kind: ToastKind::Error,
+                }),
+            });
+        }
+    }
+
+    pub fn save_browser_path(&self, path: &str) {
+        if let Some(sh) = self.browser_path_shared.clone()
+            && let Ok(mut g) = sh.write()
+        {
+            *g = if path.trim().is_empty() {
+                None
+            } else {
+                Some(path.trim().to_string())
+            };
+        }
+        self.save_kv("settings.browserPath", path.trim());
+        self.load_host_status();
+    }
+
+    pub fn apply_ffmpeg_path(&self, path: &str) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            let p = path.to_string();
+            b.spawn(move |b| match yunx_host::set_ffmpeg(&c, &p) {
+                Ok(_) => b.send(AppMsg::Toast {
+                    text: "ffmpeg 路径已生效".into(),
+                    kind: ToastKind::Success,
+                }),
+                Err(e) => b.send(AppMsg::Toast {
+                    text: format!("设置 ffmpeg 失败：{e}"),
+                    kind: ToastKind::Error,
+                }),
+            });
+        }
+    }
+
+    pub fn apply_proxy_settings(&self) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            let mode = self.settings.proxy_mode.clone();
+            let host = self.settings.proxy_host.clone();
+            let port = self.settings.proxy_port;
+            b.spawn(move |b| match yunx_host::set_proxy(&c, &mode, &host, port) {
+                Ok(_) => b.send(AppMsg::Toast {
+                    text: "代理设置已应用".into(),
+                    kind: ToastKind::Success,
+                }),
+                Err(e) => b.send(AppMsg::Toast {
+                    text: format!("应用代理失败：{e}"),
+                    kind: ToastKind::Error,
+                }),
+            });
+        }
+    }
+
+    pub fn reapply_aria2_options(&self) {
+        if let (Some(nd), Some(b)) = (self.normal_dl.clone(), self.bus.clone()) {
+            b.spawn(move |_| {
+                let _ = nd.apply_global_options();
+            });
+        }
+    }
+
+    pub fn submit_resolve(&mut self) {
+        let mut raw = self.resolve_input.trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        let mut was_private_link = false;
+        match yunx_downloadd::decode_private_link(&raw) {
+            Ok(Some(unwrapped)) => {
+                raw = unwrapped;
+                was_private_link = true;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.push_toast(e, ToastKind::Error);
+                return;
+            }
+        }
+        let lower = raw.to_ascii_lowercase();
+        let pwd = self.resolve_pwd.trim().to_string();
+
+        // Video URL -> switch seamlessly to Video tab
+        if [
+            "bilibili.com",
+            "b23.tv",
+            "douyin.com",
+            "xiaohongshu.com",
+            "xhslink.com",
+            "weibo.com",
+            "kuaishou.com",
+            "acfun.cn",
+            "pixiv.net",
+        ]
+        .iter()
+        .any(|d| lower.contains(d))
+        {
+            self.video_input = raw;
+            self.active_tab = Tab::Video;
+            self.submit_video_parse("");
+            return;
+        }
+
+        // Magnet -> 2-step metadata resolve
+        if lower.starts_with("magnet:?") {
+            if let (Some(nd), Some(b)) = (self.normal_dl.clone(), self.bus.clone()) {
+                self.magnet_resolving = true;
+                b.spawn(move |b| {
+                    let res = nd.magnet_resolve(&raw);
+                    b.send(AppMsg::MagnetResolved(res));
+                });
+            }
+            return;
+        }
+
+        // Direct P2P / FTP / FTPS / SFTP / torrent / metalink
+        if lower.starts_with("ed2k://")
+            || lower.starts_with("ftp://")
+            || lower.starts_with("ftps://")
+            || lower.starts_with("sftp://")
+            || lower.ends_with(".torrent")
+            || lower.ends_with(".metalink")
+            || lower.ends_with(".meta4")
+        {
+            let dir = self.default_save_dir();
+            self.submit_normal_download(raw, dir, IfExists::Ask);
+            return;
+        }
+
+        // GitHub release
+        if lower.contains("github.com/") {
+            if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+                self.busy = true;
+                b.spawn(move |b| {
+                    let res = c.github_resolve(&raw).map_err(|e| e.to_string());
+                    b.send(AppMsg::GithubResolved(res));
+                });
+            }
+            return;
+        }
+
+        // Matching UserScript plugin
+        if let Some(p) = self
+            .plugins_list
+            .iter()
+            .find(|p| p.enabled && p.matches.iter().any(|m| yunx_pluginsys::glob_match(m, &raw)))
+            .cloned()
+        {
+            if let (Some(pm), Some(b)) = (self.plugins.clone(), self.bus.clone()) {
+                self.busy = true;
+                let pid = p.id.clone();
+                let pname = p.name.clone();
+                b.spawn(move |b| {
+                    let res = pm
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .parse(&pid, &raw);
+                    b.send(AppMsg::PluginParseDone {
+                        plugin_name: pname,
+                        result: res,
+                    });
+                });
+            }
+            return;
+        }
+
+        // A private wrapper (thunder:// / flashget:// / qqdl://) decoding to a plain HTTP(S) URL
+        // that does not match video/github/plugin/known cloud share domains goes straight to normal_dl.
+        let is_cloud_share = [
+            "pan.quark.cn",
+            "drive.uc.cn",
+            "pan.baidu.com",
+            "yun.139.com",
+            "123pan",
+            "115.com",
+            "guangyapan",
+            "ilanzou",
+            "lanzou",
+            "pan.xunlei.com",
+        ]
+        .iter()
+        .any(|d| lower.contains(d));
+        if was_private_link
+            && !is_cloud_share
+            && (lower.starts_with("http://") || lower.starts_with("https://"))
+        {
+            let dir = self.default_save_dir();
+            self.submit_normal_download(raw, dir, IfExists::Ask);
+            return;
+        }
+
+        // Default: cloud share resolve
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            self.busy = true;
+            b.spawn(move |b| {
+                let res = c.share_resolve(&raw, &pwd).map_err(|e| e.to_string());
+                b.send(AppMsg::ShareResolved(res));
+            });
+        }
+    }
+
+    pub fn open_share_subdir(&self, dir: ShareFile) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            let fid = dir.fid.clone();
+            let name = dir.fname.clone();
+            b.spawn(move |b| {
+                let files = c.share_list(&fid).map_err(|e| e.to_string());
+                b.send(AppMsg::ShareSubdirLoaded {
+                    dir_fid: fid,
+                    name,
+                    files,
+                });
+            });
+        }
+    }
+
+    pub fn navigate_share_crumb(&mut self, depth: usize) {
+        if depth == 0 {
+            let root = self
+                .share_detail
+                .as_ref()
+                .map(|d| d.dir_fid.clone())
+                .unwrap_or_else(|| "0".to_string());
+            self.share_crumbs.clear();
+            if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+                b.spawn(move |b| {
+                    let files = c.share_list(&root).map_err(|e| e.to_string());
+                    b.send(AppMsg::ShareSubdirLoaded {
+                        dir_fid: root,
+                        name: String::new(),
+                        files,
+                    });
+                });
+            }
+        } else if depth <= self.share_crumbs.len() {
+            let (fid, _) = self.share_crumbs[depth - 1].clone();
+            self.share_crumbs.truncate(depth);
+            if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+                b.spawn(move |b| {
+                    let files = c.share_list(&fid).map_err(|e| e.to_string());
+                    b.send(AppMsg::ShareSubdirLoaded {
+                        dir_fid: fid,
+                        name: String::new(),
+                        files,
+                    });
+                });
+            }
+        }
+    }
+
+    pub fn download_share_file(&self, f: ShareFile) {
+        let dir = self.default_save_dir();
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| match c.share_download(&f, &dir) {
+                Ok(v) if json_ok(&v) => b.send(AppMsg::Toast {
+                    text: format!("已加入下载：{}", f.fname),
+                    kind: ToastKind::Success,
+                }),
+                Ok(v) => b.send(AppMsg::Toast {
+                    text: json_error(&v),
+                    kind: ToastKind::Error,
+                }),
+                Err(e) => b.send(AppMsg::Toast {
+                    text: e.to_string(),
+                    kind: ToastKind::Error,
+                }),
+            });
+        }
+    }
+
+    pub fn download_selected_share_files(&self) {
+        let selected: Vec<ShareFile> = self
+            .share_selected
+            .iter()
+            .filter_map(|&i| self.share_files.get(i).cloned())
+            .collect();
+        for f in selected {
+            if f.isdir {
+                self.download_share_folder(f);
+            } else {
+                self.download_share_file(f);
+            }
+        }
+    }
+
+    pub fn download_share_folder(&self, f: ShareFile) {
+        let dir = self.default_save_dir();
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| match c.share_folder_download(&f.fid, &f.fname, &dir) {
+                Ok(v) if json_ok(&v) => b.send(AppMsg::Toast {
+                    text: format!("已发起整夹下载：{}", f.fname),
+                    kind: ToastKind::Success,
+                }),
+                Ok(v) => b.send(AppMsg::Toast {
+                    text: json_error(&v),
+                    kind: ToastKind::Error,
+                }),
+                Err(e) => b.send(AppMsg::Toast {
+                    text: e.to_string(),
+                    kind: ToastKind::Error,
+                }),
+            });
+        }
+    }
+
+    pub fn fetch_share_direct_link(&mut self, f: ShareFile) {
+        self.direct_link_result = None;
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| {
+                let res = c.share_link(&f).map_err(|e| e.to_string());
+                b.send(AppMsg::DirectLinkLoaded(res));
+            });
+        }
+    }
+
+    pub fn bookmark_current_share(&self, detail: &ShareDetail) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            let link = self.resolve_input.clone();
+            let title = detail.title.clone();
+            let plat = detail.platform.clone();
+            let pwd = self.resolve_pwd.clone();
+            b.spawn(move |b| match c.bookmark_add(&link, &title, &plat, &pwd, "分享") {
+                Ok(v) if json_ok(&v) => {
+                    b.send(AppMsg::Toast {
+                        text: "已加入收藏夹".into(),
+                        kind: ToastKind::Success,
+                    });
+                    if let Ok(list) = c.bookmark_list() {
+                        b.send(AppMsg::BookmarksLoaded(list));
+                    }
+                }
+                Ok(v) => b.send(AppMsg::Toast {
+                    text: json_error(&v),
+                    kind: ToastKind::Error,
+                }),
+                Err(e) => b.send(AppMsg::Toast {
+                    text: e.to_string(),
+                    kind: ToastKind::Error,
+                }),
+            });
+        }
+    }
+
+    pub fn download_github_asset(&self, asset: GithubAsset) {
+        let dir = self.default_save_dir();
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| match c.github_download(&asset.url, &asset.name, &dir) {
+                Ok(v) if json_ok(&v) => b.send(AppMsg::Toast {
+                    text: format!("已加入下载：{}", asset.name),
+                    kind: ToastKind::Success,
+                }),
+                Ok(v) => b.send(AppMsg::Toast {
+                    text: json_error(&v),
+                    kind: ToastKind::Error,
+                }),
+                Err(e) => b.send(AppMsg::Toast {
+                    text: e.to_string(),
+                    kind: ToastKind::Error,
+                }),
+            });
+        }
+    }
+
+    pub fn delete_history(&self, id: i64) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| {
+                let _ = c.link_history_delete(id);
+                if let Ok(h) = c.link_history_list() {
+                    b.send(AppMsg::HistoryLoaded(h));
+                }
+            });
+        }
+    }
+
+    pub fn clear_history(&self) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| {
+                let _ = c.link_history_clear();
+                b.send(AppMsg::HistoryLoaded(Vec::new()));
+            });
+        }
+    }
+
+    // ---- Cloud Drive helpers ----
+
+    pub fn load_cloud_list(&mut self, platform: &str, dir_fid: &str, push_crumb: Option<(String, String)>) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            self.drive_loading = true;
+            let p = platform.to_string();
+            let d = dir_fid.to_string();
+            b.spawn(move |b| {
+                let res = c.cloud_list(&p, &d).map_err(|e| e.to_string());
+                b.send(AppMsg::CloudListLoaded {
+                    platform: p,
+                    push_crumb,
+                    result: res,
+                });
+            });
+        }
+    }
+
+    pub fn navigate_drive_crumb(&mut self, depth: usize) {
+        let plat = self.drive_platform.clone();
+        self.drive_selected.clear();
+        if depth == 0 {
+            self.drive_crumbs.clear();
+            self.load_cloud_list(&plat, "0", None);
+        } else if depth <= self.drive_crumbs.len() {
+            let (fid, _) = self.drive_crumbs[depth - 1].clone();
+            self.drive_crumbs.truncate(depth);
+            self.load_cloud_list(&plat, &fid, None);
+        }
+    }
+
+    pub fn cloud_mkdir(&self, platform: &str, name: &str) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            let p = platform.to_string();
+            let n = name.to_string();
+            let d = self.drive_dir_fid.clone();
+            b.spawn(move |b| match c.cloud_mkdir(&p, &n, &d) {
+                Ok(v) if json_ok(&v) => b.send(AppMsg::CloudActionDone(Ok("文件夹已创建".into()))),
+                Ok(v) => b.send(AppMsg::CloudActionDone(Err(json_error(&v)))),
+                Err(e) => b.send(AppMsg::CloudActionDone(Err(e.to_string()))),
+            });
+        }
+    }
+
+    pub fn cloud_rename(&self, platform: &str, f: ShareFile, new_name: &str) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            let p = platform.to_string();
+            let nn = new_name.to_string();
+            b.spawn(move |b| match c.cloud_rename(&p, &f, &nn) {
+                Ok(v) if json_ok(&v) => b.send(AppMsg::CloudActionDone(Ok("重命名成功".into()))),
+                Ok(v) => b.send(AppMsg::CloudActionDone(Err(json_error(&v)))),
+                Err(e) => b.send(AppMsg::CloudActionDone(Err(e.to_string()))),
+            });
+        }
+    }
+
+    pub fn cloud_delete_selected(&mut self, platform: &str) {
+        let files: Vec<ShareFile> = self
+            .drive_selected
+            .iter()
+            .filter_map(|&i| self.drive_files.get(i).cloned())
+            .collect();
+        self.drive_selected.clear();
+        if files.is_empty() {
+            return;
+        }
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            let p = platform.to_string();
+            b.spawn(move |b| match c.cloud_delete(&p, &files) {
+                Ok(v) if json_ok(&v) => b.send(AppMsg::CloudActionDone(Ok("已删除选中项目".into()))),
+                Ok(v) => b.send(AppMsg::CloudActionDone(Err(json_error(&v)))),
+                Err(e) => b.send(AppMsg::CloudActionDone(Err(e.to_string()))),
+            });
+        }
+    }
+
+    pub fn cloud_download_file(&self, platform: &str, f: ShareFile) {
+        let dir = self.default_save_dir();
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            let p = platform.to_string();
+            b.spawn(move |b| match c.cloud_download(&p, &f, &dir) {
+                Ok(v) if json_ok(&v) => b.send(AppMsg::Toast {
+                    text: format!("已加入下载：{}", f.fname),
+                    kind: ToastKind::Success,
+                }),
+                Ok(v) => b.send(AppMsg::Toast {
+                    text: json_error(&v),
+                    kind: ToastKind::Error,
+                }),
+                Err(e) => b.send(AppMsg::Toast {
+                    text: e.to_string(),
+                    kind: ToastKind::Error,
+                }),
+            });
+        }
+    }
+
+    pub fn cloud_preview_file(&self, platform: &str, f: ShareFile) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            let p = platform.to_string();
+            b.spawn(move |b| match yunx_host::cloud_preview_play(&c, &p, &f) {
+                Ok(_) => b.send(AppMsg::Toast {
+                    text: "已启动 ffplay 预览".into(),
+                    kind: ToastKind::Success,
+                }),
+                Err(e) => b.send(AppMsg::Toast {
+                    text: format!("预览失败：{e}"),
+                    kind: ToastKind::Error,
+                }),
+            });
+        }
+    }
+
+    pub fn cloud_create_share(&self, platform: &str) {
+        let fids: Vec<String> = self
+            .drive_selected
+            .iter()
+            .filter_map(|&i| self.drive_files.get(i).map(|f| f.fid.clone()))
+            .collect();
+        if fids.is_empty() {
+            return;
+        }
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            let p = platform.to_string();
+            let title = self.share_create_title.clone();
+            let pass = self.share_create_pass.clone();
+            b.spawn(move |b| match c.cloud_share(&p, &fids, &title, &pass, None) {
+                Ok(v) if json_ok(&v) => {
+                    let url = v
+                        .get("url")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    b.send(AppMsg::CloudShareCreated(Ok(url)));
+                }
+                Ok(v) => b.send(AppMsg::CloudShareCreated(Err(json_error(&v)))),
+                Err(e) => b.send(AppMsg::CloudShareCreated(Err(e.to_string()))),
+            });
+        }
+    }
+
+    // ---- Dir picker helpers ----
+
+    pub fn open_dir_picker_for_share(&mut self, platform: &str) {
+        self.dir_picker_for_share = true;
+        self.dir_picker_platform = platform.to_lowercase();
+        self.dir_picker_crumbs.clear();
+        self.load_dir_picker("0", None);
+    }
+
+    pub fn open_dir_picker_for_move(&mut self, platform: &str) {
+        self.dir_picker_for_share = false;
+        self.dir_picker_platform = platform.to_lowercase();
+        self.dir_picker_crumbs.clear();
+        self.load_dir_picker("0", None);
+    }
+
+    pub fn load_dir_picker(&self, fid: &str, push_crumb: Option<(String, String)>) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            let p = self.dir_picker_platform.clone();
+            let f = fid.to_string();
+            b.spawn(move |b| {
+                let res = c.cloud_list(&p, &f).map_err(|e| e.to_string());
+                b.send(AppMsg::DirPickerLoaded {
+                    push_crumb,
+                    result: res,
+                });
+            });
+        }
+    }
+
+    pub fn navigate_dir_picker(&mut self, depth: usize) {
+        if depth == 0 {
+            self.dir_picker_crumbs.clear();
+            self.load_dir_picker("0", None);
+        } else if depth <= self.dir_picker_crumbs.len() {
+            let (fid, _) = self.dir_picker_crumbs[depth - 1].clone();
+            self.dir_picker_crumbs.truncate(depth);
+            self.load_dir_picker(&fid, None);
+        }
+    }
+
+    pub fn confirm_dir_picker(&mut self) {
+        let target_fid = self.dir_picker_fid.clone();
+        if self.dir_picker_for_share {
+            let files: Vec<ShareFile> = self
+                .share_selected
+                .iter()
+                .filter_map(|&i| self.share_files.get(i).cloned())
+                .collect();
+            if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+                b.spawn(move |b| match c.share_transfer_batch(&files, &target_fid) {
+                    Ok(v) if json_ok(&v) => b.send(AppMsg::ShareTransferDone(Ok("转存成功".into()))),
+                    Ok(v) => b.send(AppMsg::ShareTransferDone(Err(json_error(&v)))),
+                    Err(e) => b.send(AppMsg::ShareTransferDone(Err(e.to_string()))),
+                });
+            }
+        } else {
+            let plat = self.drive_platform.clone();
+            let files: Vec<ShareFile> = self
+                .drive_selected
+                .iter()
+                .filter_map(|&i| self.drive_files.get(i).cloned())
+                .collect();
+            let target_path = self
+                .dir_picker_crumbs
+                .iter()
+                .map(|(_, n)| n.as_str())
+                .collect::<Vec<_>>()
+                .join("/");
+            if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+                b.spawn(move |b| match c.cloud_move(&plat, &files, &target_fid, &target_path) {
+                    Ok(v) if json_ok(&v) => b.send(AppMsg::CloudActionDone(Ok("移动成功".into()))),
+                    Ok(v) => b.send(AppMsg::CloudActionDone(Err(json_error(&v)))),
+                    Err(e) => b.send(AppMsg::CloudActionDone(Err(e.to_string()))),
+                });
+            }
+        }
+    }
+
+    // ---- Video helpers ----
+
+    pub fn submit_video_parse(&mut self, quality_id: &str) {
+        let url = self.video_input.trim().to_string();
+        if url.is_empty() {
+            return;
+        }
+        let q = quality_id.to_string();
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            self.video_busy = true;
+            b.spawn(move |b| {
+                let res = c.video_parse(&url, &q).map_err(|e| e.to_string());
+                b.send(AppMsg::VideoParsed(res));
+            });
+        }
+    }
+
+    pub fn download_current_video(&self) {
+        let url = self.video_input.trim().to_string();
+        let q = self.video_quality.clone();
+        let mode = self.video_mode.clone();
+        let dir = self.default_save_dir();
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| match c.video_download(&url, &q, &dir, &mode) {
+                Ok(v) if json_ok(&v) => b.send(AppMsg::Toast {
+                    text: "视频下载任务已入队".into(),
+                    kind: ToastKind::Success,
+                }),
+                Ok(v) => b.send(AppMsg::Toast {
+                    text: json_error(&v),
+                    kind: ToastKind::Error,
+                }),
+                Err(e) => b.send(AppMsg::Toast {
+                    text: e.to_string(),
+                    kind: ToastKind::Error,
+                }),
+            });
+        }
+    }
+
+    pub fn preview_video_url(&self, url: &str, title: &str) {
+        let u = url.to_string();
+        let t = title.to_string();
+        if let Some(b) = self.bus.clone() {
+            b.spawn(move |b| match yunx_host::preview_play_url(&u, "", &t) {
+                Ok(_) => b.send(AppMsg::Toast {
+                    text: "已启动 ffplay 预览".into(),
+                    kind: ToastKind::Success,
+                }),
+                Err(e) => b.send(AppMsg::Toast {
+                    text: format!("预览失败：{e}"),
+                    kind: ToastKind::Error,
+                }),
+            });
+        }
+    }
+
+    // ---- Download actions ----
+
+    pub fn submit_normal_download(&self, source: String, save_dir: String, if_exists: IfExists) {
+        if let (Some(nd), Some(b)) = (self.normal_dl.clone(), self.bus.clone()) {
+            let src_c = source.clone();
+            let dir_c = save_dir.clone();
+            b.spawn(move |b| {
+                let res = nd.submit_opts(
+                    &src_c,
+                    &dir_c,
+                    yunx_downloadd::SubmitOpts { if_exists },
+                );
+                b.send(AppMsg::NormalSubmitResult {
+                    source: src_c,
+                    save_dir: dir_c,
+                    result: res,
+                });
+            });
+        }
+    }
+
+    pub fn pause_task(&self, is_cloud: bool, id: i64) {
+        if let Some(b) = self.bus.clone() {
+            let c = self.core.clone();
+            let nd = self.normal_dl.clone();
+            b.spawn(move |_| {
+                if is_cloud {
+                    if let Some(c) = c {
+                        let _ = c.download_pause(id);
+                    }
+                } else if let Some(nd) = nd {
+                    let _ = nd.pause(id);
+                }
+            });
+        }
+    }
+
+    pub fn resume_task(&self, is_cloud: bool, id: i64) {
+        if let Some(b) = self.bus.clone() {
+            let c = self.core.clone();
+            let nd = self.normal_dl.clone();
+            b.spawn(move |_| {
+                if is_cloud {
+                    if let Some(c) = c {
+                        let _ = c.download_resume(id);
+                    }
+                } else if let Some(nd) = nd {
+                    let _ = nd.resume(id);
+                }
+            });
+        }
+    }
+
+    pub fn remove_task(&self, is_cloud: bool, id: i64, delete_local: bool) {
+        if let Some(b) = self.bus.clone() {
+            let c = self.core.clone();
+            let nd = self.normal_dl.clone();
+            b.spawn(move |b| {
+                if is_cloud {
+                    if let Some(c) = c {
+                        let _ = c.download_remove(id, delete_local);
+                    }
+                } else if let Some(nd) = nd {
+                    if delete_local {
+                        let _ = nd.remove_file(id);
+                    } else {
+                        let _ = nd.remove(id);
+                    }
+                }
+                b.send(AppMsg::Toast {
+                    text: if delete_local {
+                        "已移除并删除文件".into()
+                    } else {
+                        "已移除记录".into()
+                    },
+                    kind: ToastKind::Info,
+                });
+            });
+        }
+    }
+
+    pub fn pause_all_downloads(&self) {
+        if let Some(b) = self.bus.clone() {
+            let c = self.core.clone();
+            let nd = self.normal_dl.clone();
+            b.spawn(move |_| {
+                if let Some(c) = c {
+                    let _ = c.download_pause_all();
+                }
+                if let Some(nd) = nd {
+                    nd.pause_all();
+                }
+            });
+        }
+    }
+
+    pub fn resume_all_downloads(&self) {
+        if let Some(b) = self.bus.clone() {
+            let c = self.core.clone();
+            let nd = self.normal_dl.clone();
+            b.spawn(move |_| {
+                if let Some(c) = c {
+                    let _ = c.download_resume_all();
+                }
+                if let Some(nd) = nd {
+                    nd.resume_all();
+                }
+            });
+        }
+    }
+
+    pub fn remove_completed_downloads(&self, delete_local: bool) {
+        if let Some(b) = self.bus.clone() {
+            let c = self.core.clone();
+            let nd = self.normal_dl.clone();
+            b.spawn(move |b| {
+                if let Some(c) = c {
+                    let _ = c.download_remove_completed(delete_local);
+                }
+                if let Some(nd) = nd {
+                    let _ = nd.remove_completed(delete_local);
+                }
+                b.send(AppMsg::Toast {
+                    text: if delete_local {
+                        "已清理已完成任务并删除本地文件".into()
+                    } else {
+                        "已清理已完成任务记录".into()
+                    },
+                    kind: ToastKind::Success,
+                });
+            });
+        }
+    }
+
+    pub fn redownload_cloud_task(&self, id: i64) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| match c.download_redownload(id) {
+                Ok(v) if json_ok(&v) => b.send(AppMsg::Toast {
+                    text: "已重新发起下载".into(),
+                    kind: ToastKind::Success,
+                }),
+                Ok(v) => b.send(AppMsg::Toast {
+                    text: json_error(&v),
+                    kind: ToastKind::Error,
+                }),
+                Err(e) => b.send(AppMsg::Toast {
+                    text: e.to_string(),
+                    kind: ToastKind::Error,
+                }),
+            });
+        }
+    }
+
+    pub fn copy_task_link(&self, id: i64) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| {
+                if let Ok(v) = c.download_get_link(id)
+                    && let Some(url) = v.get("url").and_then(|x| x.as_str())
+                    && let Ok(mut clip) = arboard::Clipboard::new()
+                {
+                    let _ = clip.set_text(url.to_string());
+                    b.send(AppMsg::Toast {
+                        text: "直链已复制到剪贴板".into(),
+                        kind: ToastKind::Success,
+                    });
+                }
+            });
+        }
+    }
+
+    pub fn open_debug_modal(&mut self, id: i64) {
+        self.debug_info = None;
+        self.debug_export_path.clear();
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| {
+                let res = c.download_debug_info(id, 200).map_err(|e| e.to_string());
+                b.send(AppMsg::DebugInfoLoaded(res));
+            });
+        }
+    }
+
+    pub fn export_debug_report(&self, id: i64) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| match c.download_debug_export(id) {
+                Ok(v) if json_ok(&v) => {
+                    let p = v
+                        .get("path")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    b.send(AppMsg::DebugExported(Ok(p)));
+                }
+                Ok(v) => b.send(AppMsg::DebugExported(Err(json_error(&v)))),
+                Err(e) => b.send(AppMsg::DebugExported(Err(e.to_string()))),
+            });
+        }
+    }
+
+    pub fn preempt_debug_chunk(&self, id: i64, key: &str) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            let k = key.to_string();
+            b.spawn(move |b| {
+                let _ = c.download_debug_preempt(id, &k);
+                let res = c.download_debug_info(id, 200).map_err(|e| e.to_string());
+                b.send(AppMsg::DebugInfoLoaded(res));
+            });
+        }
+    }
+
+    // ---- Bookmarks ----
+
+    pub fn add_bookmark_from_modal(&self) {
+        let link = self.bm_new_link.trim().to_string();
+        let title = self.bm_new_title.trim().to_string();
+        let pwd = self.bm_new_pwd.trim().to_string();
+        let cat = self.bm_new_cat.trim().to_string();
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| {
+                let plat = c
+                    .parse_share(&link)
+                    .ok()
+                    .and_then(|p| p.platform)
+                    .unwrap_or_default();
+                let _ = c.bookmark_add(&link, &title, &plat, &pwd, &cat);
+                if let Ok(list) = c.bookmark_list() {
+                    b.send(AppMsg::BookmarksLoaded(list));
+                }
+                b.send(AppMsg::Toast {
+                    text: "已添加收藏".into(),
+                    kind: ToastKind::Success,
+                });
+            });
+        }
+    }
+
+    pub fn delete_bookmark(&self, id: i64) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| {
+                let _ = c.bookmark_delete(id);
+                if let Ok(list) = c.bookmark_list() {
+                    b.send(AppMsg::BookmarksLoaded(list));
+                }
+            });
+        }
+    }
+
+    // ---- Accounts & CDP login ----
+
+    pub fn open_login_modal(&mut self, platform: &str, is_video: bool, new_account: bool) {
+        self.login_platform = platform.to_string();
+        self.login_is_video = is_video;
+        self.login_new_account = new_account;
+        self.login_cookie_input.clear();
+        self.login_account_input.clear();
+        self.login_password_input.clear();
+        self.login_status.clear();
+        self.login_in_progress = false;
+        let has_cdp = if is_video {
+            yunx_cdp::find_video_login_spec(platform).is_some()
+        } else {
+            yunx_cdp::find_cloud_login_spec(platform).is_some()
+        };
+        self.login_tab = if has_cdp {
+            LoginTab::BrowserCdp
+        } else {
+            LoginTab::Cookie
+        };
+        self.show_login_modal = true;
+    }
+
+    pub fn start_browser_login(&mut self) {
+        let Some(b) = self.bus.clone() else {
+            return;
+        };
+        let plat = self.login_platform.clone();
+        let is_video = self.login_is_video;
+        let new_account = self.login_new_account;
+        let spec_opt = if is_video {
+            yunx_cdp::find_video_login_spec(&plat)
+        } else {
+            yunx_cdp::find_cloud_login_spec(&plat)
+        };
+        let Some(spec) = spec_opt else {
+            self.push_toast("该平台暂不支持浏览器登录，请使用粘贴凭证或密码登录", ToastKind::Warning);
+            return;
+        };
+        let custom_browser = self
+            .browser_path_shared
+            .as_ref()
+            .and_then(|sh| sh.read().ok().and_then(|g| g.clone()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.login_cancel = Some(cancel.clone());
+        self.login_in_progress = true;
+        self.login_status = "正在启动系统浏览器…".to_string();
+
+        let core = self.core.clone();
+        b.spawn(move |b| {
+            let b_st = b.clone();
+            let res = yunx_cdp::web_login(
+                custom_browser.map(PathBuf::from),
+                spec,
+                cancel,
+                move |status: String| {
+                    b_st.send(AppMsg::BrowserLoginStatus { status });
+                },
+            );
+            match res {
+                Ok(cred) => {
+                    if let Some(c) = core {
+                        let save_res = if is_video {
+                            c.video_login_cookie(&plat, &cred)
+                        } else {
+                            c.account_login_cookie(&plat, &cred, new_account)
+                        };
+                        match save_res {
+                            Ok(v) if json_ok(&v) => b.send(AppMsg::BrowserLoginDone {
+                                platform: plat,
+                                is_video,
+                                result: Ok("登录成功并已保存凭证".into()),
+                            }),
+                            Ok(v) => b.send(AppMsg::BrowserLoginDone {
+                                platform: plat,
+                                is_video,
+                                result: Err(json_error(&v)),
+                            }),
+                            Err(e) => b.send(AppMsg::BrowserLoginDone {
+                                platform: plat,
+                                is_video,
+                                result: Err(e.to_string()),
+                            }),
+                        }
+                    } else {
+                        b.send(AppMsg::BrowserLoginDone {
+                            platform: plat,
+                            is_video,
+                            result: Err("核心未初始化".into()),
+                        });
+                    }
+                }
+                Err(e) => b.send(AppMsg::BrowserLoginDone {
+                    platform: plat,
+                    is_video,
+                    result: Err(e),
+                }),
+            }
+        });
+    }
+
+    pub fn cancel_browser_login(&mut self) {
+        if let Some(c) = self.login_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.login_in_progress = false;
+        self.login_status = "已取消".to_string();
+    }
+
+    pub fn submit_cookie_login(&self) {
+        let plat = self.login_platform.clone();
+        let is_video = self.login_is_video;
+        let new_acct = self.login_new_account;
+        let cred = self.login_cookie_input.trim().to_string();
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| {
+                let r = if is_video {
+                    c.video_login_cookie(&plat, &cred)
+                } else {
+                    c.account_login_cookie(&plat, &cred, new_acct)
+                };
+                match r {
+                    Ok(v) if json_ok(&v) => b.send(AppMsg::AccountVerifyDone {
+                        platform: plat,
+                        is_video,
+                        result: Ok(()),
+                    }),
+                    Ok(v) => b.send(AppMsg::AccountVerifyDone {
+                        platform: plat,
+                        is_video,
+                        result: Err(json_error(&v)),
+                    }),
+                    Err(e) => b.send(AppMsg::AccountVerifyDone {
+                        platform: plat,
+                        is_video,
+                        result: Err(e.to_string()),
+                    }),
+                }
+            });
+        }
+    }
+
+    pub fn submit_password_login(&self) {
+        let plat = self.login_platform.clone();
+        let acct = self.login_account_input.trim().to_string();
+        let pwd = self.login_password_input.clone();
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| match c.account_login_password(&plat, &acct, &pwd) {
+                Ok(v) if json_ok(&v) => b.send(AppMsg::AccountVerifyDone {
+                    platform: plat,
+                    is_video: false,
+                    result: Ok(()),
+                }),
+                Ok(v) => b.send(AppMsg::AccountVerifyDone {
+                    platform: plat,
+                    is_video: false,
+                    result: Err(json_error(&v)),
+                }),
+                Err(e) => b.send(AppMsg::AccountVerifyDone {
+                    platform: plat,
+                    is_video: false,
+                    result: Err(e.to_string()),
+                }),
+            });
+        }
+    }
+
+    pub fn set_primary_account(&self, platform: &str, id: &str) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            let p = platform.to_string();
+            let i = id.to_string();
+            b.spawn(move |b| {
+                let _ = c.account_set_primary(&p, &i);
+                if let Ok(list) = c.accounts_list() {
+                    b.send(AppMsg::AccountsLoaded(list));
+                }
+                b.send(AppMsg::Toast {
+                    text: "已切换主账号".into(),
+                    kind: ToastKind::Success,
+                });
+            });
+        }
+    }
+
+    pub fn remove_account(&self, platform: &str, id: &str) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            let p = platform.to_string();
+            let i = id.to_string();
+            b.spawn(move |b| {
+                let _ = c.account_remove(&p, &i);
+                if let Ok(list) = c.accounts_list() {
+                    b.send(AppMsg::AccountsLoaded(list));
+                }
+                b.send(AppMsg::Toast {
+                    text: "已移除账号".into(),
+                    kind: ToastKind::Info,
+                });
+            });
+        }
+    }
+
+    // ---- Plugins, Trackers, Storage, Legacy Import, Updates ----
+
+    pub fn fetch_best_trackers(&self) {
+        if let Some(b) = self.bus.clone() {
+            b.spawn(|b| {
+                let res = yunx_host::fetch_url("https://cf.trackerslist.com/best.txt")
+                    .map(|body| yunx_downloadd::manager::normalize_tracker_list(&body));
+                b.send(AppMsg::TrackersFetched(res));
+            });
+        }
+    }
+
+    pub fn install_plugin_from_url(&self, url: String) {
+        if let (Some(pm), Some(b)) = (self.plugins.clone(), self.bus.clone()) {
+            b.spawn(move |b| {
+                let body = match yunx_host::fetch_url(&url) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        b.send(AppMsg::Toast {
+                            text: format!("下载插件失败：{e}"),
+                            kind: ToastKind::Error,
+                        });
+                        return;
+                    }
+                };
+                let (plugins, warnings) = {
+                    let m = pm.lock().unwrap_or_else(|e| e.into_inner());
+                    match m.install("", &body) {
+                        Ok(p) => {
+                            b.send(AppMsg::Toast {
+                                text: format!("已安装插件：{}", p.name),
+                                kind: ToastKind::Success,
+                            });
+                        }
+                        Err(e) => b.send(AppMsg::Toast {
+                            text: format!("安装失败：{e}"),
+                            kind: ToastKind::Error,
+                        }),
+                    }
+                    m.list()
+                };
+                b.send(AppMsg::PluginsLoaded { plugins, warnings });
+            });
+        }
+    }
+
+    pub fn install_plugin_from_file(&self, path: PathBuf) {
+        if let (Some(pm), Some(b)) = (self.plugins.clone(), self.bus.clone()) {
+            b.spawn(move |b| {
+                let body = match std::fs::read_to_string(&path) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        b.send(AppMsg::Toast {
+                            text: format!("读取插件文件失败：{e}"),
+                            kind: ToastKind::Error,
+                        });
+                        return;
+                    }
+                };
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .trim_end_matches(".user")
+                    .to_string();
+                let (plugins, warnings) = {
+                    let m = pm.lock().unwrap_or_else(|e| e.into_inner());
+                    match m.install(&stem, &body) {
+                        Ok(p) => b.send(AppMsg::Toast {
+                            text: format!("已安装插件：{}", p.name),
+                            kind: ToastKind::Success,
+                        }),
+                        Err(e) => b.send(AppMsg::Toast {
+                            text: format!("安装失败：{e}"),
+                            kind: ToastKind::Error,
+                        }),
+                    }
+                    m.list()
+                };
+                b.send(AppMsg::PluginsLoaded { plugins, warnings });
+            });
+        }
+    }
+
+    pub fn set_plugin_enabled(&self, id: &str, enabled: bool) {
+        if let (Some(pm), Some(b)) = (self.plugins.clone(), self.bus.clone()) {
+            let pid = id.to_string();
+            b.spawn(move |b| {
+                let (plugins, warnings) = {
+                    let m = pm.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = m.set_enabled(&pid, enabled);
+                    m.list()
+                };
+                b.send(AppMsg::PluginsLoaded { plugins, warnings });
+            });
+        }
+    }
+
+    pub fn delete_plugin(&self, id: &str) {
+        if let (Some(pm), Some(b)) = (self.plugins.clone(), self.bus.clone()) {
+            let pid = id.to_string();
+            b.spawn(move |b| {
+                let (plugins, warnings) = {
+                    let m = pm.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = m.delete(&pid);
+                    m.list()
+                };
+                b.send(AppMsg::PluginsLoaded { plugins, warnings });
+            });
+        }
+    }
+
+    pub fn migrate_storage_db(&self) {
+        let target = self.migrate_target_dir.trim().to_string();
+        if target.is_empty() {
+            return;
+        }
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| {
+                if let Ok(r) = c.storage_migrate_db(&target) {
+                    b.send(AppMsg::StorageMigrated(r));
+                }
+            });
+        }
+    }
+
+    pub fn apply_encryption_level(&self) {
+        let lvl = self.settings.db_encryption_level.clone();
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| match c.storage_apply_encryption(&lvl) {
+                Ok(v) if json_ok(&v) => b.send(AppMsg::EncryptionApplied(Ok("加密等级已更新".into()))),
+                Ok(v) => b.send(AppMsg::EncryptionApplied(Err(json_error(&v)))),
+                Err(e) => b.send(AppMsg::EncryptionApplied(Err(e.to_string()))),
+            });
+        }
+    }
+
+    pub fn export_auth_backup(&self) {
+        let path = self.auth_backup_path.trim().to_string();
+        let pwd = self.auth_backup_pwd.clone();
+        if path.is_empty() || pwd.is_empty() {
+            return;
+        }
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| match c.auth_export(&path, &pwd) {
+                Ok(v) if json_ok(&v) => b.send(AppMsg::AuthBackupDone(Ok("凭证备份已导出".into()))),
+                Ok(v) => b.send(AppMsg::AuthBackupDone(Err(json_error(&v)))),
+                Err(e) => b.send(AppMsg::AuthBackupDone(Err(e.to_string()))),
+            });
+        }
+    }
+
+    pub fn import_auth_backup(&self) {
+        let path = self.auth_backup_path.trim().to_string();
+        let pwd = self.auth_backup_pwd.clone();
+        if path.is_empty() || pwd.is_empty() {
+            return;
+        }
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| match c.auth_import(&path, &pwd) {
+                Ok(v) if json_ok(&v) => b.send(AppMsg::AuthBackupDone(Ok("凭证备份已导入".into()))),
+                Ok(v) => b.send(AppMsg::AuthBackupDone(Err(json_error(&v)))),
+                Err(e) => b.send(AppMsg::AuthBackupDone(Err(e.to_string()))),
+            });
+        }
+    }
+
+    pub fn check_legacy_import(&mut self) {
+        let gate = self.core.as_ref().map(|c| c.gate().clone());
+        let st = yunx_host::legacy_import_status(gate.as_ref());
+        if st.available {
+            self.legacy_status = Some(st);
+            self.show_legacy_modal = true;
+        } else {
+            self.push_toast("未检测到可导入的原版数据", ToastKind::Info);
+        }
+    }
+
+    pub fn decide_legacy_import(&self, do_import: bool) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            let gate = c.gate().clone();
+            b.spawn(move |b| {
+                let res = yunx_host::legacy_import_decide(do_import, Some(&gate));
+                b.send(AppMsg::LegacyDecided(res));
+            });
+        }
+    }
+
+    pub fn decide_bridge_hook(&mut self, id: &str, action: &str) {
+        if let Some(ref br) = self.bridge {
+            br.decide(id, action, Some(self.default_save_dir()));
+        }
+        self.bridge_hook_queue.retain(|r| r.id != id);
+    }
+
+    pub fn load_announcements(&self) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| {
+                if let Ok(r) = c.announcements_list(1) {
+                    b.send(AppMsg::AnnouncementsLoaded {
+                        items: r.announcements,
+                    });
+                }
+            });
+        }
+    }
+
+    pub fn open_announcement_detail(&self, id: &str) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            let id_c = id.to_string();
+            b.spawn(move |b| {
+                let _ = c.announcement_mark_read(&id_c);
+                let res = c.announcement_detail(&id_c).map_err(|e| e.to_string());
+                b.send(AppMsg::AnnouncementDetail(res));
+            });
+        }
+    }
+
+    pub fn check_update(&self) {
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| {
+                let res = c.update_check().map_err(|e| e.to_string());
+                b.send(AppMsg::UpdateChecked(res));
+            });
+        }
+    }
+
+    fn render_sidebar(&mut self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        let accent = t.accent;
+        let surface = t.surface;
+        let border = t.border;
+        let success = t.success;
+        let warning = t.warning;
+        let (active_count, _, _, total_speed) = self.download_kpis();
+        let browser_ready = self
+            .host_status
+            .get("browserPath")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+        let dark = self.is_dark(ui);
+
+        ui.row().h_fill().children(|ui| {
+            ui.container(
+                Style::column()
+                    .w(218)
+                    .h_fill()
+                    .p(14)
+                    .gap(12)
+                    .bg(surface),
+            )
+            .children(|ui| {
+                // Brand block
+                ui.row().w_fill().px(6).py(4).gap(10).items_center().children(|ui| {
+                    brand_logo(ui, 32.0);
+                    ui.column().gap(1).children(|ui| {
+                        ui.text("云析 YunX").text_size(16).font_bold();
+                        ui.text(format!("v{} · 原生版", self.version))
+                            .text_size(11)
+                            .muted();
+                    });
+                });
+
+                ui.container(Style::row().w_fill().h(1).bg(border))
+                    .children(|_| {});
+
+                // Navigation items
+                let items = [
+                    (Tab::Resolve, IconName::Link, "解析中心", 0usize),
+                    (Tab::Drive, IconName::HardDrive, "我的网盘", 0usize),
+                    (Tab::Video, IconName::Film, "视频解析", 0usize),
+                    (Tab::Download, IconName::Download, "下载管理", active_count),
+                    (Tab::Bookmarks, IconName::Bookmark, "收藏夹", 0usize),
+                    (Tab::Settings, IconName::Settings, "设置中心", 0usize),
+                ];
+
+                ui.column().w_fill().gap(4).children(|ui| {
+                    for (tab, icon, label, badge_n) in items {
+                        let sel = self.active_tab == tab;
+                        ui.key(label, |ui| {
+                            ui.container(
+                                Style::row()
+                                    .w_fill()
+                                    .px(10)
+                                    .py(8)
+                                    .gap(9)
+                                    .items_center()
+                                    .justify_between()
+                                    .bg(if sel {
+                                        accent.alpha(0.12)
+                                    } else {
+                                        cpui::Color::hex(0).alpha(0.0)
+                                    })
+                                    .rounded(t.radius),
+                            )
+                            .children(|ui| {
+                                ui.row().gap(9).items_center().w(Sizing::FILL).children(|ui| {
+                                    ui.container(
+                                        Style::row()
+                                            .w(3)
+                                            .h(16)
+                                            .rounded(999)
+                                            .bg(if sel {
+                                                accent
+                                            } else {
+                                                cpui::Color::hex(0).alpha(0.0)
+                                            }),
+                                    )
+                                    .children(|_| {});
+                                    ui.icon(icon)
+                                        .size(16)
+                                        .text_color(if sel { accent } else { t.muted_foreground });
+                                    let btn = ui.button(label).ghost().small();
+                                    if btn.clicked() {
+                                        self.active_tab = tab;
+                                        if tab == Tab::Download {
+                                            self.refresh_downloads();
+                                        }
+                                    }
+                                });
+                                if badge_n > 0 {
+                                    ui.container(
+                                        Style::row()
+                                            .px(7)
+                                            .py(2)
+                                            .bg(accent)
+                                            .rounded(999),
+                                    )
+                                    .children(|ui| {
+                                        ui.text(badge_n.to_string())
+                                            .text_size(11)
+                                            .font_semibold()
+                                            .text_color(t.accent_foreground);
+                                    });
+                                }
+                            });
+                        });
+                    }
+                });
+
+                ui.spacer();
+
+                // Bottom mini status card
+                ui.container(
+                    Style::column()
+                        .w_fill()
+                        .p(11)
+                        .gap(8)
+                        .bg(t.muted)
+                        .rounded(t.radius_lg),
+                )
+                .children(|ui| {
+                    ui.row().w_fill().justify_between().items_center().children(|ui| {
+                        ui.row().gap(6).items_center().children(|ui| {
+                            ui.container(
+                                Style::row()
+                                    .w(7)
+                                    .h(7)
+                                    .rounded(999)
+                                    .bg(if active_count > 0 {
+                                        success
+                                    } else {
+                                        t.muted_foreground.alpha(0.45)
+                                    }),
+                            )
+                            .children(|_| {});
+                            ui.text("总速度").text_size(11).muted();
+                        });
+                        ui.text(fmt_speed(total_speed))
+                            .text_size(11)
+                            .font_semibold()
+                            .mono();
+                    });
+
+                    ui.row().w_fill().justify_between().items_center().children(|ui| {
+                        ui.row().gap(6).items_center().children(|ui| {
+                            ui.container(
+                                Style::row()
+                                    .w(7)
+                                    .h(7)
+                                    .rounded(999)
+                                    .bg(if browser_ready { success } else { warning }),
+                            )
+                            .children(|_| {});
+                            ui.text("CDP 浏览器").text_size(11).muted();
+                        });
+                        ui.text(if browser_ready { "就绪" } else { "待配置" })
+                            .text_size(11)
+                            .text_color(if browser_ready { success } else { warning });
+                    });
+
+                    ui.container(Style::row().w_fill().h(1).bg(border))
+                        .children(|_| {});
+
+                    ui.row().w_fill().justify_between().items_center().children(|ui| {
+                        if ui.button("").ghost().small().icon(IconName::Bell).clicked() {
+                            self.load_announcements();
+                            ui.open_dialog("announcements_modal");
+                        }
+                        if ui
+                            .button("")
+                            .ghost()
+                            .small()
+                            .icon(if dark { IconName::Sun } else { IconName::Moon })
+                            .clicked()
+                        {
+                            let next = if dark { 1 } else { 2 };
+                            self.settings.dark_mode = next;
+                            self.update_setting("darkMode", &next.to_string());
+                        }
+                        if ui.button("").ghost().small().icon(IconName::Refresh).clicked() {
+                            self.check_update();
+                            self.active_tab = Tab::Settings;
+                            self.settings_tab = SettingsTab::About;
+                        }
+                    });
+                });
+            });
+
+            // 1px vertical sidebar divider
+            ui.container(Style::column().w(1).h_fill().bg(border))
+                .children(|_| {});
+        });
+    }
+}
+
+impl App for YunxApp {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        // Apply user theme every frame
+        let dark = self.is_dark(ui);
+        let seed = if self.settings.theme_seed_color > 0 {
+            self.settings.theme_seed_color as u32
+        } else {
+            0x3B63D6
+        };
+        ui.set_theme(build_theme(dark, seed, self.compact_mode));
+        ui.set_toast_position(ToastPosition::BottomRight);
+
+        // Drain queued toast notifications
+        let toasts: Vec<_> = self.pending_toasts.drain(..).collect();
+        for (text, kind) in toasts {
+            let t = ui.toast(text);
+            match kind {
+                ToastKind::Success => {
+                    let _ = t.success();
+                }
+                ToastKind::Warning => {
+                    let _ = t.warning();
+                }
+                ToastKind::Error => {
+                    let _ = t.danger();
+                }
+                ToastKind::Info => {}
+            }
+        }
+
+        let bg = ui.theme().background;
+        ui.row().w_fill().h_fill().bg(bg).children(|ui| {
+            self.render_sidebar(ui);
+            ui.column().w(Sizing::FILL).h_fill().children(|ui| {
+                match self.active_tab {
+                    Tab::Resolve => views::resolve::render(self, ui),
+                    Tab::Drive => views::drive::render(self, ui),
+                    Tab::Video => views::video::render(self, ui),
+                    Tab::Download => views::download::render(self, ui),
+                    Tab::Bookmarks => views::bookmarks::render(self, ui),
+                    Tab::Settings => views::settings::render(self, ui),
+                }
+            });
+        });
+
+        views::modals::render_all(self, ui);
+    }
+
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        self.init_runtime_once(app);
+        self.drain_messages();
+
+        // Single-instance activations (second launch focuses existing window)
+        if let Some(ref inst) = self.single_instance {
+            for act in inst.activations() {
+                self.main_closed_to_tray = false;
+                if app.windows().is_empty() {
+                    app.open_window(Window::MAIN, Self::main_window_options());
+                }
+                app.focus_window_with_token(Window::MAIN, act.activation_token());
+            }
+        }
+
+        // Tray events
+        if let Some(tray) = self.tray.as_ref() {
+            let events: Vec<_> = tray.events().collect();
+            for ev in events {
+                match ev {
+                    TrayEvent::Clicked => {
+                        self.reopen_main = true;
+                    }
+                    TrayEvent::Menu(id) => match id.as_str() {
+                        "open" => self.reopen_main = true,
+                        "downloads" => {
+                            self.active_tab = Tab::Download;
+                            self.reopen_main = true;
+                        }
+                        "quit" => {
+                            if let Some(mut ws) = self.web_server.take() {
+                                ws.stop();
+                            }
+                            if let Some(nd) = self.normal_dl.as_ref() {
+                                nd.close();
+                            }
+                            app.quit();
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        }
+
+        // Notification clicks
+        if let Some(noti) = self.notifications.as_ref() {
+            for _ in noti.clicked() {
+                self.active_tab = Tab::Download;
+                self.reopen_main = true;
+            }
+        }
+
+        // Re-open main window cleanly (Wayland close_to_tray without hide_window freeze)
+        if self.reopen_main || app.reopened() {
+            self.reopen_main = false;
+            self.main_closed_to_tray = false;
+            app.open_window(Window::MAIN, Self::main_window_options());
+            app.focus_window(Window::MAIN);
+        }
+
+        // Periodic refresh (1s on Download tab, 5s otherwise)
+        if self.core.is_some() {
+            let interval = if self.active_tab == Tab::Download {
+                Duration::from_secs(1)
+            } else {
+                Duration::from_secs(5)
+            };
+            if self.last_refresh.elapsed() >= interval {
+                self.last_refresh = Instant::now();
+                self.refresh_downloads();
+            }
+        }
+
+        // Shutdown countdown tick
+        if let Some(left) = self.shutdown_countdown
+            && self.last_countdown_tick.elapsed() >= Duration::from_secs(1)
+        {
+            self.last_countdown_tick = Instant::now();
+            if left <= 1 {
+                self.shutdown_countdown = None;
+                let _ = yunx_host::shutdown_system();
+            } else {
+                self.shutdown_countdown = Some(left - 1);
+            }
+        }
+
+        // Quit if no windows open and not minimized to tray
+        if self.core.is_some() && app.windows().is_empty() && !self.main_closed_to_tray {
+            if let Some(mut ws) = self.web_server.take() {
+                ws.stop();
+            }
+            if let Some(nd) = self.normal_dl.as_ref() {
+                nd.close();
+            }
+            app.quit();
+        }
+    }
+
+    fn close_requested(&mut self, window: Window) -> bool {
+        if window == Window::MAIN
+            && self.settings.close_behavior == "minimize"
+            && self.tray.is_some()
+        {
+            self.main_closed_to_tray = true;
+            return true;
+        }
+        if let Some(mut ws) = self.web_server.take() {
+            ws.stop();
+        }
+        if let Some(nd) = self.normal_dl.as_ref() {
+            nd.close();
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpui::{Context, Offscreen};
+
+    fn make_demo_app(tab: Tab, dark: bool, show_login: bool) -> YunxApp {
+        let mut app = YunxApp::base_empty();
+        app.active_tab = tab;
+        app.settings.dark_mode = if dark { 2 } else { 1 };
+        app.settings.theme_seed_color = 0x3B63D6;
+        app.version = "1.3.4".to_string();
+        app.host_status = serde_json::json!({ "browserPath": "/usr/bin/chromium" });
+        app.bridge_port = 37021;
+        app.clipboard_suggestion = Some("https://pan.quark.cn/s/98a7b6c5d4e3".to_string());
+        app.resolve_input = "https://pan.quark.cn/s/98a7b6c5d4e3".to_string();
+        app.resolve_pwd = "x9k2".to_string();
+        app.share_detail = Some(ShareDetail {
+            ok: true,
+            platform: "quark".to_string(),
+            title: "4K 纪录片合集（中文字幕）".to_string(),
+            share_id: "98a7b6c5d4e3".to_string(),
+            guest: false,
+            dir_fid: "0".to_string(),
+            ..Default::default()
+        });
+        app.share_files = vec![
+            ShareFile {
+                fid: "1".into(),
+                fname: "花絮与幕后访谈".into(),
+                fsize: 0,
+                isdir: true,
+                modify_time: "2026-12-18 20:15".into(),
+                ..Default::default()
+            },
+            ShareFile {
+                fid: "2".into(),
+                fname: "Episode.01.2160p.HEVC.mkv".into(),
+                fsize: 4_821_340_120,
+                isdir: false,
+                modify_time: "2026-12-19 09:42".into(),
+                ..Default::default()
+            },
+            ShareFile {
+                fid: "3".into(),
+                fname: "Episode.02.2160p.HEVC.mkv".into(),
+                fsize: 5_104_992_001,
+                isdir: false,
+                modify_time: "2026-12-20 11:05".into(),
+                ..Default::default()
+            },
+        ];
+        app.share_selected.insert(1);
+
+        app.accounts = vec![
+            AccountEntry {
+                platform: "quark".into(),
+                id: "u1".into(),
+                nickname: "山间清风".into(),
+                is_primary: true,
+                updated_at: 1_797_800_000,
+                ..Default::default()
+            },
+            AccountEntry {
+                platform: "baidu".into(),
+                id: "u2".into(),
+                nickname: "CloudUser".into(),
+                is_primary: true,
+                updated_at: 1_797_700_000,
+                ..Default::default()
+            },
+            AccountEntry {
+                platform: "xunlei".into(),
+                id: "u3".into(),
+                nickname: "雷友_2049".into(),
+                is_primary: true,
+                updated_at: 1_797_600_000,
+                ..Default::default()
+            },
+        ];
+        app.quotas.insert(
+            "quark".into(),
+            Some(CloudQuota {
+                used: 1_840_000_000_000,
+                total: 6_597_069_766_656,
+            }),
+        );
+        app.drive_files = app.share_files.clone();
+        app.drive_crumbs.push(("d1".into(), "影视收藏".into()));
+
+        app.video_input = "https://www.bilibili.com/video/BV1xx411c7mD?p=2".into();
+        app.video_quality = "80".into();
+        app.video_result = Some(VideoParseResult {
+            ok: true,
+            platform: "BILIBILI".into(),
+            title: "Rust 桌面原生开发实战：零 WebView 架构解析".into(),
+            author: "极客工坊".into(),
+            publish_time: "2026-12-20".into(),
+            content: "本期详细讲解如何使用 CPUI 0.4.3 与系统 Chromium CDP 构建跨平台桌面工具。".into(),
+            qualities: vec![
+                yunx_core::VideoQuality {
+                    id: "80".into(),
+                    label: "1080P 高清".into(),
+                },
+                yunx_core::VideoQuality {
+                    id: "64".into(),
+                    label: "720P 清晰".into(),
+                },
+            ],
+            medias: vec![
+                yunx_core::VideoMedia {
+                    media_type: "video".into(),
+                    url: "https://example.com/v.mp4".into(),
+                    label: "1080P H.264 + AAC 混流".into(),
+                    size: 245_000_000,
+                    ..Default::default()
+                },
+                yunx_core::VideoMedia {
+                    media_type: "audio".into(),
+                    url: "https://example.com/a.m4a".into(),
+                    label: "Hi-Res 无损音轨".into(),
+                    size: 32_500_000,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+
+        app.aria2_status = Aria2StatusInfo {
+            running: true,
+            version: "1.37.0".into(),
+            port: 6800,
+            bin_path: "/usr/bin/aria2c".into(),
+            found: true,
+        };
+        app.cloud_tasks = vec![
+            DownloadTask {
+                task_id: 1,
+                file_name: "Episode.01.2160p.HEVC.mkv".into(),
+                status: 1,
+                total: 4_821_340_120,
+                downloaded: 3_012_450_000,
+                speed: 42_500_000,
+                remain_millis: 42_000,
+                platform: "quark".into(),
+                ..Default::default()
+            },
+            DownloadTask {
+                task_id: 2,
+                file_name: "Hanfire_Niyin_v1.0_Release.tar.gz".into(),
+                status: 3,
+                total: 812_000_000,
+                downloaded: 812_000_000,
+                platform: "github".into(),
+                save_path: Some("/home/demo/Downloads/Hanfire_Niyin_v1.0_Release.tar.gz".into()),
+                ..Default::default()
+            },
+        ];
+        app.normal_tasks = vec![NormalTask {
+            id: 101,
+            engine: "aria2".into(),
+            url: "magnet:?xt=urn:btih:0123456789abcdef".into(),
+            name: "ArchLinux-2026.12.01-x86_64.iso".into(),
+            status: "active".into(),
+            size: 1_240_000_000,
+            downloaded: 480_000_000,
+            speed: 18_200_000,
+            ..Default::default()
+        }];
+        app.bookmarks = vec![
+            BookmarkItem {
+                id: 1,
+                link: "https://pan.quark.cn/s/demo01".into(),
+                title: "经典科幻电影修复版合集".into(),
+                platform: "quark".into(),
+                pwd: "abcd".into(),
+                category: "影视".into(),
+                create_time: 1_797_800_000,
+            },
+            BookmarkItem {
+                id: 2,
+                link: "https://pan.baidu.com/s/demo02".into(),
+                title: "Rust 异步编程与底层架构资料".into(),
+                platform: "baidu".into(),
+                pwd: "8888".into(),
+                category: "学习".into(),
+                create_time: 1_797_500_000,
+            },
+        ];
+        app.plugins_list = vec![Plugin {
+            id: "dytt8899".into(),
+            name: "电影天堂 dytt8899".into(),
+            namespace: "yunx".into(),
+            version: "1.0.0".into(),
+            matches: vec!["*://*.dytt8899.com/*".into()],
+            enabled: true,
+            file: "dytt8899.user.js".into(),
+            source: String::new(),
+        }];
+        if show_login {
+            app.login_platform = "quark".into();
+            app.login_is_video = false;
+            app.login_tab = LoginTab::BrowserCdp;
+            app.login_in_progress = true;
+            app.login_status = "正在等待系统浏览器完成夸克网盘登录并回传凭证…".into();
+            app.show_login_modal = true;
+        }
+        app
+    }
+
+    fn save_snapshot_png(snapshot: &cpui::Snapshot, path: &std::path::Path) {
+        let file = std::fs::File::create(path).expect("create png");
+        let mut encoder = png::Encoder::new(file, snapshot.width, snapshot.height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("png header");
+        let mut rgba = Vec::with_capacity(snapshot.pixels.len() * 4);
+        for &px in &snapshot.pixels {
+            rgba.push(((px >> 16) & 0xff) as u8);
+            rgba.push(((px >> 8) & 0xff) as u8);
+            rgba.push((px & 0xff) as u8);
+            rgba.push(255);
+        }
+        writer.write_image_data(&rgba).expect("write png");
+    }
+
+    #[test]
+    fn export_offscreen_screenshots() {
+        let out_dir = PathBuf::from(
+            "/home/banshan/.gemini/antigravity-cli/brain/3679df83-4a8f-45c2-97b7-38815023a516/scratch",
+        );
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let tabs = [
+            (Tab::Resolve, "resolve"),
+            (Tab::Drive, "drive"),
+            (Tab::Video, "video"),
+            (Tab::Download, "download"),
+            (Tab::Bookmarks, "bookmarks"),
+            (Tab::Settings, "settings"),
+        ];
+
+        for (tab, name) in tabs {
+            for (dark, mode_name) in [(false, "light"), (true, "dark")] {
+                let mut app = make_demo_app(tab, dark, false);
+                let mut target = Offscreen::new(1280.0, 800.0, 1.0).expect("offscreen");
+                let mut ctx = Context::new(build_theme(dark, 0x3B63D6, false));
+                ctx.frame(&mut target, &mut app);
+                ctx.frame(&mut target, &mut app);
+                let snap = target.snapshot();
+                let path = out_dir.join(format!("{name}_{mode_name}.png"));
+                save_snapshot_png(snap, &path);
+                assert!(path.is_file());
+            }
+        }
+
+        // Also render LoginModal over Drive view (wait for open fade animation to settle)
+        let mut app = make_demo_app(Tab::Drive, false, true);
+        let mut target = Offscreen::new(1280.0, 800.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(build_theme(false, 0x3B63D6, false));
+        ctx.frame(&mut target, &mut app);
+        std::thread::sleep(Duration::from_millis(350));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        let snap = target.snapshot();
+        save_snapshot_png(snap, &out_dir.join("login_modal_light.png"));
+    }
+}

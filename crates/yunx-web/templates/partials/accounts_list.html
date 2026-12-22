@@ -1,0 +1,40 @@
+<div class="yunx-card space-y-4">
+  <h2 class="font-bold text-base m-0">已连接账号（网盘 {{ cloud_accounts | length }} · 视频 {{ video_accounts | length }}）</h2>
+
+  {% if cloud_accounts | length == 0 and video_accounts | length == 0 %}
+    <div class="text-center py-6 opacity-60 text-sm">暂未绑定任何账号，可使用上方任意方式登录</div>
+  {% else %}
+    <div class="space-y-2">
+      {% for a in cloud_accounts %}
+      <div class="flex flex-wrap items-center justify-between gap-2 p-3 rounded-lg" style="background: oklch(var(--b2));">
+        <div class="flex items-center gap-2">
+          <span class="badge badge-primary badge-sm">{{ a.platform }}</span>
+          <span class="font-medium text-sm">{% if a.nickname %}{{ a.nickname }}{% else %}{{ a.id }}{% endif %}</span>
+          {% if a.isPrimary %}<span class="badge badge-success badge-xs">主账号</span>{% endif %}
+        </div>
+        <div class="flex gap-1.5">
+          {% if not a.isPrimary %}
+          <button type="button" class="btn btn-outline btn-xs"
+                  hx-post="/api/accounts/primary"
+                  hx-vals='{"platform": {{ a.platform | json_encode() }}, "id": {{ a.id | json_encode() }}}'
+                  hx-target="#accounts-list">设为主号</button>
+          {% endif %}
+          <button type="button" class="btn btn-ghost btn-xs text-error"
+                  hx-post="/api/accounts/remove"
+                  hx-vals='{"platform": {{ a.platform | json_encode() }}, "id": {{ a.id | json_encode() }}}'
+                  hx-target="#accounts-list">移除</button>
+        </div>
+      </div>
+      {% endfor %}
+
+      {% for v in video_accounts %}
+      <div class="flex flex-wrap items-center justify-between gap-2 p-3 rounded-lg" style="background: oklch(var(--b2));">
+        <div class="flex items-center gap-2">
+          <span class="badge badge-secondary badge-sm">视频 · {{ v.platform }}</span>
+          <span class="font-medium text-sm">{% if v.nickname %}{{ v.nickname }}{% else %}{{ v.id }}{% endif %}</span>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+  {% endif %}
+</div>

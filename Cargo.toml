@@ -1,0 +1,66 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/yunx-core",
+    "crates/yunx-cdp",
+    "crates/yunx-downloadd",
+    "crates/yunx-pluginsys",
+    "crates/yunx-host",
+    "crates/yunx-cli",
+    "crates/yunx-web",
+    "crates/yunx-app",
+]
+
+[workspace.package]
+edition = "2024"
+version = "1.3.4"
+license = "AGPL-3.0-or-later"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tungstenite = "0.28"
+url = "2.5"
+tempfile = "3"
+base64 = "0.22"
+rusqlite = { version = "0.32", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "gzip", "rustls-tls"] }
+roxmltree = "0.21"
+chrono = { version = "0.4", features = ["clock"] }
+rand = "0.9"
+hex = "0.4"
+sha2 = "0.10"
+encoding_rs = "0.8"
+dirs = "6"
+open = "5"
+arboard = { version = "3.7", features = ["wayland-data-control"] }
+png = "0.18"
+axum = { version = "0.8", features = ["multipart"] }
+tera = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "fs", "io-util"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+suppaftp = { version = "13", features = ["rustls-ring", "deprecated"] }
+webpki-roots = "1"
+cpui = { version = "0.4.3", features = ["png", "jpeg"] }
+cpui-desktop = "0.4.3"
+cpui-notify = "0.4.3"
+aes = "0.8"
+aes-gcm = "0.10"
+cbc = "0.1"
+pbkdf2 = { version = "0.11", default-features = false, features = ["hmac"] }
+hmac = "0.12"
+md-5 = "0.10"
+sha1 = "0.10"
+crc32fast = "1"
+num-bigint = "0.4"
+flate2 = "1"
+regex = "1"
+percent-encoding = "2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 8
+strip = "symbols"
