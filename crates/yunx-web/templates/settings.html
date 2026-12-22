@@ -73,11 +73,48 @@
       </div>
     </div>
 
-    <label class="form-control">
-      <span class="label-text text-xs mb-1">服务端 Chromium/Chrome 路径（留空自动探测，用于抖音无头解析）</span>
-      <input type="text" name="browser_path" value="{{ browser_path_custom }}"
-             class="input input-bordered input-sm mono" placeholder="当前探测: {{ detected_browser }}">
-    </label>
+    <div class="space-y-3 pt-1">
+      <div class="text-sm font-semibold">外部工具路径</div>
+
+      <label class="form-control">
+        <div class="flex items-center gap-2 mb-1">
+          <span class="label-text text-xs">aria2 路径（留空自动查找内置 aria2-next / aria2c）</span>
+          {% if aria2_ok %}
+          <span class="badge badge-success badge-xs">已识别</span>
+          {% else %}
+          <span class="badge badge-warning badge-xs">未找到</span>
+          {% endif %}
+        </div>
+        <input type="text" name="aria2_path" value="{{ aria2_path_val }}"
+               class="input input-bordered input-sm mono" placeholder="留空自动查找 aria2-next / aria2c">
+      </label>
+
+      <label class="form-control">
+        <div class="flex items-center gap-2 mb-1">
+          <span class="label-text text-xs">ffmpeg 路径（留空自动查找系统 ffmpeg）</span>
+          {% if ffmpeg_ok %}
+          <span class="badge badge-success badge-xs">已识别</span>
+          {% else %}
+          <span class="badge badge-warning badge-xs">未找到</span>
+          {% endif %}
+        </div>
+        <input type="text" name="ffmpeg_path" value="{{ ffmpeg_path_val }}"
+               class="input input-bordered input-sm mono" placeholder="留空自动查找系统 ffmpeg">
+      </label>
+
+      <label class="form-control">
+        <div class="flex items-center gap-2 mb-1">
+          <span class="label-text text-xs">服务端 Chromium/Chrome 路径（留空自动探测，用于抖音无头解析）</span>
+          {% if browser_ok %}
+          <span class="badge badge-success badge-xs">已识别</span>
+          {% else %}
+          <span class="badge badge-warning badge-xs">未找到</span>
+          {% endif %}
+        </div>
+        <input type="text" name="browser_path" value="{{ browser_path_val }}"
+               class="input input-bordered input-sm mono" placeholder="留空自动查找 chromium / google-chrome / msedge">
+      </label>
+    </div>
 
     <label class="form-control">
       <div class="flex items-center justify-between mb-1">

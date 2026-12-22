@@ -178,6 +178,7 @@ pub struct YunxApp {
     pub ffmpeg_path_draft: String,
     pub ffmpeg_path_autofilled: bool,
     pub browser_path_draft: String,
+    pub browser_path_autofilled: bool,
     pub migrate_target_dir: String,
     pub auth_backup_path: String,
     pub auth_backup_pwd: String,
@@ -329,6 +330,7 @@ impl YunxApp {
             ffmpeg_path_draft: String::new(),
             ffmpeg_path_autofilled: false,
             browser_path_draft: String::new(),
+            browser_path_autofilled: false,
             migrate_target_dir: String::new(),
             auth_backup_path: String::new(),
             auth_backup_pwd: String::new(),
@@ -575,6 +577,20 @@ impl YunxApp {
                 {
                     self.ffmpeg_path_draft = detected;
                     self.ffmpeg_path_autofilled = true;
+                }
+                let browser = self
+                    .host_status
+                    .get("browserPath")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if !self.browser_path_autofilled
+                    && self.browser_path_draft.is_empty()
+                    && !browser.is_empty()
+                {
+                    self.browser_path_draft = browser;
+                    self.browser_path_autofilled = true;
                 }
             }
             AppMsg::BridgePort(p) => self.bridge_port = p,
@@ -1182,17 +1198,23 @@ impl YunxApp {
         }
     }
 
-    pub fn save_browser_path(&self, path: &str) {
+    pub fn save_browser_path(&mut self, path: &str) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            self.browser_path_autofilled = false;
+        } else {
+            self.browser_path_autofilled = true;
+        }
         if let Some(sh) = self.browser_path_shared.clone()
             && let Ok(mut g) = sh.write()
         {
-            *g = if path.trim().is_empty() {
+            *g = if trimmed.is_empty() {
                 None
             } else {
-                Some(path.trim().to_string())
+                Some(trimmed.to_string())
             };
         }
-        self.save_kv("settings.browserPath", path.trim());
+        self.save_kv("settings.browserPath", trimmed);
         self.load_host_status();
     }
 

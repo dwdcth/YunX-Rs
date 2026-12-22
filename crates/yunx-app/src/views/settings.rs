@@ -75,6 +75,9 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                 if app.ffmpeg_path_draft.trim().is_empty() {
                     app.ffmpeg_path_autofilled = false;
                 }
+                if app.browser_path_draft.trim().is_empty() {
+                    app.browser_path_autofilled = false;
+                }
                 app.load_settings();
                 app.load_host_status();
                 app.refresh_downloads();

@@ -642,26 +642,66 @@ async fn api_accounts_list_partial(State(state): State<Arc<AppState>>) -> Respon
 
 async fn page_settings(State(state): State<Arc<AppState>>) -> Response {
     let rt = state.runtime.clone();
-    let (settings, plugins, bookmarks, browser_custom, detected) = tokio::task::spawn_blocking(move || {
-        let s = rt.core.settings_list().unwrap_or_default();
-        let (p, _) = rt.plugins.lock().unwrap_or_else(|e| e.into_inner()).list();
-        let b = rt.core.bookmark_list().unwrap_or_default();
-        let bp = rt.core.kv_get("settings.browserPath").unwrap_or_default();
-        let det = yunx_cdp::find_chromium(if bp.is_empty() { None } else { Some(&bp) })
+    let (settings, plugins, bookmarks, aria2_ok, aria2_val, ffmpeg_ok, ffmpeg_val, browser_ok, browser_val) =
+        tokio::task::spawn_blocking(move || {
+            let s = rt.core.settings_list().unwrap_or_default();
+            let (p, _) = rt.plugins.lock().unwrap_or_else(|e| e.into_inner()).list();
+            let b = rt.core.bookmark_list().unwrap_or_default();
+
+            let aria2 = rt.normal_dl.aria2_status();
+            let aria2_ok = aria2.found && !aria2.bin_path.is_empty();
+            let aria2_custom = rt.core.kv_get("settings.aria2Path").unwrap_or_default();
+            let aria2_val = if !aria2_custom.trim().is_empty() {
+                aria2_custom.trim().to_string()
+            } else {
+                aria2.bin_path
+            };
+
+            let hs = yunx_host::host_status(&rt.core);
+            let ffmpeg_det = hs
+                .get("ffmpegDetected")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let ffmpeg_ok = !ffmpeg_det.is_empty();
+            let ffmpeg_custom = rt.core.kv_get("settings.ffmpegPath").unwrap_or_default();
+            let ffmpeg_val = if !ffmpeg_custom.trim().is_empty() {
+                ffmpeg_custom.trim().to_string()
+            } else {
+                ffmpeg_det
+            };
+
+            let bp = rt.core.kv_get("settings.browserPath").unwrap_or_default();
+            let browser_det = yunx_cdp::find_chromium(if bp.trim().is_empty() {
+                None
+            } else {
+                Some(bp.trim())
+            })
             .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "未检测到".to_string());
-        (s, p, b, bp, det)
-    })
-    .await
-    .unwrap_or_default();
+            .unwrap_or_default();
+            let browser_ok = !browser_det.is_empty();
+            let browser_val = if !bp.trim().is_empty() {
+                bp.trim().to_string()
+            } else {
+                browser_det
+            };
+
+            (s, p, b, aria2_ok, aria2_val, ffmpeg_ok, ffmpeg_val, browser_ok, browser_val)
+        })
+        .await
+        .unwrap_or_default();
 
     let mut ctx = base_ctx(&state, "settings");
     ctx.insert("settings", &settings);
     ctx.insert("download_dir", &safe_dir(&state, "").unwrap_or_default());
     ctx.insert("plugins", &plugins);
     ctx.insert("bookmarks", &bookmarks);
-    ctx.insert("browser_path_custom", &browser_custom);
-    ctx.insert("detected_browser", &detected);
+    ctx.insert("aria2_ok", &aria2_ok);
+    ctx.insert("aria2_path_val", &aria2_val);
+    ctx.insert("ffmpeg_ok", &ffmpeg_ok);
+    ctx.insert("ffmpeg_path_val", &ffmpeg_val);
+    ctx.insert("browser_ok", &browser_ok);
+    ctx.insert("browser_path_val", &browser_val);
     render_html(&state, "settings.html", &ctx)
 }
 
@@ -2064,7 +2104,11 @@ struct SettingsForm {
     #[serde(default)]
     http2: String,
     #[serde(default)]
-    browser_path: String,
+    aria2_path: Option<String>,
+    #[serde(default)]
+    ffmpeg_path: Option<String>,
+    #[serde(default)]
+    browser_path: Option<String>,
     #[serde(default)]
     bt_trackers: String,
 }
@@ -2094,13 +2138,24 @@ async fn api_settings_save(
         let _ = rt.core.settings_set("btDhtEnabled", if bt_dht { "true" } else { "false" });
         let _ = rt.core.settings_set("http2Enabled", if http2 { "true" } else { "false" });
         let _ = rt.core.settings_set("btTrackers", &form.bt_trackers);
-        let _ = rt.core.kv_put("settings.browserPath", form.browser_path.trim());
-        if let Ok(mut g) = rt.browser_path.write() {
-            *g = if form.browser_path.trim().is_empty() {
-                None
-            } else {
-                Some(form.browser_path.trim().to_string())
-            };
+        if let Some(ap) = form.aria2_path.as_deref() {
+            let trimmed = ap.trim();
+            let _ = rt.core.kv_put("settings.aria2Path", trimmed);
+            let _ = rt.core.kv_put("aria2.binPath", "");
+        }
+        if let Some(fp) = form.ffmpeg_path.as_deref() {
+            let _ = yunx_host::set_ffmpeg(&rt.core, fp.trim());
+        }
+        if let Some(bp) = form.browser_path.as_deref() {
+            let trimmed = bp.trim();
+            let _ = rt.core.kv_put("settings.browserPath", trimmed);
+            if let Ok(mut g) = rt.browser_path.write() {
+                *g = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+            }
         }
         let port: i32 = form.proxy_port.trim().parse().unwrap_or(0);
         let _ = yunx_host::set_proxy(&rt.core, &form.proxy_mode, &form.proxy_host, port);
@@ -2436,8 +2491,12 @@ mod tests {
         let mut sctx = make_base("settings");
         sctx.insert("settings", &yunx_core::AppSettings::default());
         sctx.insert("download_dir", "/downloads");
-        sctx.insert("browser_path_custom", "");
-        sctx.insert("detected_browser", "/usr/bin/chromium");
+        sctx.insert("aria2_ok", &true);
+        sctx.insert("aria2_path_val", "/usr/bin/aria2-next");
+        sctx.insert("ffmpeg_ok", &true);
+        sctx.insert("ffmpeg_path_val", "/usr/bin/ffmpeg");
+        sctx.insert("browser_ok", &true);
+        sctx.insert("browser_path_val", "/usr/bin/chromium");
         sctx.insert(
             "plugins",
             &vec![yunx_pluginsys::Plugin {
