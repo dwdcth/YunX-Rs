@@ -81,6 +81,9 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                 if app.browser_path_draft.trim().is_empty() {
                     app.browser_path_autofilled = false;
                 }
+                // 立即失效外部探测缓存（系统代理 / ffmpeg / 浏览器），刷新不再被 30s TTL 拖住
+                yunx_host::invalidate_host_status_cache();
+                app.baidu_cred_health = None;
                 app.load_settings();
                 app.load_host_status();
                 app.refresh_downloads();
@@ -613,6 +616,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                             app.save_browser_path(&p);
                         }
                         if ui.button("检测").outline().clicked() {
+                            yunx_host::invalidate_host_status_cache();
                             app.load_host_status();
                             app.push_toast(
                                 if browser_ok {
@@ -839,6 +843,11 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
             }
 
             SettingsTab::Accounts => {
+                // 轨道C：首次进入账号页只读探测百度凭证健康度（缓存命中后零 DB 读；
+                // 「刷新状态」按钮会清缓存触发重探）。离屏 demo 无核心，探测直接跳过。
+                if app.baidu_cred_health.is_none() {
+                    app.refresh_baidu_cred_health();
+                }
                 ui.container(card_style(&t)).children(|ui| {
                     ui.text("已登录网盘账号").font_semibold();
                     if app.accounts.is_empty() {
@@ -869,6 +878,34 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                                             .font_medium();
                                             if a.is_primary {
                                                 ui.badge("主账号").success();
+                                            }
+                                            // 轨道C：百度账号行轻量状态徽章——当前引擎 +
+                                            // Cookie 凭证健康度（纯只读存在性布尔，绝无 Cookie 原文）
+                                            if a.platform.eq_ignore_ascii_case("baidu") {
+                                                let pcs = app.settings.baidu_engine != "yunx";
+                                                ui.badge(if pcs {
+                                                    "BaiduPCS-Rust 引擎"
+                                                } else {
+                                                    "YunX 内置引擎"
+                                                })
+                                                .tone(if pcs {
+                                                    Tone::Success
+                                                } else {
+                                                    Tone::Warning
+                                                });
+                                                match app.baidu_cred_health {
+                                                    Some((true, true)) => {
+                                                        ui.badge("凭证完整").success();
+                                                    }
+                                                    Some((true, false)) => {
+                                                        ui.badge("建议重新登录补齐 STOKEN").warning();
+                                                    }
+                                                    Some((false, _)) => {
+                                                        ui.badge("缺少 BDUSS，请重新登录")
+                                                            .tone(Tone::Danger);
+                                                    }
+                                                    None => {}
+                                                }
                                             }
                                             ui.text(fmt_ts(a.updated_at)).text_size(11).muted();
                                         });

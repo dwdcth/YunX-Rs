@@ -1,4 +1,4 @@
-<div class="space-y-4">
+<div class="space-y-4" data-active-count="{{ active_count }}">
   <!-- KPI cards -->
   <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
     <div class="yunx-stat">
@@ -19,30 +19,30 @@
     </div>
   </div>
 
-  <!-- Filter tabs（含真实计数：云盘 + 普通下载合并统计）+ 失败一键重试 -->
+  <!-- Filter tabs（含真实计数：云盘 + 普通下载合并统计）+ 失败一键重试（筛选/搜索词全程保留） -->
   <div class="flex flex-wrap items-center justify-between gap-2">
     <div class="flex flex-wrap items-center gap-2">
       <div class="tabs tabs-boxed">
-        <a href="/downloads?filter=all" class="tab tab-sm {% if filter == 'all' %}tab-active{% endif %}">全部 {{ count_all }}</a>
-        <a href="/downloads?filter=active" class="tab tab-sm {% if filter == 'active' %}tab-active{% endif %}">下载中 {{ count_active }}</a>
-        <a href="/downloads?filter=done" class="tab tab-sm {% if filter == 'done' %}tab-active{% endif %}">已完成 {{ count_done }}</a>
-        <a href="/downloads?filter=failed" class="tab tab-sm {% if filter == 'failed' %}tab-active{% endif %}">失败 {{ count_failed }}</a>
+        <a href="/downloads?filter=all&q={{ q | urlencode }}" class="tab tab-sm {% if filter == 'all' %}tab-active{% endif %}">全部 {{ count_all }}</a>
+        <a href="/downloads?filter=active&q={{ q | urlencode }}" class="tab tab-sm {% if filter == 'active' %}tab-active{% endif %}">下载中 {{ count_active }}</a>
+        <a href="/downloads?filter=done&q={{ q | urlencode }}" class="tab tab-sm {% if filter == 'done' %}tab-active{% endif %}">已完成 {{ count_done }}</a>
+        <a href="/downloads?filter=failed&q={{ q | urlencode }}" class="tab tab-sm {% if filter == 'failed' %}tab-active{% endif %}">失败 {{ count_failed }}</a>
       </div>
       {% if fail_count > 0 %}
       <button type="button" class="btn btn-warning btn-xs"
               hx-post="/api/downloads/action"
-              hx-vals='{"action":"retry_failed","filter":"{{ filter }}"}'
+              hx-vals='{"action":"retry_failed","filter":"{{ filter }}","q": {{ q | json_encode() }}}'
               hx-target="#downloads-panel"
               title="重试全部失败任务（云盘重启任务，普通任务重新投递）">重试失败（{{ fail_count }}）</button>
       {% endif %}
     </div>
-    <span class="text-xs opacity-50">每 2 秒自动刷新</span>
+    <span class="text-xs opacity-50">{% if q %}搜索「{{ q }}」· {% endif %}智能轮询 · 活跃 2s / 空闲 6s · 后台标签页自动暂停</span>
   </div>
 
   <!-- Task list（已按 下载中→暂停→失败→已完成 排序，同组新任务在前） -->
   <div class="yunx-card space-y-3">
     {% if rows | length == 0 %}
-      <div class="text-center py-10 opacity-60 text-sm">当前筛选下没有下载任务</div>
+      <div class="text-center py-10 opacity-60 text-sm">{% if q %}没有匹配「{{ q }}」的任务{% else %}当前筛选下没有下载任务{% endif %}</div>
     {% else %}
       {% for r in rows %}
       <div class="p-3 rounded-xl space-y-2 border" style="background: oklch(var(--b2)/0.55);">
@@ -56,18 +56,18 @@
             {% if r.status_group == 1 %}
               <button type="button" class="btn btn-ghost btn-xs"
                       hx-post="/api/downloads/action"
-                      hx-vals='{"action":"pause","is_cloud":"{% if r.is_cloud %}1{% else %}0{% endif %}","id":"{{ r.id }}","filter":"{{ filter }}"}'
+                      hx-vals='{"action":"pause","is_cloud":"{% if r.is_cloud %}1{% else %}0{% endif %}","id":"{{ r.id }}","filter":"{{ filter }}","q": {{ q | json_encode() }}}'
                       hx-target="#downloads-panel">暂停</button>
             {% elif r.status_group == 2 or r.status_group == 4 %}
               <button type="button" class="btn btn-primary btn-xs"
                       hx-post="/api/downloads/action"
-                      hx-vals='{"action":"resume","is_cloud":"{% if r.is_cloud %}1{% else %}0{% endif %}","id":"{{ r.id }}","filter":"{{ filter }}"}'
+                      hx-vals='{"action":"resume","is_cloud":"{% if r.is_cloud %}1{% else %}0{% endif %}","id":"{{ r.id }}","filter":"{{ filter }}","q": {{ q | json_encode() }}}'
                       hx-target="#downloads-panel">{% if r.status_group == 4 %}重试{% else %}继续{% endif %}</button>
             {% endif %}
             {% if r.is_cloud and r.status_group == 3 %}
               <button type="button" class="btn btn-ghost btn-xs"
                       hx-post="/api/downloads/action"
-                      hx-vals='{"action":"redownload","is_cloud":"1","id":"{{ r.id }}","filter":"{{ filter }}"}'
+                      hx-vals='{"action":"redownload","is_cloud":"1","id":"{{ r.id }}","filter":"{{ filter }}","q": {{ q | json_encode() }}}'
                       hx-target="#downloads-panel">重下</button>
             {% endif %}
             <button type="button" class="btn btn-ghost btn-xs text-error"
@@ -76,7 +76,8 @@
                     data-path="{{ r.path }}"
                     data-cloud="{% if r.is_cloud %}1{% else %}0{% endif %}"
                     data-id="{{ r.id }}"
-                    data-filter="{{ filter }}">删除</button>
+                    data-filter="{{ filter }}"
+                    data-q="{{ q }}">删除</button>
           </div>
         </div>
 
@@ -87,7 +88,13 @@
           <span>{% if r.speed_text != '—' %}{{ r.speed_text }}{% endif %}</span>
         </div>
         {% if r.error %}
-        <div class="text-xs text-error">错误：{{ r.error }}</div>
+        <div class="flex items-start gap-2">
+          <div class="text-xs text-error break-all min-w-0 flex-1">错误：{{ r.error }}</div>
+          <button type="button" class="btn btn-ghost btn-xs shrink-0"
+                  onclick="yunxCopyErr(this)"
+                  data-err="{{ r.error }}"
+                  title="复制完整错误信息（textContent 安全写入剪贴板）">复制错误</button>
+        </div>
         {% endif %}
       </div>
       {% endfor %}

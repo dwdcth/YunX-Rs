@@ -82,10 +82,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/downloads/add", post(api_downloads_add))
         .route("/api/downloads/submit-url", post(api_downloads_submit_url))
         .route("/api/downloads/action", post(api_downloads_action))
-        .route("/api/drive/files", get(api_drive_files))
+        .route("/api/drive/files", get(api_drive_files).post(api_drive_files))
         .route("/api/drive/mkdir", post(api_drive_mkdir))
         .route("/api/drive/download", post(api_drive_download))
         .route("/api/drive/delete", post(api_drive_delete))
+        .route("/api/drive/rename", post(api_drive_rename))
+        .route("/api/drive/share", post(api_drive_share))
         .route("/api/video/parse", post(api_video_parse))
         .route("/api/video/download", post(api_video_download))
         .route("/api/accounts/list-partial", get(api_accounts_list_partial))
@@ -472,6 +474,8 @@ async fn page_resolve(State(state): State<Arc<AppState>>) -> Response {
 #[derive(Deserialize)]
 struct FilterQuery {
     filter: Option<String>,
+    #[serde(default)]
+    q: Option<String>,
 }
 
 async fn page_downloads(
@@ -479,7 +483,8 @@ async fn page_downloads(
     Query(q): Query<FilterQuery>,
 ) -> Response {
     let filter = q.filter.unwrap_or_else(|| "all".to_string());
-    let mut ctx = build_downloads_ctx(&state, &filter).await;
+    let search = q.q.unwrap_or_default();
+    let mut ctx = build_downloads_ctx(&state, &filter, &search).await;
     ctx.insert("default_dir", &safe_dir(&state, "").unwrap_or_default());
     render_html(&state, "downloads.html", &ctx)
 }
@@ -489,11 +494,12 @@ async fn api_downloads_partial(
     Query(q): Query<FilterQuery>,
 ) -> Response {
     let filter = q.filter.unwrap_or_else(|| "all".to_string());
-    let ctx = build_downloads_ctx(&state, &filter).await;
+    let search = q.q.unwrap_or_default();
+    let ctx = build_downloads_ctx(&state, &filter, &search).await;
     render_html(&state, "partials/downloads_panel.html", &ctx)
 }
 
-async fn build_downloads_ctx(state: &AppState, filter: &str) -> TeraCtx {
+async fn build_downloads_ctx(state: &AppState, filter: &str, q: &str) -> TeraCtx {
     let rt = state.runtime.clone();
     let (cloud, normal, aria2) = tokio::task::spawn_blocking(move || {
         let cloud = rt.core.download_list().map(|r| r.tasks).unwrap_or_default();
@@ -611,6 +617,8 @@ async fn build_downloads_ctx(state: &AppState, filter: &str) -> TeraCtx {
     // 智能排序：下载中(1) → 暂停(2) → 失败(4) → 已完成(3)，同组内 ID 倒序
     sort_download_rows(&mut rows);
 
+    // 任务名大小写不敏感模糊搜索（云盘 + 普通任务统一生效；与状态筛选为 AND 关系）
+    let needle = q.trim().to_lowercase();
     let filtered: Vec<Value> = rows
         .into_iter()
         .filter(|r| {
@@ -622,10 +630,18 @@ async fn build_downloads_ctx(state: &AppState, filter: &str) -> TeraCtx {
                 _ => true,
             }
         })
+        .filter(|r| {
+            needle.is_empty()
+                || r["name"]
+                    .as_str()
+                    .map(|n| n.to_lowercase().contains(&needle))
+                    .unwrap_or(false)
+        })
         .collect();
 
     let mut ctx = base_ctx(state, "downloads");
     ctx.insert("filter", filter);
+    ctx.insert("q", q.trim());
     ctx.insert("rows", &filtered);
     ctx.insert("active_count", &active_count);
     ctx.insert("done_count", &done_count);
@@ -1381,6 +1397,7 @@ async fn api_downloads_add(State(state): State<Arc<AppState>>, mut mp: Multipart
     let mut save_dir = String::new();
     let mut if_exists = "rename".to_string();
     let mut ignore_ssl = false;
+    let mut search_q = String::new();
     let mut uploaded_path: Option<std::path::PathBuf> = None;
 
     while let Ok(Some(field)) = mp.next_field().await {
@@ -1389,6 +1406,7 @@ async fn api_downloads_add(State(state): State<Arc<AppState>>, mut mp: Multipart
             "source" => source = field.text().await.unwrap_or_default(),
             "save_dir" => save_dir = field.text().await.unwrap_or_default(),
             "if_exists" => if_exists = field.text().await.unwrap_or_else(|_| "rename".into()),
+            "q" => search_q = field.text().await.unwrap_or_default(),
             "ignore_ssl" => {
                 let v = field.text().await.unwrap_or_default();
                 ignore_ssl = matches!(v.as_str(), "1" | "true" | "on");
@@ -1428,12 +1446,12 @@ async fn api_downloads_add(State(state): State<Arc<AppState>>, mut mp: Multipart
     let dir = match safe_dir(&state, &save_dir) {
         Ok(d) => d,
         Err(e) => {
-            let ctx = build_downloads_ctx(&state, "all").await;
+            let ctx = build_downloads_ctx(&state, "all", &search_q).await;
             return render_html_toast(&state, "partials/downloads_panel.html", &ctx, &e, "error");
         }
     };
     if sources.is_empty() {
-        let ctx = build_downloads_ctx(&state, "all").await;
+        let ctx = build_downloads_ctx(&state, "all", &search_q).await;
         return render_html_toast(
             &state,
             "partials/downloads_panel.html",
@@ -1469,7 +1487,7 @@ async fn api_downloads_add(State(state): State<Arc<AppState>>, mut mp: Multipart
     .await
     .unwrap_or_else(|e| (0usize, e.to_string()));
 
-    let ctx = build_downloads_ctx(&state, "all").await;
+    let ctx = build_downloads_ctx(&state, "all", &search_q).await;
     let (ok, first_err) = res;
     if ok == total {
         render_html_toast(
@@ -1537,6 +1555,8 @@ struct DlActionForm {
     delete_local: String,
     #[serde(default)]
     filter: String,
+    #[serde(default)]
+    q: String,
 }
 
 async fn api_downloads_action(
@@ -1617,7 +1637,7 @@ async fn api_downloads_action(
     .unwrap_or(0);
 
     let filter = if form.filter.is_empty() { "all" } else { form.filter.as_str() };
-    let ctx = build_downloads_ctx(&state, filter).await;
+    let ctx = build_downloads_ctx(&state, filter, &form.q).await;
     if form.action == "retry_failed" {
         return if retried > 0 {
             render_html_toast(
@@ -1642,23 +1662,111 @@ async fn api_downloads_action(
 
 // ---- Drive API ----
 
-#[derive(Deserialize)]
-struct DriveQuery {
-    platform: String,
-    #[serde(default)]
-    dir_fid: String,
+/// 网盘导航链路（面包屑）：[(fid, 目录名)，…，根 → 当前目录]。
+type DriveCrumbs = Vec<(String, String)>;
+
+/// 解析请求携带的导航链路：优先 `path`（JSON 数组字符串，hx-vals 按钮用），
+/// 否则用重复键 `cf`/`cn`（表单隐藏域逐级拼装）；过滤空 fid 的脏段。
+fn parse_drive_crumbs(path: &str, cf: &[String], cn: &[String]) -> DriveCrumbs {
+    let p = path.trim();
+    if !p.is_empty()
+        && let Ok(v) = serde_json::from_str::<DriveCrumbs>(p)
+    {
+        return v
+            .into_iter()
+            .filter(|(f, _)| !f.trim().is_empty())
+            .collect();
+    }
+    cf.iter()
+        .zip(cn.iter())
+        .filter(|(f, _)| !f.trim().is_empty())
+        .map(|(f, n)| (f.clone(), n.clone()))
+        .collect()
 }
 
+fn crumbs_to_json(crumb: &[(String, String)]) -> String {
+    serde_json::to_string(crumb).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// 逐级面包屑导航数据：第 i 项携带「截断到第 i 层」的 path JSON，供模板渲染回退链接。
+fn crumb_navs(crumb: &[(String, String)]) -> Vec<Value> {
+    (0..crumb.len())
+        .map(|i| {
+            json!({
+                "fid": crumb[i].0,
+                "name": crumb[i].1,
+                "path": crumbs_to_json(&crumb[..=i]),
+            })
+        })
+        .collect()
+}
+
+/// 从请求字段解析 (当前目录 fid, 面包屑链路)：链尾优先，显式 dir_fid 兜底，缺省根 "0"。
+fn resolve_drive_nav(dir_fid: &str, path: &str, cf: &[String], cn: &[String]) -> (String, DriveCrumbs) {
+    let crumbs = parse_drive_crumbs(path, cf, cn);
+    let dir = crumbs
+        .last()
+        .map(|(f, _)| f.trim().to_string())
+        .filter(|f| !f.is_empty())
+        .unwrap_or_else(|| {
+            let d = dir_fid.trim();
+            if d.is_empty() { "0".to_string() } else { d.to_string() }
+        });
+    (dir, crumbs)
+}
+
+#[derive(Default)]
+struct DriveFilesForm {
+    platform: String,
+    dir_fid: String,
+    cf: Vec<String>,
+    cn: Vec<String>,
+    path: String,
+}
+
+/// 目录浏览（GET 链接与 POST 表单共用；RawForm 对 GET 取查询串、POST 取表单体）。
+/// 手工解析键值对：文件夹进入表单用重复键 cf/cn 逐级拼装链路（serde_urlencoded 的
+/// 结构体反序列化不支持重复键 → Vec，这里显式收集），hx-vals/刷新链接走单键 path(JSON)。
 async fn api_drive_files(
     State(state): State<Arc<AppState>>,
-    Query(q): Query<DriveQuery>,
+    axum::extract::RawForm(raw): axum::extract::RawForm,
 ) -> Response {
-    let dir_fid = if q.dir_fid.is_empty() { "0".to_string() } else { q.dir_fid };
-    let ctx = build_drive_ctx(&state, &q.platform, &dir_fid).await;
+    let pairs: Vec<(String, String)> = url::form_urlencoded::parse(&raw)
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let field = |k: &str| {
+        pairs
+            .iter()
+            .find(|(key, _)| key == k)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+    let form = DriveFilesForm {
+        platform: field("platform"),
+        dir_fid: field("dir_fid"),
+        cf: pairs
+            .iter()
+            .filter(|(k, _)| k == "cf")
+            .map(|(_, v)| v.clone())
+            .collect(),
+        cn: pairs
+            .iter()
+            .filter(|(k, _)| k == "cn")
+            .map(|(_, v)| v.clone())
+            .collect(),
+        path: field("path"),
+    };
+    let (dir_fid, crumbs) = resolve_drive_nav(&form.dir_fid, &form.path, &form.cf, &form.cn);
+    let ctx = build_drive_ctx(&state, &form.platform, &dir_fid, crumbs).await;
     render_html(&state, "partials/drive_files.html", &ctx)
 }
 
-async fn build_drive_ctx(state: &AppState, platform: &str, dir_fid: &str) -> TeraCtx {
+async fn build_drive_ctx(
+    state: &AppState,
+    platform: &str,
+    dir_fid: &str,
+    crumbs: DriveCrumbs,
+) -> TeraCtx {
     let rt = state.runtime.clone();
     let p = platform.to_string();
     let d = dir_fid.to_string();
@@ -1686,6 +1794,16 @@ async fn build_drive_ctx(state: &AppState, platform: &str, dir_fid: &str) -> Ter
     ctx.insert("platform_name", plat_name);
     ctx.insert("dir_fid", dir_fid);
     ctx.insert("quota_text", &quota_text);
+    // 面包屑导航：完整链路（重复键表单用）+ 截断 JSON（hx-vals/GET 链接用）+ 上级目录
+    ctx.insert("crumbs", &crumbs);
+    ctx.insert("crumb_navs", &crumb_navs(&crumbs));
+    ctx.insert("path_json", &crumbs_to_json(&crumbs));
+    let parent_path = if crumbs.len() >= 2 {
+        crumbs_to_json(&crumbs[..crumbs.len() - 1])
+    } else {
+        String::new()
+    };
+    ctx.insert("parent_path", &parent_path);
     match res {
         Ok(r) if r.ok => {
             ctx.insert("error", &Option::<String>::None);
@@ -1706,20 +1824,28 @@ async fn build_drive_ctx(state: &AppState, platform: &str, dir_fid: &str) -> Ter
 #[derive(Deserialize)]
 struct DriveMkdirForm {
     platform: String,
+    #[serde(default)]
     dir_fid: String,
     name: String,
+    #[serde(default)]
+    cf: Vec<String>,
+    #[serde(default)]
+    cn: Vec<String>,
+    #[serde(default)]
+    path: String,
 }
 
 async fn api_drive_mkdir(
     State(state): State<Arc<AppState>>,
     Form(form): Form<DriveMkdirForm>,
 ) -> Response {
+    let (dir_fid, crumbs) = resolve_drive_nav(&form.dir_fid, &form.path, &form.cf, &form.cn);
     let core = state.runtime.core.clone();
     let p = form.platform.clone();
-    let d = form.dir_fid.clone();
+    let d = dir_fid.clone();
     let n = form.name.clone();
     let _ = tokio::task::spawn_blocking(move || core.cloud_mkdir(&p, &n, &d)).await;
-    let ctx = build_drive_ctx(&state, &form.platform, &form.dir_fid).await;
+    let ctx = build_drive_ctx(&state, &form.platform, &dir_fid, crumbs).await;
     render_html_toast(&state, "partials/drive_files.html", &ctx, "文件夹已创建", "success")
 }
 
@@ -1762,17 +1888,25 @@ async fn api_drive_download(
 #[derive(Deserialize)]
 struct DriveDeleteForm {
     platform: String,
+    #[serde(default)]
     dir_fid: String,
     fid: String,
     fname: String,
     #[serde(default)]
     isdir: String,
+    #[serde(default)]
+    cf: Vec<String>,
+    #[serde(default)]
+    cn: Vec<String>,
+    #[serde(default)]
+    path: String,
 }
 
 async fn api_drive_delete(
     State(state): State<Arc<AppState>>,
     Form(form): Form<DriveDeleteForm>,
 ) -> Response {
+    let (dir_fid, crumbs) = resolve_drive_nav(&form.dir_fid, &form.path, &form.cf, &form.cn);
     let f = yunx_core::ShareFile {
         fid: form.fid,
         fname: form.fname,
@@ -1782,8 +1916,158 @@ async fn api_drive_delete(
     let core = state.runtime.core.clone();
     let p = form.platform.clone();
     let _ = tokio::task::spawn_blocking(move || core.cloud_delete(&p, &[f])).await;
-    let ctx = build_drive_ctx(&state, &form.platform, &form.dir_fid).await;
+    let ctx = build_drive_ctx(&state, &form.platform, &dir_fid, crumbs).await;
     render_html_toast(&state, "partials/drive_files.html", &ctx, "已删除", "info")
+}
+
+#[derive(Deserialize)]
+struct DriveRenameForm {
+    platform: String,
+    fid: String,
+    fname: String,
+    #[serde(default)]
+    isdir: String,
+    #[serde(default)]
+    fid_token: String,
+    #[serde(default)]
+    new_name: String,
+    #[serde(default)]
+    dir_fid: String,
+    #[serde(default)]
+    cf: Vec<String>,
+    #[serde(default)]
+    cn: Vec<String>,
+    #[serde(default)]
+    path: String,
+}
+
+/// 重命名（对齐核心 cloud_rename：platform/fid/fname/isdir/fidToken/newName）。
+/// 回包刷新列表（保留当前面包屑链路）；错误路径 200 + error toast 文案。
+async fn api_drive_rename(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<DriveRenameForm>,
+) -> Response {
+    let (dir_fid, crumbs) = resolve_drive_nav(&form.dir_fid, &form.path, &form.cf, &form.cn);
+    let new_name = form.new_name.trim().to_string();
+    let fname = form.fname.clone();
+    let res: Result<Value, String> = if new_name.is_empty() {
+        Err("新名称不能为空".to_string())
+    } else if new_name == fname.trim() {
+        Ok(json!({"renamed": true}))
+    } else {
+        let f = yunx_core::ShareFile {
+            fid: form.fid,
+            fname: fname.clone(),
+            isdir: form.isdir == "1",
+            fid_token: form.fid_token,
+            ..Default::default()
+        };
+        let core = state.runtime.core.clone();
+        let p = form.platform.clone();
+        let nn = new_name.clone();
+        match tokio::task::spawn_blocking(move || core.cloud_rename(&p, &f, &nn)).await {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(e) => Err(e.to_string()),
+        }
+    };
+    let ctx = build_drive_ctx(&state, &form.platform, &dir_fid, crumbs).await;
+    match res {
+        Ok(v) if json_ok(&v) => render_html_toast(
+            &state,
+            "partials/drive_files.html",
+            &ctx,
+            &format!("已重命名为 {new_name}"),
+            "success",
+        ),
+        Ok(v) => render_html_toast(&state, "partials/drive_files.html", &ctx, &json_error(&v), "error"),
+        Err(e) => render_html_toast(&state, "partials/drive_files.html", &ctx, &e, "error"),
+    }
+}
+
+#[derive(Deserialize)]
+struct DriveShareForm {
+    platform: String,
+    #[serde(default)]
+    fid: String,
+    #[serde(default)]
+    fname: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    passcode: String,
+    #[serde(default)]
+    expired_type: i32,
+}
+
+/// 创建分享（对齐核心 cloud_share：platform/fids/title/passcode/expiredType）。
+/// 回包为分享结果卡（drive_files.html 的 share_view 分支），落入弹窗内的结果区；
+/// 错误路径同样 200 + 卡片内 error 文案。
+async fn api_drive_share(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<DriveShareForm>,
+) -> Response {
+    let mut ctx = TeraCtx::new();
+    ctx.insert("share_view", &true);
+    let fid = form.fid.trim().to_string();
+    let fname = form.fname.clone();
+    if fid.is_empty() {
+        ctx.insert("share_error", "缺少文件 ID，无法创建分享");
+        return render_html(&state, "partials/drive_files.html", &ctx);
+    }
+    // 有效期：UI 中性码（1=永久 2=1天 3=7天 4=30天），非法值兜底为永久
+    let expired = if (1..=4).contains(&form.expired_type) {
+        form.expired_type
+    } else {
+        1
+    };
+    let title = if form.title.trim().is_empty() {
+        fname
+    } else {
+        form.title.trim().to_string()
+    };
+    let passcode = form.passcode.trim().to_string();
+    let core = state.runtime.core.clone();
+    let platform = form.platform.clone();
+    let fids = vec![fid];
+    let t = title.clone();
+    let pc = passcode.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        core.cloud_share(&platform, &fids, &t, &pc, Some(expired))
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) if json_ok(&v) => {
+            let url = v
+                .get("shareUrl")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let copy_all = if passcode.is_empty() {
+                url.clone()
+            } else {
+                format!("{url}\n提取码：{passcode}")
+            };
+            ctx.insert("share_error", &Option::<String>::None);
+            ctx.insert("share_url", &url);
+            ctx.insert("share_title", &title);
+            ctx.insert("share_passcode", &passcode);
+            ctx.insert("share_copy_all", &copy_all);
+            render_html_toast(&state, "partials/drive_files.html", &ctx, "分享链接已生成", "success")
+        }
+        Ok(Ok(v)) => {
+            ctx.insert("share_error", &json_error(&v));
+            render_html(&state, "partials/drive_files.html", &ctx)
+        }
+        Ok(Err(e)) => {
+            ctx.insert("share_error", &e.to_string());
+            render_html(&state, "partials/drive_files.html", &ctx)
+        }
+        Err(e) => {
+            ctx.insert("share_error", &e.to_string());
+            render_html(&state, "partials/drive_files.html", &ctx)
+        }
+    }
 }
 
 // ---- Video API ----
@@ -2374,6 +2658,9 @@ async fn api_settings_save(
         }
         let port: i32 = form.proxy_port.trim().parse().unwrap_or(0);
         let _ = yunx_host::set_proxy(&rt.core, &form.proxy_mode, &form.proxy_host, port);
+        // 工具路径（aria2/ffmpeg/浏览器）保存后立即失效外部探测缓存，
+        // 让下一次 host_status 读取反映新配置（不被 30s TTL 拖住）。
+        yunx_host::invalidate_host_status_cache();
         let _ = rt.normal_dl.apply_global_options();
     })
     .await;
@@ -2566,6 +2853,7 @@ mod tests {
         let mut ctx = make_base("downloads");
         ctx.insert("default_dir", "/downloads");
         ctx.insert("filter", "all");
+        ctx.insert("q", "");
         ctx.insert("active_count", &1usize);
         ctx.insert("done_count", &1usize);
         ctx.insert("count_all", &2usize);
@@ -2605,8 +2893,11 @@ mod tests {
         // W3：删除确认弹窗与批量输入区在页面模板中
         assert!(dhtml.contains("del-dl-dialog"), "删除确认弹窗应存在");
         assert!(dhtml.contains("yunxAskDelete"), "删除按钮应挂接确认逻辑");
+        assert!(dhtml.contains("yunxDlPollFast"), "智能轮询控制脚本应存在");
+        assert!(dhtml.contains("name=\"q\""), "任务名搜索框应存在");
         let phtml = must_render("partials/downloads_panel.html", &ctx);
         assert!(phtml.contains("yunxAskDelete"), "任务行删除按钮应挂接确认逻辑");
+        assert!(phtml.contains("data-active-count"), "面板根节点应携带 data-active-count 供前端轮询调速");
         assert!(!phtml.contains("重试失败"), "无失败任务时不应出现重试失败按钮");
 
         // 失败任务场景：重试失败按钮可见、计数徽标渲染
@@ -2636,6 +2927,15 @@ mod tests {
         assert!(fhtml.contains("重试失败"), "存在失败任务时应出现重试失败按钮");
         assert!(fhtml.contains("retry_failed"), "重试失败按钮应指向 retry_failed 动作");
         assert!(fhtml.contains("全部 1") || fhtml.contains("全部(1)"), "筛选标签应带真实计数");
+        assert!(fhtml.contains("复制错误"), "失败任务行应提供复制错误按钮");
+        assert!(fhtml.contains("yunxCopyErr"), "复制错误按钮应挂接安全复制函数");
+
+        // 带搜索词渲染：筛选链接与动作回包都应保留 q
+        ctx.insert("q", "bad");
+        let qhtml = must_render("partials/downloads_panel.html", &ctx);
+        assert!(qhtml.contains("q=bad"), "筛选标签链接应保留搜索词 q");
+        assert!(qhtml.contains("&quot;bad&quot;") || qhtml.contains("\"bad\""), "动作按钮 hx-vals 应携带 q");
+        ctx.insert("q", "");
 
         // drive.html
         let mut ctx = make_base("drive");
@@ -2668,12 +2968,44 @@ mod tests {
         let mut dctx = TeraCtx::new();
         dctx.insert("platform", "quark");
         dctx.insert("platform_name", "夸克网盘");
-        dctx.insert("dir_fid", "0");
+        dctx.insert("dir_fid", "d2");
         dctx.insert("quota_text", "10 GB / 100 GB");
+        let nav_crumbs: Vec<(String, String)> =
+            vec![("d1".into(), "影视".into()), ("d2".into(), "纪录片".into())];
+        dctx.insert("crumbs", &nav_crumbs);
+        dctx.insert("crumb_navs", &crumb_navs(&nav_crumbs));
+        dctx.insert("path_json", &crumbs_to_json(&nav_crumbs));
+        dctx.insert("parent_path", &crumbs_to_json(&nav_crumbs[..1]));
         dctx.insert("error", &Option::<String>::None);
         dctx.insert("files", &share_files_json(&sample_files));
         let dhtml = must_render("partials/drive_files.html", &dctx);
         assert!(dhtml.contains("tok123"));
+        assert!(dhtml.contains("根目录"), "面包屑应提供返回根目录入口");
+        assert!(dhtml.contains("影视"), "面包屑应渲染上级目录名");
+        assert!(dhtml.contains("纪录片"), "面包屑应渲染当前目录名");
+        assert!(dhtml.contains("yunxDriveRename"), "任务行应提供重命名按钮");
+        assert!(dhtml.contains("yunxDriveShare"), "任务行应提供分享按钮");
+        assert!(dhtml.contains("hx-confirm"), "云盘删除按钮应带二次确认");
+
+        // partials/drive_files.html 的 share_view 分支（POST /api/drive/share 的回包卡）
+        let mut sctx2 = TeraCtx::new();
+        sctx2.insert("share_view", &true);
+        sctx2.insert("share_error", &Option::<String>::None);
+        sctx2.insert("share_url", "https://pan.quark.cn/s/abc123");
+        sctx2.insert("share_title", "分享标题");
+        sctx2.insert("share_passcode", "x9k2");
+        sctx2.insert("share_copy_all", "https://pan.quark.cn/s/abc123\n提取码：x9k2");
+        let shhtml = must_render("partials/drive_files.html", &sctx2);
+        assert!(shhtml.contains("pan.quark.cn"), "分享结果卡应展示链接（斜杠被 Tera 转义为 &#x2F; 属预期）");
+        assert!(shhtml.contains("提取码"));
+        assert!(shhtml.contains("复制链接"));
+        assert!(shhtml.contains("一键复制"));
+        // share_view 错误分支
+        let mut sctx3 = TeraCtx::new();
+        sctx3.insert("share_view", &true);
+        sctx3.insert("share_error", "缺少文件 ID，无法创建分享");
+        let sherr = must_render("partials/drive_files.html", &sctx3);
+        assert!(sherr.contains("缺少文件 ID"));
 
         // video.html (+ partials/video_result.html)
         let vctx = make_base("video");
@@ -2929,5 +3261,49 @@ mod tests {
         assert_eq!(speed_limit_mb_text(1572864), "1.5");
         assert_eq!(speed_limit_mb_text(2097152), "2");
         assert_eq!(speed_limit_mb_text(104857), "0.1");
+    }
+
+    /// 网盘面包屑链路解析：path(JSON) 优先，cf/cn 重复键兜底，脏段过滤
+    #[test]
+    fn drive_crumbs_parse_prefers_json_path_and_filters_dirty_segments() {
+        let cf = vec!["d1".to_string(), "".to_string(), "d2".to_string()];
+        let cn = vec!["影视".to_string(), "脏段".to_string(), "纪录片".to_string()];
+        let crumbs = parse_drive_crumbs("", &cf, &cn);
+        assert_eq!(
+            crumbs,
+            vec![
+                ("d1".to_string(), "影视".to_string()),
+                ("d2".to_string(), "纪录片".to_string())
+            ]
+        );
+        // path JSON 优先（hx-vals 按钮通道）
+        let crumbs2 = parse_drive_crumbs(r#"[["d9","新目录"]]"#, &cf, &cn);
+        assert_eq!(crumbs2, vec![("d9".to_string(), "新目录".to_string())]);
+        // 非法 JSON 落回 cf/cn
+        let crumbs3 = parse_drive_crumbs("not-json", &cf, &cn);
+        assert_eq!(crumbs3.len(), 2);
+    }
+
+    /// 面包屑导航解析：链尾 fid 即当前目录；无链路时显式 dir_fid 兜底，缺省根 "0"
+    #[test]
+    fn resolve_drive_nav_tail_wins_then_explicit_fid_then_root() {
+        let cf = vec!["d1".to_string(), "d2".to_string()];
+        let cn = vec!["a".to_string(), "b".to_string()];
+        let (dir, crumbs) = resolve_drive_nav("whatever", "", &cf, &cn);
+        assert_eq!(dir, "d2");
+        assert_eq!(crumbs.len(), 2);
+        let (dir2, crumbs2) = resolve_drive_nav("d7", "", &[], &[]);
+        assert_eq!(dir2, "d7");
+        assert!(crumbs2.is_empty());
+        let (dir3, _) = resolve_drive_nav("  ", "", &[], &[]);
+        assert_eq!(dir3, "0");
+        // 逐级 crumb_navs：第 i 项 path 截断到第 i 层
+        let navs = crumb_navs(&crumbs);
+        assert_eq!(navs.len(), 2);
+        assert_eq!(navs[0]["path"].as_str().unwrap(), r#"[["d1","a"]]"#);
+        assert_eq!(
+            navs[1]["path"].as_str().unwrap(),
+            r#"[["d1","a"],["d2","b"]]"#
+        );
     }
 }

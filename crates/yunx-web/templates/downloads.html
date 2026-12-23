@@ -7,17 +7,27 @@
   <button type="button" class="btn btn-primary btn-sm"
           onclick="document.getElementById('add-dl-dialog').showModal()">+ 新建下载</button>
   <button type="button" class="btn btn-outline btn-sm"
-          hx-post="/api/downloads/action" hx-vals='{"action":"pause_all"}' hx-target="#downloads-panel">全部暂停</button>
+          hx-post="/api/downloads/action" hx-vals='{"action":"pause_all","filter":"{{ filter }}","q": {{ q | json_encode() }}}' hx-target="#downloads-panel">全部暂停</button>
   <button type="button" class="btn btn-outline btn-sm"
-          hx-post="/api/downloads/action" hx-vals='{"action":"resume_all"}' hx-target="#downloads-panel">全部开始</button>
+          hx-post="/api/downloads/action" hx-vals='{"action":"resume_all","filter":"{{ filter }}","q": {{ q | json_encode() }}}' hx-target="#downloads-panel">全部开始</button>
   <button type="button" class="btn btn-ghost btn-sm"
           onclick="document.getElementById('clear-done-dialog').showModal()">清理已完成</button>
 {% endblock %}
 
 {% block content %}
+<!-- 任务名搜索（GET /downloads?q=，服务端过滤；不放进轮询面板内，避免被自动刷新打断输入） -->
+<form method="get" action="/downloads" class="flex flex-wrap items-center gap-2 mb-3">
+  <input type="hidden" name="filter" value="{{ filter }}">
+  <input type="search" name="q" value="{{ q }}" class="input input-bordered input-sm w-64"
+         placeholder="搜索任务名（大小写不敏感）…">
+  <button type="submit" class="btn btn-outline btn-sm">搜索</button>
+  {% if q %}<a href="/downloads?filter={{ filter | urlencode }}" class="btn btn-ghost btn-sm">清除搜索</a>{% endif %}
+</form>
+
 <div id="downloads-panel"
-     hx-get="/api/downloads/partial?filter={{ filter }}"
-     hx-trigger="every 2s"
+     data-active-count="{{ active_count }}"
+     hx-get="/api/downloads/partial?filter={{ filter | urlencode }}&q={{ q | urlencode }}"
+     hx-trigger="every 2s [yunxDlPollFast()], every 6s [yunxDlPollSlow()]"
      hx-swap="innerHTML">
   {% include "partials/downloads_panel.html" %}
 </div>
@@ -33,6 +43,7 @@
           hx-target="#downloads-panel"
           hx-encoding="multipart/form-data"
           hx-on::after-request="if(event.detail.successful) document.getElementById('add-dl-dialog').close()">
+      <input type="hidden" name="q" value="{{ q }}">
       <label class="form-control">
         <span class="label-text text-sm mb-1">下载链接（每行一个，支持批量；与上传文件二选一）</span>
         <textarea name="source" rows="4" class="textarea textarea-bordered w-full mono text-sm"
@@ -82,11 +93,11 @@
     <div class="modal-action">
       <button type="button" class="btn btn-outline btn-sm" onclick="document.getElementById('clear-done-dialog').close()">取消</button>
       <button type="button" class="btn btn-outline btn-sm"
-              hx-post="/api/downloads/action" hx-vals='{"action":"clear_completed","delete_local":"0"}'
+              hx-post="/api/downloads/action" hx-vals='{"action":"clear_completed","delete_local":"0","filter":"{{ filter }}","q": {{ q | json_encode() }}}'
               hx-target="#downloads-panel"
               onclick="document.getElementById('clear-done-dialog').close()">仅移除记录</button>
       <button type="button" class="btn btn-error btn-sm"
-              hx-post="/api/downloads/action" hx-vals='{"action":"clear_completed","delete_local":"1"}'
+              hx-post="/api/downloads/action" hx-vals='{"action":"clear_completed","delete_local":"1","filter":"{{ filter }}","q": {{ q | json_encode() }}}'
               hx-target="#downloads-panel"
               onclick="document.getElementById('clear-done-dialog').close()">移除并删文件</button>
     </div>
@@ -124,6 +135,50 @@
 </dialog>
 
 <script>
+  // 智能轮询控制（配 hx-trigger="every 2s [yunxDlPollFast()], every 6s [yunxDlPollSlow()]"）：
+  // a) 标签页隐藏 / 任意 modal 打开 → 两个条件均为假，轮询暂停；visibilitychange 回前台立即刷一次；
+  // b) data-active-count（服务端面板根节点输出）> 0 → 2s；= 0 → 6s 退避；
+  // c) 条件函数内部全防御：异常时返回 true 降级为持续轮询，保证 htmx 触发器永不因脚本错误而停摆。
+  (function () {
+    function modalOpen() {
+      return !!document.querySelector('dialog[open]');
+    }
+    function activeCount() {
+      var panel = document.getElementById('downloads-panel');
+      if (!panel) return 0;
+      var el = panel.querySelector('[data-active-count]') || panel;
+      var v = parseInt(el.getAttribute('data-active-count'), 10);
+      return isNaN(v) ? 0 : v;
+    }
+    function canPoll() {
+      try {
+        return !document.hidden && !modalOpen();
+      } catch (e) {
+        return true;
+      }
+    }
+    window.yunxDlPollFast = function () {
+      try { return canPoll() && activeCount() > 0; } catch (e) { return true; }
+    };
+    window.yunxDlPollSlow = function () {
+      try { return canPoll() && activeCount() === 0; } catch (e) { return true; }
+    };
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) return;
+      var el = document.getElementById('downloads-panel');
+      if (el && window.htmx) {
+        var url = el.getAttribute('hx-get');
+        if (url) window.htmx.ajax('GET', url, '#downloads-panel');
+      }
+    });
+  })();
+
+  // 失败任务行「复制错误」：data 属性经 Tera 自动转义，dataset 读回已解码纯文本，
+  // 复制走全局 yunxCopy（textContent 安全，兼容非安全上下文的 HTTP 局域网）。
+  window.yunxCopyErr = function (btn) {
+    window.yunxCopy(btn.dataset.err || '', '错误信息');
+  };
+
   // 删除确认弹窗：任务行按钮携带 data-* 传参，两个确认按钮经 hx-vals js: 组装 POST /api/downloads/action
   (function () {
     var delBase = {};
@@ -132,7 +187,13 @@
       document.getElementById('del-dl-name').textContent = d.name || '（未命名）';
       document.getElementById('del-dl-path').textContent =
         d.path && d.path !== '' ? d.path : '（引擎未上报路径，删除文件操作将由引擎按任务记录处理）';
-      delBase = { action: 'remove', is_cloud: d.cloud || '0', id: d.id || '0', filter: d.filter || 'all' };
+      delBase = {
+        action: 'remove',
+        is_cloud: d.cloud || '0',
+        id: d.id || '0',
+        filter: d.filter || 'all',
+        q: d.q || ''
+      };
       document.getElementById('del-dl-dialog').showModal();
     };
     window.yunxDelVals = function (deleteLocal) {

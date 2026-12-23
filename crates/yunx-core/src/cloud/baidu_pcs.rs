@@ -415,10 +415,16 @@ pub(crate) async fn get_share_download_link(
         .map(|id| id.to_string())
         .unwrap_or_else(|| file.fid.clone());
 
-    let dlink = client
-        .get_download_url(&transferred_path, 0)
+    // ★ 取全部 CDN 镜像：首条为主链、其余去重后至多 6 条入 mirror_urls，
+    //   供下载引擎做多 CDN 分片轮询与慢节点自动切换
+    let all = client
+        .get_locate_download_url(&transferred_path)
         .await
         .map_err(|e| format!("获取百度 LocateSign 高速直链失败：{e:#}"))?;
+    let (dlink, mirror_urls) = pick_locate_urls(&all);
+    if dlink.is_empty() {
+        return Err("未返回可用的下载链接".into());
+    }
 
     // 保留临时转存至下载完成回调再由 cleanup_temp_dir 分块清理，
     // 防止大文件分片续传或链接刷新中途 404/403
@@ -428,6 +434,7 @@ pub(crate) async fn get_share_download_link(
         download_url: dlink,
         size: file.fsize,
         cleanup_dir_fid: Some(transferred_path),
+        mirror_urls,
         ..Default::default()
     })
 }
@@ -638,17 +645,46 @@ pub(crate) async fn cloud_quota(cookie: &str) -> crate::ApiResult<Option<QuotaIn
     Ok(get_quota_opt(&client).await)
 }
 
+/// 从 LocateSign 返回的多 CDN 直链中挑出主链与备用镜像：
+/// 过滤 `nb.cache` 坏节点 → 去重（保序）→ 首条为主链，其余至多 6 条入 `mirror_urls`；
+/// 若所有节点都是 `nb.cache`，兜底保留首条（与既有降级语义一致）。
+pub(crate) fn pick_locate_urls(all: &[String]) -> (String, Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    let mut good: Vec<&String> = Vec::new();
+    for u in all {
+        if u.starts_with("http://nb.cache") || u.starts_with("https://nb.cache") {
+            continue;
+        }
+        if seen.insert(u.as_str()) {
+            good.push(u);
+        }
+    }
+    if good.is_empty() {
+        // 全部是 nb.cache：兜底保留首条（去重后）
+        let fallback: Vec<&String> = all.iter().collect();
+        let first = fallback
+            .first()
+            .map(|s| (*s).clone())
+            .unwrap_or_default();
+        return (first, Vec::new());
+    }
+    let primary = good[0].clone();
+    let mirrors = good[1..].iter().take(6).map(|s| (*s).clone()).collect();
+    (primary, mirrors)
+}
+
 pub(crate) async fn cloud_download_link(
     file: &CloudFile,
     cookie: &str,
 ) -> crate::ApiResult<DownloadLink> {
     let client = client_for_cookie(cookie).await?;
     let path = resolve_file_path(file);
-    let dlink = if path.starts_with('/') {
-        client
-            .get_download_url(&path, 0)
+    let (dlink, mirror_urls) = if path.starts_with('/') {
+        let all = client
+            .get_locate_download_url(&path)
             .await
-            .map_err(|e| format!("获取百度 LocateSign 直链失败：{e:#}"))?
+            .map_err(|e| format!("获取百度 LocateSign 直链失败：{e:#}"))?;
+        pick_locate_urls(&all)
     } else {
         let fs_id: u64 = file
             .fid
@@ -659,23 +695,27 @@ pub(crate) async fn cloud_download_link(
             .get_locate_download_urls(&[fs_id])
             .await
             .map_err(|e| format!("获取百度 LocateSign 直链失败：{e:#}"))?;
-        let urls = resp
+        let urls: Vec<String> = resp
             .list
             .into_iter()
             .next()
             .map(|info| info.dlink)
-            .unwrap_or_default();
-        urls.into_iter()
-            .find(|u| !u.url.starts_with("http://nb.cache") && !u.url.starts_with("https://nb.cache"))
+            .unwrap_or_default()
+            .into_iter()
             .map(|u| u.url)
-            .ok_or("未返回可用的下载链接")?
+            .collect();
+        pick_locate_urls(&urls)
     };
+    if dlink.is_empty() {
+        return Err("未返回可用的下载链接".into());
+    }
 
     Ok(DownloadLink {
         fid: file.fid.clone(),
         filename: file.fname.clone(),
         download_url: dlink,
         size: file.fsize,
+        mirror_urls,
         ..Default::default()
     })
 }
@@ -742,6 +782,38 @@ mod tests {
         let (ua, cookie) = download_headers("BAIDUID=111; BDUSS=secret_val; STOKEN=222; PANPSC=333");
         assert!(ua.starts_with("netdisk;P2SP;3.0.0.8;"), "unexpected UA: {ua}");
         assert_eq!(cookie, "BDUSS=secret_val");
+    }
+
+    #[test]
+    fn pick_locate_urls_filters_dedups_and_caps() {
+        let all = vec![
+            "https://nb.cache.example/x".to_string(),       // nb.cache 过滤
+            "https://d.pcs.baidu.com/a".to_string(),        // 主链
+            "https://d.pcs.baidu.com/a".to_string(),        // 去重
+            "https://d1.pcs.baidu.com/b".to_string(),
+            "http://nb.cache/y".to_string(),                // 过滤
+            "https://d2.pcs.baidu.com/c".to_string(),
+        ];
+        let (primary, mirrors) = pick_locate_urls(&all);
+        assert_eq!(primary, "https://d.pcs.baidu.com/a");
+        assert_eq!(mirrors, vec!["https://d1.pcs.baidu.com/b", "https://d2.pcs.baidu.com/c"]);
+
+        // 上限 6 条镜像
+        let many: Vec<String> = (0..10).map(|i| format!("https://d{i}.pcs.baidu.com/u")).collect();
+        let (p, m) = pick_locate_urls(&many);
+        assert_eq!(p, "https://d0.pcs.baidu.com/u");
+        assert_eq!(m.len(), 6, "镜像最多 6 条");
+
+        // 全 nb.cache：兜底保留首条
+        let bad = vec!["http://nb.cache/1".to_string(), "http://nb.cache/2".to_string()];
+        let (p, m) = pick_locate_urls(&bad);
+        assert_eq!(p, "http://nb.cache/1");
+        assert!(m.is_empty());
+
+        // 空列表
+        let (p, m) = pick_locate_urls(&[]);
+        assert!(p.is_empty());
+        assert!(m.is_empty());
     }
 
     #[test]

@@ -1,3 +1,36 @@
+{% if share_view %}
+<!-- 创建分享结果卡（POST /api/drive/share 的回包，落入分享弹窗内的结果区） -->
+<div class="space-y-3">
+  {% if share_error %}
+  <div class="alert alert-error text-sm py-2 px-3">{{ share_error }}</div>
+  {% else %}
+  <div class="text-sm font-semibold">分享创建成功</div>
+  <div>
+    <div class="text-xs opacity-60 mb-1">分享链接{% if share_title %} · {{ share_title }}{% endif %}</div>
+    <code class="mono text-xs break-all block p-2 rounded-lg" style="background: oklch(var(--b2)/0.6);">{{ share_url }}</code>
+  </div>
+  {% if share_passcode %}
+  <div class="flex items-center gap-2">
+    <span class="text-xs opacity-60">提取码</span>
+    <code class="mono text-sm font-bold">{{ share_passcode }}</code>
+  </div>
+  {% endif %}
+  <div class="flex flex-wrap gap-2 justify-end">
+    <button type="button" class="btn btn-outline btn-xs"
+            data-copy="{{ share_url }}"
+            onclick="yunxCopy(this.dataset.copy, '分享链接')">复制链接</button>
+    {% if share_passcode %}
+    <button type="button" class="btn btn-ghost btn-xs"
+            data-copy="{{ share_passcode }}"
+            onclick="yunxCopy(this.dataset.copy, '提取码')">复制提取码</button>
+    {% endif %}
+    <button type="button" class="btn btn-primary btn-xs"
+            data-copy="{{ share_copy_all }}"
+            onclick="yunxCopy(this.dataset.copy, '分享信息')">一键复制（链接+提取码）</button>
+  </div>
+  {% endif %}
+</div>
+{% else %}
 <div class="yunx-card space-y-4">
   <div class="flex flex-wrap items-center justify-between gap-2">
     <div class="flex items-center gap-2">
@@ -7,15 +40,39 @@
     <div class="flex gap-2">
       <form class="flex gap-1.5" hx-post="/api/drive/mkdir" hx-target="#drive-panel">
         <input type="hidden" name="platform" value="{{ platform }}">
-        <input type="hidden" name="dir_fid" value="{{ dir_fid }}">
+        <input type="hidden" name="path" value='{{ path_json }}'>
         <input type="text" name="name" class="input input-bordered input-xs w-36" placeholder="新文件夹名" required>
         <button type="submit" class="btn btn-outline btn-xs">新建</button>
       </form>
       <button type="button" class="btn btn-ghost btn-xs"
-              hx-get="/api/drive/files?platform={{ platform }}&dir_fid={{ dir_fid }}"
+              hx-get="/api/drive/files?platform={{ platform | urlencode }}&path={{ path_json | urlencode }}"
               hx-target="#drive-panel">刷新</button>
     </div>
   </div>
+
+  <!-- 面包屑导航：返回根目录 + 逐级回退 + 返回上级（链路由表单/hx-vals 携带，服务端无会话状态） -->
+  {% if crumbs | length > 0 %}
+  <div class="flex flex-wrap items-center gap-1 text-xs">
+    <button type="button" class="btn btn-ghost btn-xs"
+            hx-get="/api/drive/files?platform={{ platform | urlencode }}"
+            hx-target="#drive-panel">🏠 根目录</button>
+    {% for c in crumb_navs %}
+    <span class="opacity-40">/</span>
+    {% if not loop.last %}
+    <button type="button" class="btn btn-ghost btn-xs max-w-48"
+            title="{{ c.name }}"
+            hx-post="/api/drive/files" hx-target="#drive-panel"
+            hx-vals='{"platform": {{ platform | json_encode() }}, "path": {{ c.path | json_encode() }}}'>{{ c.name }}</button>
+    {% else %}
+    <span class="opacity-80 font-medium max-w-48 truncate" title="{{ c.name }}">{{ c.name }}</span>
+    {% endif %}
+    {% endfor %}
+    <span class="opacity-40">·</span>
+    <button type="button" class="btn btn-outline btn-xs"
+            hx-get="/api/drive/files?platform={{ platform | urlencode }}{% if parent_path %}&path={{ parent_path | urlencode }}{% endif %}"
+            hx-target="#drive-panel">⬆ 上级</button>
+  </div>
+  {% endif %}
 
   {% if error %}
     <div class="alert alert-warning text-sm py-2 px-3">{{ error }}</div>
@@ -36,11 +93,16 @@
           <tr>
             <td class="max-w-md truncate">
               {% if f.isdir %}
-                <a href="#" class="link link-primary"
-                   hx-get="/api/drive/files?platform={{ platform }}&dir_fid={{ f.fid }}"
-                   hx-target="#drive-panel">📁 {{ f.fname }}</a>
+              {# 进入子目录 = 当前链路逐级拼装（重复键 cf/cn）+ 目标目录追加在链尾 #}
+              <form class="inline"
+                    hx-post="/api/drive/files" hx-target="#drive-panel">
+                <input type="hidden" name="platform" value="{{ platform }}">
+                {% for c in crumbs %}<input type="hidden" name="cf" value="{{ c.0 }}"><input type="hidden" name="cn" value="{{ c.1 }}">{% endfor %}
+                <input type="hidden" name="cf" value="{{ f.fid }}"><input type="hidden" name="cn" value="{{ f.fname }}">
+                <button type="submit" class="link link-primary">📁 {{ f.fname }}</button>
+              </form>
               {% else %}
-                <span>📄 {{ f.fname }}</span>
+              <span>📄 {{ f.fname }}</span>
               {% endif %}
             </td>
             <td class="text-right mono text-xs opacity-70">{% if f.isdir %}文件夹{% else %}{{ f.size_text }}{% endif %}</td>
@@ -52,9 +114,23 @@
                         hx-vals='{"platform": {{ platform | json_encode() }}, "fid": {{ f.fid | json_encode() }}, "fname": {{ f.fname | json_encode() }}, "fsize": "{{ f.fsize }}", "fid_token": {{ f.fidToken | json_encode() }}}'
                         hx-swap="none">下载</button>
                 {% endif %}
+                <button type="button" class="btn btn-ghost btn-xs"
+                        onclick="yunxDriveRename(this)"
+                        data-platform="{{ platform }}"
+                        data-fid="{{ f.fid }}"
+                        data-fname="{{ f.fname }}"
+                        data-isdir="{% if f.isdir %}1{% else %}0{% endif %}"
+                        data-fidtoken="{{ f.fidToken }}"
+                        data-path='{{ path_json }}'>重命名</button>
+                <button type="button" class="btn btn-ghost btn-xs"
+                        onclick="yunxDriveShare(this)"
+                        data-platform="{{ platform }}"
+                        data-fid="{{ f.fid }}"
+                        data-fname="{{ f.fname }}">分享</button>
                 <button type="button" class="btn btn-ghost btn-xs text-error"
                         hx-post="/api/drive/delete"
-                        hx-vals='{"platform": {{ platform | json_encode() }}, "dir_fid": {{ dir_fid | json_encode() }}, "fid": {{ f.fid | json_encode() }}, "fname": {{ f.fname | json_encode() }}, "isdir": "{% if f.isdir %}1{% else %}0{% endif %}"}'
+                        hx-confirm='确定删除「{{ f.fname }}」吗？云盘文件删除后可能无法恢复'
+                        hx-vals='{"platform": {{ platform | json_encode() }}, "dir_fid": {{ dir_fid | json_encode() }}, "fid": {{ f.fid | json_encode() }}, "fname": {{ f.fname | json_encode() }}, "isdir": "{% if f.isdir %}1{% else %}0{% endif %}", "path": {{ path_json | json_encode() }}}'
                         hx-target="#drive-panel">删除</button>
               </div>
             </td>
@@ -65,3 +141,4 @@
     </div>
   {% endif %}
 </div>
+{% endif %}

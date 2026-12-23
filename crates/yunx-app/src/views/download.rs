@@ -557,6 +557,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                             }
 
                             // #9：次要动作下沉到独立行，不挤压文件名（调试仅在调试模式或失败时显示）
+                            // 轨道C：已完成任务次要行补「复制路径」（云盘与普通任务统一，ui.copy_text + Toast）
                             if rc.is_cloud {
                                 let show_debug = app.settings.download_debug || rc.status_group == 4;
                                 if show_debug || rc.status_group == 3 {
@@ -575,8 +576,33 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                                         {
                                             app.redownload_cloud_task(rc.id);
                                         }
+                                        if rc.status_group == 3
+                                            && !rc.save_path.is_empty()
+                                            && ui
+                                                .button("复制路径")
+                                                .ghost()
+                                                .small()
+                                                .icon(IconName::Copy)
+                                                .clicked()
+                                        {
+                                            ui.copy_text(&rc.save_path);
+                                            app.push_toast("路径已复制", ToastKind::Success);
+                                        }
                                     });
                                 }
+                            } else if rc.status_group == 3 && !rc.save_path.is_empty() {
+                                ui.row().w_fill().gap(4).children(|ui| {
+                                    if ui
+                                        .button("复制路径")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Copy)
+                                        .clicked()
+                                    {
+                                        ui.copy_text(&rc.save_path);
+                                        app.push_toast("路径已复制", ToastKind::Success);
+                                    }
+                                });
                             }
                         });
                     });

@@ -234,6 +234,20 @@ impl Db {
         Ok(())
     }
 
+    /// 磁力/种子元数据 gid 接力到 followedBy 派生的新 gid：切换 gid 的同时清空元数据阶段
+    /// 落盘的临时进度/路径/名称/错误（如 4KB 元数据文件），并保持任务 ACTIVE，
+    /// 等下一轮轮询用新 gid 的真实文件名与进度覆盖。Db 无内存 Task 缓存（每次查询直读表），无需额外刷新。
+    pub fn update_gid(&self, id: i64, new_gid: &str) -> Result<(), String> {
+        let now = now_unix();
+        let conn = self.conn.lock().map_err(|_| "DB 锁损坏".to_string())?;
+        conn.execute(
+            "UPDATE normal_task SET gid=?1, status=?2, downloaded=0, size=0, progress=0, speed=0, save_path='', name='', err='', updated_at=?3 WHERE id=?4",
+            params![new_gid, STATUS_ACTIVE, now, id],
+        )
+        .map_err(|e| format!("更新 gid 失败: {e}"))?;
+        Ok(())
+    }
+
     pub fn delete_task(&self, id: i64) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| "DB 锁损坏".to_string())?;
         conn.execute("DELETE FROM normal_task WHERE id=?1", params![id])
@@ -319,6 +333,45 @@ mod tests {
         let mut gids: Vec<&str> = got.iter().map(|t| t.gid.as_str()).collect();
         gids.sort_unstable();
         assert_eq!(gids, vec!["g1", "g2", "g3"]);
+    }
+
+    #[test]
+    fn update_gid_resets_metadata_stage_progress_and_keeps_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        let mut t = Task {
+            engine: ENGINE_ARIA2.into(),
+            gid: "meta-gid".into(),
+            url: "magnet:?xt=urn:btih:abc".into(),
+            name: "meta.torrent".into(),
+            save_dir: "/tmp".into(),
+            status: STATUS_ACTIVE.into(),
+            ..Default::default()
+        };
+        db.insert_task(&mut t).unwrap();
+        // 模拟元数据 active 阶段已落盘的临时进度（4KB 元数据文件路径与名称）
+        db.update_progress(t.id, 4096, 4096, 0, STATUS_ACTIVE, "/tmp/meta.torrent", Some("meta.torrent"))
+            .unwrap();
+        let before = db.get_task(t.id).unwrap().unwrap();
+        assert_eq!(before.name, "meta.torrent");
+
+        db.update_gid(t.id, "real-gid").unwrap();
+        let got = db.get_task(t.id).unwrap().unwrap();
+        assert_eq!(got.gid, "real-gid", "gid 应切换为 followedBy 新 gid");
+        assert_eq!(got.status, STATUS_ACTIVE, "接力不应把任务标成完成/终态");
+        assert_eq!(got.downloaded, 0, "元数据临时进度应清零");
+        assert_eq!(got.size, 0);
+        assert_eq!(got.progress, 0);
+        assert_eq!(got.speed, 0);
+        assert_eq!(got.save_path, "", "元数据临时路径应清空");
+        assert_eq!(got.name, "", "元数据临时名称应清空，等新 gid 真实名覆盖");
+        assert_eq!(got.err, "");
+        // 接力后任务仍应被轮询线程纳入活动集合
+        assert!(db
+            .list_active_aria2_tasks()
+            .unwrap()
+            .iter()
+            .any(|x| x.gid == "real-gid"));
     }
 
     #[test]

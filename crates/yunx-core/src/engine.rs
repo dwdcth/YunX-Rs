@@ -563,13 +563,18 @@ async fn dispatch(cmd: &str, req: &Value) -> CmdResult {
                     "headers": headers_to_json(&headers),
                 }))
             } else {
-                // C1/C2 多源：两个开关同时开且平台受支持时，其他账号各自重新取
-                // 一条直链作为备选源；游客链路不建
-                let alt_sources = if guest {
-                    Vec::new()
-                } else {
-                    cloud::build_alt_sources(platform, &session, &file, &effective_cred).await
-                };
+                // 备选源 = 同账号多 CDN 镜像（BaiduPCS locate 返回，配同份请求头做
+                // 分片轮询与慢节点自动切换）+ C1/C2 多账号源（两个开关同时开且平台
+                // 受支持时其他账号各自重新取链；游客链路不建）
+                let mut alt_sources: Vec<(String, HashMap<String, String>)> = link
+                    .mirror_urls
+                    .iter()
+                    .cloned()
+                    .map(|u| (u, headers.clone()))
+                    .collect();
+                if !guest {
+                    alt_sources.extend(cloud::build_alt_sources(platform, &session, &file, &effective_cred).await);
+                }
                 // 下载完成（或失败落定）后清理转存临时目录（对齐桌面 onComplete）
                 let cleanup = link
                     .cleanup_dir_fid
@@ -749,12 +754,20 @@ async fn dispatch(cmd: &str, req: &Value) -> CmdResult {
             let cred = cloud::credential_for(platform).await;
             let final_url = cloud::fastest_url(platform, &link.download_url, &cred).await;
             let headers = cloud::download_headers(platform, &cred, &link);
+            // 百度等多 CDN 镜像：配同份请求头进备选源（分片轮询 + 慢节点切换）
+            let alt_sources: Vec<(String, HashMap<String, String>)> = link
+                .mirror_urls
+                .iter()
+                .cloned()
+                .map(|u| (u, headers.clone()))
+                .collect();
             let task_id = crate::download::enqueue(crate::download::EnqueueArgs {
                 url: final_url,
                 file_name: link.filename.clone(),
                 headers,
                 size: link.size,
                 platform: platform.id().to_string(),
+                alt_sources,
                 save_dir: req_str(req, "saveDir"),
                 ..Default::default()
             })

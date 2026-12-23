@@ -213,6 +213,9 @@ pub struct YunxApp {
     pub host_status: serde_json::Value,
     pub bridge_port: u16,
     pub accounts: Vec<AccountEntry>,
+    /// 轨道C：百度 Cookie 凭证健康度（BDUSS 存在, STOKEN 存在）——只读存在性布尔缓存，
+    /// 绝不保存/输出 Cookie 原文；None = 尚未探测（或核心未初始化/未登录）。
+    pub baidu_cred_health: Option<(bool, bool)>,
     pub quotas: HashMap<String, Option<CloudQuota>>,
     pub video_accounts: Vec<VideoAccount>,
     pub plugins_list: Vec<Plugin>,
@@ -412,6 +415,7 @@ impl YunxApp {
             host_status: serde_json::json!({}),
             bridge_port: 0,
             accounts: Vec::new(),
+            baidu_cred_health: None,
             quotas: HashMap::new(),
             video_accounts: Vec::new(),
             plugins_list: Vec::new(),
@@ -972,7 +976,11 @@ impl YunxApp {
                 // #10：收藏数据版本递增，视图过滤缓存失效
                 self.bookmarks_version += 1;
             }
-            AppMsg::AccountsLoaded(a) => self.accounts = a,
+            AppMsg::AccountsLoaded(a) => {
+                self.accounts = a;
+                // 账号列表变更（重新登录/切换主账号/移除账号）时重置百度凭证健康度缓存
+                self.baidu_cred_health = None;
+            }
             AppMsg::QuotasLoaded(q) => self.quotas = q,
             AppMsg::CloudListLoaded {
                 platform,
@@ -1263,6 +1271,23 @@ impl YunxApp {
         }
     }
 
+    /// 轨道C：只读探测百度主账号 Cookie 字段完备性——仅输出 (BDUSS 存在, STOKEN 存在) 布尔，
+    /// Cookie 原文读完即弃，绝不进入 UI/日志。仅在核心已初始化时读库（离屏 demo 不触库）。
+    pub fn refresh_baidu_cred_health(&mut self) {
+        if self.core.is_none() {
+            return;
+        }
+        self.baidu_cred_health = yunx_core::db::global()
+            .baidu_accounts()
+            .ok()
+            .and_then(|list| {
+                list.iter()
+                    .find(|a| a.is_primary)
+                    .or_else(|| list.first())
+                    .map(|a| (a.cookie.contains("BDUSS="), a.cookie.contains("STOKEN=")))
+            });
+    }
+
     pub fn load_quotas(&self) {
         if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
             b.spawn(move |b| {
@@ -1528,6 +1553,8 @@ impl YunxApp {
             };
         }
         self.save_kv("settings.browserPath", trimmed);
+        // 路径保存后立即失效 host_status 外部探测缓存，下一次读取反映新配置（不被 30s TTL 拖住）
+        yunx_host::invalidate_host_status_cache();
         self.load_host_status();
     }
 
@@ -1601,6 +1628,8 @@ impl YunxApp {
         if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
             b.spawn(move |b| match yunx_host::set_ffmpeg(&c, &p) {
                 Ok(_) => {
+                    // 保存后失效探测缓存，host_status 立即反映新路径
+                    yunx_host::invalidate_host_status_cache();
                     let v = yunx_host::host_status(&c);
                     b.send(AppMsg::HostStatusLoaded(v));
                     b.send(AppMsg::Toast {

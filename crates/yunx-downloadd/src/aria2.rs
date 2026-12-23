@@ -26,6 +26,9 @@ const STATUS_KEYS: &[&str] = &[
     "errorCode",
     "errorMessage",
     "files",
+    // ★ 磁力/种子元数据下载完成后，aria2 在 followedBy 里给出派生新 gid（真实文件下载），
+    //   缺它会把元数据完成误判成任务完成
+    "followedBy",
 ];
 
 pub type KvGetFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -62,6 +65,9 @@ pub struct Aria2Status {
     pub error_message: String,
     #[serde(default, rename = "infoHash")]
     pub info_hash: String,
+    /// 元数据（磁力/.torrent/.metalink 被 follow）完成后派生的新 gid 列表；其余字段是 String，此字段是数组
+    #[serde(default, rename = "followedBy")]
+    pub followed_by: Vec<String>,
     #[serde(default)]
     pub files: Vec<Aria2FileEntry>,
 }
@@ -619,6 +625,14 @@ fn apply_aria2_status(db: &Db, t: &Task, st: &Aria2Status) {
         "removed" => STATUS_PAUSED,
         _ => return,
     };
+    // ★ 磁力/种子接力：aria2 下载完磁力元数据（或被 follow 的 .torrent/.metalink）后会派生新 gid
+    //   （followedBy）承载真实文件下载——这一轮 complete 只代表元数据就绪，不代表任务完成。
+    //   切换 gid、清空元数据阶段的临时进度/路径/名称并保持 ACTIVE（在 update_gid 内完成），
+    //   下一轮轮询用新 gid 的真实文件名与进度覆盖；本轮不落进度。
+    if status == STATUS_DONE && !st.followed_by.is_empty() {
+        let _ = db.update_gid(t.id, &st.followed_by[0]);
+        return;
+    }
     let size: i64 = st.total_length.parse().unwrap_or(t.size);
     let done: i64 = st.completed_length.parse().unwrap_or(t.downloaded);
     let speed: i64 = st.download_speed.parse().unwrap_or(0);
@@ -724,6 +738,7 @@ fn pick_free_port(lo: u16, hi: u16) -> Result<u16, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ENGINE_ARIA2;
     use std::sync::atomic::AtomicUsize;
 
     #[test]
@@ -843,6 +858,105 @@ mod tests {
         assert!(found3);
         assert_eq!(bin3, bin_b.to_string_lossy());
         assert_eq!(probe_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn followed_by_field_parses_from_real_rpc_shape() {
+        // ★ aria2 真实响应：followedBy 是字符串数组；普通完成时字段缺省 → 空数组
+        let st: Aria2Status = serde_json::from_value(json!({
+            "gid": "g1", "status": "complete",
+            "totalLength": "4096", "completedLength": "4096",
+            "followedBy": ["g2", "g3"],
+        }))
+        .unwrap();
+        assert_eq!(st.followed_by, vec!["g2".to_string(), "g3".to_string()]);
+        assert!(serde_json::from_value::<Aria2Status>(json!({"gid": "g", "status": "complete"}))
+            .unwrap()
+            .followed_by
+            .is_empty());
+    }
+
+    #[test]
+    fn apply_status_magnet_metadata_complete_hands_off_to_followed_gid() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        let mut t = Task {
+            engine: ENGINE_ARIA2.into(),
+            gid: "meta-gid".into(),
+            url: "magnet:?xt=urn:btih:abc".into(),
+            save_dir: "/tmp".into(),
+            status: STATUS_PENDING.into(),
+            ..Default::default()
+        };
+        db.insert_task(&mut t).unwrap();
+        // 模拟元数据 active 阶段先落过一轮临时进度（4KB 元数据文件）
+        db.update_progress(t.id, 4096, 4096, 0, STATUS_ACTIVE, "/tmp/meta.torrent", Some("meta.torrent"))
+            .unwrap();
+        let cur = db.get_task(t.id).unwrap().unwrap();
+
+        // complete + followedBy → 接力：切 gid、保持 ACTIVE、不落本轮进度
+        let st = Aria2Status {
+            gid: "meta-gid".into(),
+            status: "complete".into(),
+            total_length: "4096".into(),
+            completed_length: "4096".into(),
+            files: vec![Aria2FileEntry {
+                path: "/tmp/meta.torrent".into(),
+                length: "4096".into(),
+                completed_length: "4096".into(),
+            }],
+            followed_by: vec!["real-gid".into()],
+            ..Default::default()
+        };
+        apply_aria2_status(&db, &cur, &st);
+
+        let after = db.get_task(t.id).unwrap().unwrap();
+        assert_eq!(after.gid, "real-gid", "gid 应切换到 followedBy 派生的真实下载");
+        assert_eq!(after.status, STATUS_ACTIVE, "元数据完成不应把任务标为完成");
+        assert_ne!(after.status, STATUS_DONE);
+        assert_eq!(after.progress, 0, "本轮不应落下 4KB=100% 的元数据进度");
+        assert_eq!(after.save_path, "", "元数据临时路径应清空");
+        assert!(db
+            .list_active_aria2_tasks()
+            .unwrap()
+            .iter()
+            .any(|x| x.gid == "real-gid"));
+    }
+
+    #[test]
+    fn apply_status_plain_complete_still_marks_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        let mut t = Task {
+            engine: ENGINE_ARIA2.into(),
+            gid: "g9".into(),
+            url: "https://example.com/a.zip".into(),
+            save_dir: "/tmp".into(),
+            status: STATUS_ACTIVE.into(),
+            ..Default::default()
+        };
+        db.insert_task(&mut t).unwrap();
+        let cur = db.get_task(t.id).unwrap().unwrap();
+
+        // 普通 HTTP 完成没有 followedBy → 照旧标 DONE、进度 100%
+        let st = Aria2Status {
+            gid: "g9".into(),
+            status: "complete".into(),
+            total_length: "1024".into(),
+            completed_length: "1024".into(),
+            files: vec![Aria2FileEntry {
+                path: "/tmp/a.zip".into(),
+                length: "1024".into(),
+                completed_length: "1024".into(),
+            }],
+            ..Default::default()
+        };
+        apply_aria2_status(&db, &cur, &st);
+
+        let after = db.get_task(t.id).unwrap().unwrap();
+        assert_eq!(after.status, STATUS_DONE);
+        assert_eq!(after.progress, 100);
+        assert_eq!(after.gid, "g9", "无 followedBy 时 gid 不应变化");
     }
 
     #[test]

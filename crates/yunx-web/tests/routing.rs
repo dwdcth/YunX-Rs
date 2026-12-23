@@ -6,7 +6,10 @@
 //! - 密码模式：`/api/*` 未登录 401、`/api/health` 仍 200；
 //! - `POST /api/settings/save` 修改 ignoreSslCert 落库并即时生效；
 //! - `POST /api/settings/save` 的 speed_limit（MB/s）按字节落库 downloadSpeedLimit；
-//! - `POST /api/downloads/add` 多行批量提交落 N 条任务 + 删除确认/重试失败动作 200。
+//! - `POST /api/downloads/add` 多行批量提交落 N 条任务 + 删除确认/重试失败动作 200；
+//! - 下载面板搜索参数 q：任务名大小写不敏感过滤 + data-active-count 轮询调速属性 + 动作回包保留 q；
+//! - 网盘闭环路由：面包屑链路（cf/cn 逐级拼装）、重命名空名 200 错误文案、
+//!   分享缺 fid 200 错误文案、删除/新建目录路由存在性与参数校验。
 //!
 //! 隔离：数据根指到 `/tmp/yunx-web-it-<pid>`，绝不触碰真实用户目录。
 
@@ -379,6 +382,155 @@ async fn settings_save_persists_baidu_engine() {
         yunx_core::kv::named("settings").get("baidu_engine").as_deref(),
         Some("baidupcs")
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn downloads_search_q_filters_rows_and_keeps_q_in_actions() {
+    let (base, server) = spawn_server(true, None).await;
+    // 落两个任务：it-a.iso 与 it-b.zip（FTP 引擎离线也可落任务记录）
+    let boundary = "yunx-it-boundary";
+    let body = multipart_body(
+        boundary,
+        &[
+            ("source", "ftp://127.0.0.1:1/it-a.iso\nftp://127.0.0.1:1/it-b.zip"),
+            ("save_dir", ""),
+            ("if_exists", "rename"),
+            ("q", ""),
+        ],
+    );
+    let (status, resp) = raw_request(
+        &base,
+        "POST",
+        "/api/downloads/add",
+        Some(&body),
+        Some(&format!("multipart/form-data; boundary={boundary}")),
+    )
+    .await;
+    assert_eq!(status, 200, "批量提交应返回 200：{resp}");
+
+    // q 只中一个：it-a 命中 it-a.iso、不命中 it-b.zip
+    let (status, panel) = raw_request(&base, "GET", "/api/downloads/partial?filter=all&q=it-a", None, None).await;
+    assert_eq!(status, 200, "带 q 的面板请求应 200");
+    assert!(panel.contains("it-a.iso"), "q=it-a 应命中 it-a.iso");
+    assert!(!panel.contains("it-b.zip"), "q=it-a 不应命中 it-b.zip");
+    assert!(panel.contains("data-active-count=\""), "面板根节点应输出 data-active-count 供前端轮询调速");
+
+    // 大小写不敏感：q=IT-B 命中 it-b.zip
+    let (status, panel2) = raw_request(&base, "GET", "/api/downloads/partial?filter=all&q=IT-B", None, None).await;
+    assert_eq!(status, 200);
+    assert!(panel2.contains("it-b.zip"), "q=IT-B 应大小写不敏感命中 it-b.zip");
+    assert!(!panel2.contains("it-a.iso"), "q=IT-B 不应命中 it-a.iso");
+
+    // 无命中：空态文案区分「搜索无结果」与「筛选为空」
+    let (status, panel3) = raw_request(&base, "GET", "/api/downloads/partial?filter=all&q=no-such-task", None, None).await;
+    assert_eq!(status, 200);
+    assert!(panel3.contains("没有匹配"), "无命中时应展示搜索空态文案");
+
+    // 动作回包保留 q：重试失败动作带 q，回包面板的筛选链接仍带同一搜索词
+    let (status, resp) = raw_request(
+        &base,
+        "POST",
+        "/api/downloads/action",
+        Some("action=retry_failed&filter=all&q=it-a"),
+        Some("application/x-www-form-urlencoded"),
+    )
+    .await;
+    assert_eq!(status, 200, "带 q 的动作请求应 200：{resp}");
+    assert!(resp.contains("q=it-a"), "动作回包应保留搜索词 q=it-a");
+
+    // 页面路由也接受 q（搜索框 GET /downloads?q=…）
+    let (status, page) = raw_request(&base, "GET", "/downloads?filter=all&q=it-a", None, None).await;
+    assert_eq!(status, 200);
+    assert!(page.contains("name=\"q\""), "下载页应包含搜索输入框");
+    assert!(page.contains("value=\"it-a\""), "搜索框应回显当前搜索词");
+    server.abort();
+}
+
+#[tokio::test]
+async fn drive_routes_breadcrumb_rename_share_error_paths() {
+    let (base, server) = spawn_server(true, None).await;
+
+    // ① 根列表路由存在（未登录平台渲染错误 alert，但 200 + 结构完整）
+    let (status, resp) = raw_request(&base, "GET", "/api/drive/files?platform=quark&dir_fid=0", None, None).await;
+    assert_eq!(status, 200, "网盘根列表应 200（未登录走错误分支）：{resp}");
+    assert!(resp.contains("夸克网盘"), "面板应渲染平台名徽章");
+
+    // ② 面包屑链路：POST 逐级 cf/cn 拼装 → 200 且面包屑渲染两级目录名
+    let (status, resp) = raw_request(
+        &base,
+        "POST",
+        "/api/drive/files",
+        Some("platform=quark&cf=d1&cn=Movies&cf=d2&cn=Docs"),
+        Some("application/x-www-form-urlencoded"),
+    )
+    .await;
+    assert_eq!(status, 200, "带面包屑链路的目录浏览应 200：{resp}");
+    assert!(resp.contains("根目录"), "面包屑应提供返回根目录入口");
+    assert!(resp.contains("Movies"), "面包屑应渲染上级目录名 Movies");
+    assert!(resp.contains("Docs"), "面包屑应渲染当前目录名 Docs");
+    assert!(resp.contains("上级"), "面包屑应提供返回上级按钮");
+    // 链尾 d2 即当前目录：逐级 fid 应随 hx-vals 面包屑链接回传（未登录时列表区为错误分支，
+    // 隐藏域链路仅在文件夹行渲染，此处断言 fid 出现在面包屑 path JSON 中）
+    assert!(resp.contains("d1") && resp.contains("d2"), "导航链路 fid 应随面包屑数据回传");
+
+    // ③ 重命名：空新名 → 200 + error toast（对齐现有 api 的 200 带错误文案风格）
+    let (status, resp) = raw_request(
+        &base,
+        "POST",
+        "/api/drive/rename",
+        Some("platform=quark&fid=f1&fname=old.mp4&isdir=0&new_name="),
+        Some("application/x-www-form-urlencoded"),
+    )
+    .await;
+    assert_eq!(status, 200, "重命名空名应 200 走错误文案而非 5xx：{resp}");
+    let toast = header_value_of(&resp, "x-yunx-toast").expect("重命名失败应携带 toast 头");
+    assert!(toast.contains("%22error%22"), "toast 应为 error 级别：{toast}");
+
+    // ④ 重命名参数校验：缺 platform（必填字段）→ Form 反序列化拒绝 4xx
+    let (status, _) = raw_request(
+        &base,
+        "POST",
+        "/api/drive/rename",
+        Some("fid=f1&fname=a&new_name=b"),
+        Some("application/x-www-form-urlencoded"),
+    )
+    .await;
+    assert!((400..=422).contains(&status), "缺必填字段应 4xx，实际 {status}");
+
+    // ⑤ 创建分享：缺 fid → 200 + 卡片内错误文案
+    let (status, resp) = raw_request(
+        &base,
+        "POST",
+        "/api/drive/share",
+        Some("platform=quark&fname=movie.mkv&title=&passcode=&expired_type=1"),
+        Some("application/x-www-form-urlencoded"),
+    )
+    .await;
+    assert_eq!(status, 200, "分享缺 fid 应 200 带错误文案：{resp}");
+    assert!(resp.contains("缺少文件 ID"), "分享错误卡片应渲染错误文案");
+
+    // ⑥ 删除路由存在：未登录平台删除失败但回包仍为 200 面板重渲染
+    let (status, resp) = raw_request(
+        &base,
+        "POST",
+        "/api/drive/delete",
+        Some("platform=quark&dir_fid=0&fid=f9&fname=gone.mp4&isdir=0"),
+        Some("application/x-www-form-urlencoded"),
+    )
+    .await;
+    assert_eq!(status, 200, "删除路由应存在且容错 200：{resp}");
+
+    // ⑦ 新建目录参数校验：缺 name（必填字段）→ 4xx
+    let (status, _) = raw_request(
+        &base,
+        "POST",
+        "/api/drive/mkdir",
+        Some("platform=quark"),
+        Some("application/x-www-form-urlencoded"),
+    )
+    .await;
+    assert!((400..=422).contains(&status), "mkdir 缺必填字段应 4xx，实际 {status}");
     server.abort();
 }
 

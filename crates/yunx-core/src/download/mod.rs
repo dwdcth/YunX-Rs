@@ -3098,13 +3098,21 @@ async fn finish_download(
     let expected = expected_digests.clone();
     let stats_engine = engine().clone();
     let dest_path = dest.clone();
+    // 预分配长度用分片实际字节数（sum of files），非远端声明 total
+    let actual_bytes_for_alloc: u64 = files.iter().map(|f| f.metadata().map(|m| m.len()).unwrap_or(0)).sum();
     let merge_result = tokio::task::spawn_blocking(move || {
         let mut written: i64 = 0;
         let mut full_digest = if full_sha_enabled { Some(Sha256::new()) } else { None };
-        let mut out = std::io::BufWriter::with_capacity(
-            MERGE_BUFFER_SIZE,
-            std::fs::File::create(&dest_path).map_err(|e| e.to_string())?,
-        );
+        let file = std::fs::File::create(&dest_path).map_err(|e| e.to_string())?;
+        // ★ 预分配磁盘空间：大文件顺序写满前先 set_len，减少碎片与扩容重分配
+        //   （失败静默忽略——不影响正确性，只是退化为普通创建）。
+        //   合并全程顺序写满 merge_total 字节，最终长度与预分配一致、无空洞。
+        if actual_bytes_for_alloc > 0 {
+            // ★ 按实际分片总字节数预分配：与即将顺序写入的精确长度一致，
+            //   绝无尾零/空洞（远端声明 total 与分片实际和可能不等）
+            let _ = file.set_len(actual_bytes_for_alloc);
+        }
+        let mut out = std::io::BufWriter::with_capacity(MERGE_BUFFER_SIZE, file);
         let mut buffer = vec![0u8; MERGE_BUFFER_SIZE];
         let mut last_percent = -1i32;
         for part in &files {

@@ -789,6 +789,13 @@ async fn enqueue_share_file(
     link.download_url = final_url;
     let headers = download_headers(platform, &effective_cred, &link);
     let file_name = format!("{prefix}{}", link.filename);
+    // 多 CDN 镜像（如百度 LocateSign 多节点）：同份请求头进备选源，批量下载同样拼速
+    let mirror_sources: Vec<(String, HashMap<String, String>)> = link
+        .mirror_urls
+        .iter()
+        .cloned()
+        .map(|u| (u, headers.clone()))
+        .collect();
     // 临时转存目录的清理挂在下载完成回调上（入队即删会把正在下载的文件删掉）
     let cleanup = link
         .cleanup_dir_fid
@@ -811,6 +818,7 @@ async fn enqueue_share_file(
         headers,
         size: link.size,
         platform: platform.id().to_string(),
+        alt_sources: mirror_sources,
         save_dir: save_dir.to_string(),
         on_complete: cleanup,
         ..Default::default()

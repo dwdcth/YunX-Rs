@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}我的网盘 · 云析 YunX{% endblock %}
 {% block page_title %}我的网盘{% endblock %}
-{% block page_subtitle %}统一浏览与管理 10 大网盘文件，支持远程新建目录、重命名、删除与拉取下载{% endblock %}
+{% block page_subtitle %}统一浏览与管理 10 大网盘文件，支持目录导航、新建目录、重命名、创建分享、删除与拉取下载{% endblock %}
 
 {% block header_actions %}
   <a href="/accounts" class="btn btn-primary btn-sm">管理账号 / 登录</a>
@@ -30,4 +30,102 @@
     </div>
   </div>
 </div>
+
+<!-- 重命名弹窗：行内按钮 data-* 传参 → 弹窗表单 POST /api/drive/rename → 回包刷新列表 -->
+<dialog id="drive-rename-dialog" class="modal">
+  <div class="modal-box max-w-lg">
+    <h3 class="font-bold text-lg m-0">重命名</h3>
+    <form class="space-y-3 mt-2"
+          hx-post="/api/drive/rename" hx-target="#drive-panel"
+          hx-on::after-request="if(event.detail.successful) document.getElementById('drive-rename-dialog').close()">
+      <input type="hidden" id="ren-platform" name="platform">
+      <input type="hidden" id="ren-fid" name="fid">
+      <input type="hidden" id="ren-fname" name="fname">
+      <input type="hidden" id="ren-isdir" name="isdir" value="0">
+      <input type="hidden" id="ren-fidtoken" name="fid_token">
+      <input type="hidden" id="ren-path" name="path">
+      <label class="form-control">
+        <span class="label-text text-sm mb-1">新名称</span>
+        <input type="text" id="ren-new-name" name="new_name" class="input input-bordered w-full" required>
+      </label>
+      <div class="modal-action">
+        <button type="button" class="btn btn-outline btn-sm"
+                onclick="document.getElementById('drive-rename-dialog').close()">取消</button>
+        <button type="submit" class="btn btn-primary btn-sm">确定</button>
+      </div>
+    </form>
+  </div>
+</dialog>
+
+<!-- 创建分享弹窗：提交后结果卡落入 #drive-share-result（链接 + 提取码 + 一键复制） -->
+<dialog id="drive-share-dialog" class="modal">
+  <div class="modal-box max-w-lg space-y-3">
+    <h3 class="font-bold text-lg m-0">创建分享链接</h3>
+    <form class="space-y-3" id="drive-share-form"
+          hx-post="/api/drive/share" hx-target="#drive-share-result">
+      <input type="hidden" id="sh-platform" name="platform">
+      <input type="hidden" id="sh-fid" name="fid">
+      <label class="form-control">
+        <span class="label-text text-sm mb-1">分享文件</span>
+        <input type="text" id="sh-fname" name="fname" class="input input-bordered w-full" readonly>
+      </label>
+      <label class="form-control">
+        <span class="label-text text-sm mb-1">分享标题（可选）</span>
+        <input type="text" name="title" class="input input-bordered w-full" placeholder="留空使用文件名">
+      </label>
+      <label class="form-control">
+        <span class="label-text text-sm mb-1">提取码（可选）</span>
+        <input type="text" name="passcode" class="input input-bordered w-full" placeholder="留空则无需提取码">
+      </label>
+      <label class="form-control">
+        <span class="label-text text-sm mb-1">有效期</span>
+        <select name="expired_type" class="select select-bordered w-full">
+          <option value="1">永久有效</option>
+          <option value="2">1 天</option>
+          <option value="3">7 天</option>
+          <option value="4">30 天</option>
+        </select>
+      </label>
+      <div class="modal-action">
+        <button type="button" class="btn btn-outline btn-sm"
+                onclick="document.getElementById('drive-share-dialog').close()">关闭</button>
+        <button type="submit" class="btn btn-primary btn-sm">生成链接</button>
+      </div>
+    </form>
+    <div id="drive-share-result"></div>
+  </div>
+</dialog>
+
+<script>
+  // 网盘行内操作弹窗：按钮 data-* 传参 → 填充弹窗隐藏域（.value 赋值，绝不拼 HTML）。
+  // 分享弹窗每次打开先 reset 表单并清空上次结果（textContent 安全清空）。
+  (function () {
+    function setv(id, v) {
+      var el = document.getElementById(id);
+      if (el) el.value = v || '';
+    }
+    window.yunxDriveRename = function (btn) {
+      var d = btn.dataset;
+      setv('ren-platform', d.platform);
+      setv('ren-fid', d.fid);
+      setv('ren-fname', d.fname);
+      setv('ren-isdir', d.isdir || '0');
+      setv('ren-fidtoken', d.fidtoken);
+      setv('ren-path', d.path);
+      setv('ren-new-name', d.fname);
+      document.getElementById('drive-rename-dialog').showModal();
+    };
+    window.yunxDriveShare = function (btn) {
+      var d = btn.dataset;
+      var form = document.getElementById('drive-share-form');
+      if (form) form.reset();
+      setv('sh-platform', d.platform);
+      setv('sh-fid', d.fid);
+      setv('sh-fname', d.fname);
+      var res = document.getElementById('drive-share-result');
+      if (res) res.textContent = '';
+      document.getElementById('drive-share-dialog').showModal();
+    };
+  })();
+</script>
 {% endblock %}

@@ -181,6 +181,10 @@ pub struct DownloadLink {
     pub is_hls: bool,
     /// 游客直链携带的游客态 Cookie（夸克/UC 的 `__pugs` 等）。
     pub guest_cookie: String,
+    /// 备用 CDN 镜像直链（BaiduPCS locate 返回的多节点，去重后至多 6 条）；
+    /// 与 `download_url` 同源同凭证，引擎在 `alt_sources` 里做分片轮询与慢节点切换。
+    #[allow(clippy::struct_field_names)]
+    pub mirror_urls: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
