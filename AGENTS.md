@@ -2,8 +2,9 @@
 
 本仓库是 [YunX-Desktop](https://github.com/tidain/YunX-Desktop) 的 **100% 纯 Rust 原生跨平台重构版**（`yunx` CPUI 桌面端 + `yunx-web` 独立无头 WebUI + `yunx-cli` 远程登录/冒烟工具）。
 
-开始任何上游同步、功能开发、架构重构、性能优化或界面调整前，请先阅读完整工程与产品手册：
+开始任何上游同步、功能开发、架构重构、性能优化、界面调整或跨平台打包发布前，请先阅读完整工程与产品手册：
 - **全局指导手册**：[docs/ENGINEERING_GUIDE.md](docs/ENGINEERING_GUIDE.md)
+- **多平台交叉编译与打包指南**：[docs/PACKAGING.md](docs/PACKAGING.md)
 - **BaiduPCS-Rust 子仓库与补丁规范**：[docs/baidupcs-rust-vendor.md](docs/baidupcs-rust-vendor.md)
 
 ## 不可违背的工程红线
