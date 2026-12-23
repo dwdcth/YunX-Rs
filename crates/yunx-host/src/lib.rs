@@ -12,5 +12,9 @@ pub use hostenv::{
     set_ffplay, set_ignore_ssl_cert, set_proxy, shutdown_system,
 };
 pub use legacy_import::{ImportResult, ImportStatus, legacy_import_decide, legacy_import_status};
-pub use preview::{cloud_preview_play, cloud_preview_url, preview_play_url, preview_proxy_url};
+pub use preview::{
+    MediaPreviewRequest, PreviewErrorCallback, cloud_preview_play,
+    cloud_preview_play_with_callback, cloud_preview_url, preview_play_media, preview_play_url,
+    preview_proxy_url,
+};
 pub use watchers::{start_clipboard_watcher, start_keep_awake_watcher};

@@ -2191,15 +2191,28 @@ impl YunxApp {
     pub fn cloud_preview_file(&self, platform: &str, f: ShareFile) {
         if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
             let p = platform.to_string();
-            b.spawn(move |b| match yunx_host::cloud_preview_play(&c, &p, &f) {
-                Ok(_) => b.send(AppMsg::Toast {
-                    text: "已启动 ffplay 预览".into(),
-                    kind: ToastKind::Success,
-                }),
-                Err(e) => b.send(AppMsg::Toast {
-                    text: format!("预览失败：{e}"),
-                    kind: ToastKind::Error,
-                }),
+            b.spawn(move |b| {
+                let b_late = b.clone();
+                let on_err: yunx_host::PreviewErrorCallback = std::sync::Arc::new(move |err| {
+                    b_late.send(AppMsg::Toast {
+                        text: format!("预览失败：{err}"),
+                        kind: ToastKind::Error,
+                    });
+                });
+                match yunx_host::cloud_preview_play_with_callback(&c, &p, &f, Some(on_err)) {
+                    Ok(state) if state == "ffplay-buffering" => b.send(AppMsg::Toast {
+                        text: "已启动 ffplay，正在缓冲视频…".into(),
+                        kind: ToastKind::Info,
+                    }),
+                    Ok(_) => b.send(AppMsg::Toast {
+                        text: "已启动 ffplay 预览".into(),
+                        kind: ToastKind::Success,
+                    }),
+                    Err(e) => b.send(AppMsg::Toast {
+                        text: format!("预览失败：{e}"),
+                        kind: ToastKind::Error,
+                    }),
+                }
             });
         }
     }
@@ -2351,19 +2364,39 @@ impl YunxApp {
         }
     }
 
-    pub fn preview_video_url(&self, url: &str, title: &str) {
-        let u = url.to_string();
-        let t = title.to_string();
+    pub fn preview_video_media(&self, media: &yunx_core::VideoMedia, title: &str) {
+        let req = yunx_host::MediaPreviewRequest {
+            url: media.url.clone(),
+            preview_url: media.preview_url.clone(),
+            audio_url: media.audio_url.clone(),
+            is_hls: media.is_hls,
+            title: title.to_string(),
+            headers: media.headers.clone(),
+        };
+        let core = self.core.clone();
         if let Some(b) = self.bus.clone() {
-            b.spawn(move |b| match yunx_host::preview_play_url(&u, "", &t) {
-                Ok(_) => b.send(AppMsg::Toast {
-                    text: "已启动 ffplay 预览".into(),
-                    kind: ToastKind::Success,
-                }),
-                Err(e) => b.send(AppMsg::Toast {
-                    text: format!("预览失败：{e}"),
-                    kind: ToastKind::Error,
-                }),
+            b.spawn(move |b| {
+                let b_late = b.clone();
+                let on_err: yunx_host::PreviewErrorCallback = std::sync::Arc::new(move |err| {
+                    b_late.send(AppMsg::Toast {
+                        text: format!("预览失败：{err}"),
+                        kind: ToastKind::Error,
+                    });
+                });
+                match yunx_host::preview_play_media(core.as_ref(), &req, Some(on_err)) {
+                    Ok(state) if state == "ffplay-buffering" => b.send(AppMsg::Toast {
+                        text: "已启动 ffplay，正在缓冲视频…".into(),
+                        kind: ToastKind::Info,
+                    }),
+                    Ok(_) => b.send(AppMsg::Toast {
+                        text: "已启动 ffplay 预览".into(),
+                        kind: ToastKind::Success,
+                    }),
+                    Err(e) => b.send(AppMsg::Toast {
+                        text: format!("预览失败：{e}"),
+                        kind: ToastKind::Error,
+                    }),
+                }
             });
         }
     }

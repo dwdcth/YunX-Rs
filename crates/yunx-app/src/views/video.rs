@@ -190,7 +190,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                                         if mc.media_type != "image"
                                             && ui.button("ffplay 预览").outline().small().icon(IconName::Play).clicked()
                                         {
-                                            app.preview_video_url(&mc.url, &title);
+                                            app.preview_video_media(&mc, &title);
                                         }
                                     });
                                 });

@@ -573,6 +573,7 @@ pub fn parse_result_to_json(result: &VideoParseResult) -> Value {
                 "headers": m.headers,
                 "audioUrl": m.audio_url,
                 "motionUrl": m.motion_url,
+                "previewUrl": m.preview_url,
                 // 解析模型不带图片尺寸，界面占位字段（对齐 ExtraGateway）
                 "width": 0,
                 "height": 0,

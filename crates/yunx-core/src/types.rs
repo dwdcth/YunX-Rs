@@ -555,6 +555,10 @@ pub struct VideoMedia {
     pub audio_url: String,
     #[serde(default)]
     pub motion_url: String,
+    #[serde(default)]
+    pub preview_url: String,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]

@@ -811,7 +811,7 @@ async fn dispatch(cmd: &str, req: &Value) -> CmdResult {
             let cred = cloud::credential_for(platform).await;
             let final_url = cloud::fastest_url(platform, &link.download_url, &cred).await;
             let headers = cloud::download_headers(platform, &cred, &link);
-            let relay_url = crate::http::start_stream_relay(&final_url, headers).await?;
+            let relay_url = crate::http::start_stream_relay_named(&final_url, headers, &link.filename).await?;
             Ok(json!({
                 "url": relay_url,
                 "filename": link.filename,

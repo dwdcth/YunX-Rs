@@ -1064,7 +1064,8 @@ pub async fn cloud_quota() -> crate::ApiResult<Option<QuotaInfo>> {
 }
 
 pub async fn cloud_download_link(file: &CloudFile) -> crate::ApiResult<DownloadLink> {
-    let cookie = require_cred(&credential().await).await?;
+    // 取链前主动保鲜 __puus：直链签名绑定取链时刻的 Cookie，避免 90 分钟后预览/下载 403/412
+    let cookie = require_cred(&fresh_credential().await).await?;
     cloud_get_download_link(&file.fid, &cookie).await
 }
 
