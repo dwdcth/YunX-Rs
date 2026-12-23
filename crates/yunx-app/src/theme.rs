@@ -234,16 +234,33 @@ pub fn card_style(t: &Theme) -> Style {
         .rounded(t.radius_lg)
 }
 
-/// 统一弹窗标题栏：左侧加粗标题 + 右上角 `×` 关闭按钮（CPUI 0.4.3 Dialog 本身不画右上角关闭按钮）。
+/// 统一弹窗标题栏（CPUI 0.4.3 的 Dialog 不内置关闭图标），按目标平台窗口习惯布局：
+/// - macOS：关闭按钮在左上角（`[×] 标题`）；
+/// - Windows / Linux：关闭按钮在右上角（`标题 … [×]`）。
 /// 点击关闭图标会自动调用 `ui.close_dialog(dialog_key)` 并返回 `true`，调用方可顺手清理进行中状态。
 pub fn dialog_header(ui: &mut Ui<'_>, title: &str, dialog_key: &str) -> bool {
     let mut closed = false;
-    ui.row()
-        .w_fill()
-        .justify_between()
-        .items_center()
-        .gap(12)
-        .children(|ui| {
+    let close_on_left = cfg!(target_os = "macos");
+    let mut row = ui.row().w_fill().items_center().gap(10);
+    if !close_on_left {
+        row = row.justify_between();
+    }
+    row.children(|ui| {
+        if close_on_left {
+            if ui
+                .button("关闭")
+                .icon(IconName::Close)
+                .icon_only()
+                .ghost()
+                .small()
+                .tooltip("关闭")
+                .clicked()
+            {
+                ui.close_dialog(dialog_key);
+                closed = true;
+            }
+            ui.text(title).text_size(17).font_semibold().truncate();
+        } else {
             ui.text(title).text_size(17).font_semibold().truncate();
             if ui
                 .button("关闭")
@@ -257,7 +274,8 @@ pub fn dialog_header(ui: &mut Ui<'_>, title: &str, dialog_key: &str) -> bool {
                 ui.close_dialog(dialog_key);
                 closed = true;
             }
-        });
+        }
+    });
     closed
 }
 
