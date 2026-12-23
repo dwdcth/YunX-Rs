@@ -342,6 +342,8 @@ pub struct YunxApp {
     pub aria2_path_autofilled: bool,
     pub ffmpeg_path_draft: String,
     pub ffmpeg_path_autofilled: bool,
+    pub ffplay_path_draft: String,
+    pub ffplay_path_autofilled: bool,
     pub browser_path_draft: String,
     pub browser_path_autofilled: bool,
     /// 默认保存目录草稿（#1：持久绑定输入框，防每帧重建弹回输入）
@@ -368,11 +370,13 @@ pub struct YunxApp {
 
     // Global modals state
     pub show_login_modal: bool,
+    pub close_login_modal: bool,
     pub login_platform: String,
     pub login_is_video: bool,
     pub login_new_account: bool,
     pub login_tab: LoginTab,
     pub login_in_progress: bool,
+    pub login_failed: bool,
     pub login_status: String,
     pub login_cancel: Option<Arc<AtomicBool>>,
     pub login_cookie_input: String,
@@ -521,6 +525,8 @@ impl YunxApp {
             aria2_path_autofilled: false,
             ffmpeg_path_draft: String::new(),
             ffmpeg_path_autofilled: false,
+            ffplay_path_draft: String::new(),
+            ffplay_path_autofilled: false,
             browser_path_draft: String::new(),
             browser_path_autofilled: false,
             download_dir_draft: String::new(),
@@ -540,11 +546,13 @@ impl YunxApp {
             web_running_url: None,
             web_effective_password: None,
             show_login_modal: false,
+            close_login_modal: false,
             login_platform: "quark".to_string(),
             login_is_video: false,
             login_new_account: false,
             login_tab: LoginTab::BrowserCdp,
             login_in_progress: false,
+            login_failed: false,
             login_status: String::new(),
             login_cancel: None,
             login_cookie_input: String::new(),
@@ -816,6 +824,14 @@ impl YunxApp {
                 {
                     self.ffmpeg_path_draft = detected;
                     self.ffmpeg_path_autofilled = true;
+                }
+                let ffplay = self.detected_ffplay_path();
+                if !self.ffplay_path_autofilled
+                    && self.ffplay_path_draft.is_empty()
+                    && !ffplay.is_empty()
+                {
+                    self.ffplay_path_draft = ffplay;
+                    self.ffplay_path_autofilled = true;
                 }
                 let browser = self
                     .host_status
@@ -1162,7 +1178,9 @@ impl YunxApp {
                 self.login_cancel = None;
                 match result {
                     Ok(m) => {
+                        self.login_failed = false;
                         self.login_status = m.clone();
+                        self.close_login_modal = true;
                         self.push_toast(m, ToastKind::Success);
                         if is_video {
                             self.load_video_accounts();
@@ -1175,6 +1193,7 @@ impl YunxApp {
                         }
                     }
                     Err(e) => {
+                        self.login_failed = true;
                         self.login_status = format!("失败：{e}");
                         self.push_toast(format!("登录失败：{e}"), ToastKind::Error);
                     }
@@ -1610,6 +1629,18 @@ impl YunxApp {
         String::new()
     }
 
+    pub fn detected_ffplay_path(&self) -> String {
+        for key in ["ffplayDetected", "ffplayPath", "ffplayAuto"] {
+            if let Some(p) = self.host_status.get(key).and_then(|v| v.as_str()) {
+                let p = p.trim();
+                if !p.is_empty() {
+                    return p.to_string();
+                }
+            }
+        }
+        String::new()
+    }
+
     pub fn save_aria2_path(&mut self, path: &str) {
         let trimmed = path.trim().to_string();
         if trimmed.is_empty() {
@@ -1665,10 +1696,13 @@ impl YunxApp {
         } else {
             self.ffmpeg_path_autofilled = true;
         }
+        if self.ffplay_path_draft.trim().is_empty() {
+            self.ffplay_path_autofilled = false;
+        }
         if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
             b.spawn(move |b| match yunx_host::set_ffmpeg(&c, &p) {
                 Ok(_) => {
-                    // 保存后失效探测缓存，host_status 立即反映新路径
+                    // 保存后失效探测缓存，host_status 立即反映新路径（含同级 ffplay）
                     yunx_host::invalidate_host_status_cache();
                     let v = yunx_host::host_status(&c);
                     b.send(AppMsg::HostStatusLoaded(v));
@@ -1679,6 +1713,35 @@ impl YunxApp {
                 }
                 Err(e) => b.send(AppMsg::Toast {
                     text: format!("设置 ffmpeg 失败：{e}"),
+                    kind: ToastKind::Error,
+                }),
+            });
+        }
+    }
+
+    pub fn apply_ffplay_path(&mut self, path: &str) {
+        let p = path.trim().to_string();
+        if p.is_empty() {
+            self.ffplay_path_autofilled = false;
+        } else {
+            self.ffplay_path_autofilled = true;
+        }
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            b.spawn(move |b| match yunx_host::set_ffplay(&c, &p) {
+                Ok(_) => {
+                    let v = yunx_host::host_status(&c);
+                    b.send(AppMsg::HostStatusLoaded(v));
+                    b.send(AppMsg::Toast {
+                        text: if p.is_empty() {
+                            "已恢复自动查找 ffplay".into()
+                        } else {
+                            "ffplay 路径已生效".into()
+                        },
+                        kind: ToastKind::Success,
+                    });
+                }
+                Err(e) => b.send(AppMsg::Toast {
+                    text: format!("设置 ffplay 失败：{e}"),
                     kind: ToastKind::Error,
                 }),
             });
@@ -2605,6 +2668,8 @@ impl YunxApp {
         self.login_password_input.clear();
         self.login_status.clear();
         self.login_in_progress = false;
+        self.login_failed = false;
+        self.close_login_modal = false;
         let has_cdp = if is_video {
             yunx_cdp::find_video_login_spec(platform).is_some()
         } else {
@@ -2641,6 +2706,8 @@ impl YunxApp {
         let cancel = Arc::new(AtomicBool::new(false));
         self.login_cancel = Some(cancel.clone());
         self.login_in_progress = true;
+        self.login_failed = false;
+        self.close_login_modal = false;
         self.login_status = "正在启动系统浏览器…".to_string();
 
         let core = self.core.clone();
@@ -2703,6 +2770,7 @@ impl YunxApp {
             c.store(true, Ordering::Relaxed);
         }
         self.login_in_progress = false;
+        self.login_failed = false;
         self.login_status = "已取消".to_string();
     }
 
@@ -3942,5 +4010,56 @@ mod tests {
                 format_tray_tooltip(2, 19_335_000, Some(45))
             );
         }
+    }
+
+    #[test]
+    fn browser_login_done_auto_closes_on_ok_and_marks_failed_on_err() {
+        let mut app = YunxApp::base_empty();
+        app.open_login_modal("quark", false, false);
+        assert!(app.show_login_modal);
+        assert!(!app.close_login_modal);
+        assert!(!app.login_failed);
+
+        // 登录失败：不自动关闭，标红态
+        app.handle_msg(AppMsg::BrowserLoginDone {
+            platform: "quark".into(),
+            is_video: false,
+            result: Err("超时未登录".into()),
+        });
+        assert!(!app.close_login_modal, "登录失败不应自动关闭弹窗");
+        assert!(app.login_failed, "登录失败应置 login_failed 走红色提示");
+
+        // 登录成功：自动置 close_login_modal = true，清错误态
+        app.handle_msg(AppMsg::BrowserLoginDone {
+            platform: "quark".into(),
+            is_video: false,
+            result: Ok("登录成功并已保存凭证".into()),
+        });
+        assert!(app.close_login_modal, "登录成功必须触发自动关闭弹窗");
+        assert!(!app.login_failed, "登录成功应清除错误态");
+
+        // 再次打开登录弹窗时重置 close_login_modal
+        app.open_login_modal("baidu", false, false);
+        assert!(!app.close_login_modal, "重新打开登录弹窗时必须重置关闭标记");
+    }
+
+    #[test]
+    fn ffplay_host_status_autofills_without_clobbering_manual_input() {
+        let mut app = YunxApp::base_empty();
+        app.handle_msg(AppMsg::HostStatusLoaded(serde_json::json!({
+            "ffmpegDetected": "/opt/homebrew/bin/ffmpeg",
+            "ffplayDetected": "/opt/homebrew/bin/ffplay",
+            "ffplayFound": true,
+        })));
+        assert_eq!(app.detected_ffplay_path(), "/opt/homebrew/bin/ffplay");
+        assert_eq!(app.ffplay_path_draft, "/opt/homebrew/bin/ffplay");
+        assert!(app.ffplay_path_autofilled);
+
+        // 用户手动改路径后，后续 HostStatusLoaded 不得覆盖草稿
+        app.ffplay_path_draft = "/custom/ffplay".into();
+        app.handle_msg(AppMsg::HostStatusLoaded(serde_json::json!({
+            "ffplayDetected": "/opt/homebrew/bin/ffplay",
+        })));
+        assert_eq!(app.ffplay_path_draft, "/custom/ffplay");
     }
 }

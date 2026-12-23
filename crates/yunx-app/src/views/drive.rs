@@ -3,7 +3,9 @@ use yunx_core::ShareFile;
 
 use crate::app::YunxApp;
 use crate::bus::ToastKind;
-use crate::theme::{CLOUD_PLATFORMS, card_style, empty_state, fmt_bytes, page_header};
+use crate::theme::{
+    CLOUD_PLATFORMS, card_style, dialog_header, empty_state, fmt_bytes, page_header,
+};
 
 /// #10：网盘目录过滤缓存——键=(目录数据版本, 筛选词)，未变则整帧复用上次的
 /// 过滤结果（免每帧对全目录 to_ascii_lowercase + 克隆）。行 Vec 采用
@@ -416,7 +418,8 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
     });
 
     // Mkdir dialog
-    ui.dialog("drive_mkdir_modal").title("新建文件夹").children(|ui| {
+    ui.dialog("drive_mkdir_modal").children(|ui| {
+        dialog_header(ui, "新建文件夹", "drive_mkdir_modal");
         let r = ui.text_input(&mut app.mkdir_name)
             .placeholder("请输入文件夹名称")
             .w_fill().response();
@@ -441,7 +444,10 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
     });
 
     // Rename dialog
-    ui.dialog("drive_rename_modal").title("重命名").children(|ui| {
+    ui.dialog("drive_rename_modal").children(|ui| {
+        if dialog_header(ui, "重命名", "drive_rename_modal") {
+            app.rename_target = None;
+        }
         let r = ui.text_input(&mut app.rename_new_name)
             .placeholder("新名称")
             .w_fill().response();
@@ -450,6 +456,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
         }
         ui.row().w_fill().justify_end().gap(8).children(|ui| {
             if ui.button("取消").outline().clicked() {
+                app.rename_target = None;
                 ui.close_dialog("drive_rename_modal");
             }
             if ui
@@ -466,9 +473,13 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
             }
         });
     });
+    if ui.dialog_dismissed("drive_rename_modal") {
+        app.rename_target = None;
+    }
 
     // Share create dialog
-    ui.dialog("drive_share_modal").title("创建分享链接").children(|ui| {
+    ui.dialog("drive_share_modal").children(|ui| {
+        dialog_header(ui, "创建分享链接", "drive_share_modal");
         ui.text(format!("已选 {} 个项目", app.drive_selected.len())).text_sm().muted();
         let r = ui.text_input(&mut app.share_create_title)
             .placeholder("分享标题（可选）")
@@ -511,7 +522,10 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
         ui.open_dialog("created_share_modal");
     }
     if let Some(ref link) = app.created_share_url.clone() {
-        ui.dialog("created_share_modal").title("分享已创建").children(|ui| {
+        ui.dialog("created_share_modal").children(|ui| {
+            if dialog_header(ui, "分享已创建", "created_share_modal") {
+                app.created_share_url = None;
+            }
             let mut val = link.clone();
             ui.text_input(&mut val).read_only().multiline(2).w_fill();
             ui.row().w_fill().justify_end().gap(8).children(|ui| {
@@ -525,6 +539,9 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                 }
             });
         });
+    }
+    if ui.dialog_dismissed("created_share_modal") {
+        app.created_share_url = None;
     }
 }
 

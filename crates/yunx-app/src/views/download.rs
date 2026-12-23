@@ -3,8 +3,8 @@ use cpui::{Color, IconName, Sizing, Style, Tone, Ui};
 use crate::app::{DownloadFilter, PendingTaskDelete, YunxApp};
 use crate::bus::ToastKind;
 use crate::theme::{
-    card_style, empty_state, fmt_bytes, fmt_remain, fmt_speed, page_header, platform_display,
-    stat_card, CLOUD_PLATFORMS,
+    card_style, dialog_header, empty_state, fmt_bytes, fmt_remain, fmt_speed, page_header,
+    platform_display, stat_card, CLOUD_PLATFORMS,
 };
 
 #[derive(Clone)]
@@ -676,33 +676,31 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
     return_rows(app, filtered);
 
     // Clear completed dialog (supports deleting records only OR records + local files [PR #146])
-    ui.dialog("clear_completed_dialog")
-        .title("清理已完成任务")
-        .children(|ui| {
-            ui.text("请选择仅移除列表记录，或同时删除对应的本地已下载文件（不可恢复）。")
-                .text_sm()
-                .muted();
-            ui.row().w_fill().justify_end().gap(8).children(|ui| {
-                if ui.button("取消").outline().clicked() {
-                    ui.close_dialog("clear_completed_dialog");
-                }
-                if ui.button("仅移除记录").outline().clicked() {
-                    app.remove_completed_downloads(false);
-                    ui.close_dialog("clear_completed_dialog");
-                }
-                if ui.button("移除并删文件").danger().clicked() {
-                    app.remove_completed_downloads(true);
-                    ui.close_dialog("clear_completed_dialog");
-                }
-            });
+    ui.dialog("clear_completed_dialog").children(|ui| {
+        dialog_header(ui, "清理已完成任务", "clear_completed_dialog");
+        ui.text("请选择仅移除列表记录，或同时删除对应的本地已下载文件（不可恢复）。")
+            .text_sm()
+            .muted();
+        ui.row().w_fill().justify_end().gap(8).children(|ui| {
+            if ui.button("取消").outline().clicked() {
+                ui.close_dialog("clear_completed_dialog");
+            }
+            if ui.button("仅移除记录").outline().clicked() {
+                app.remove_completed_downloads(false);
+                ui.close_dialog("clear_completed_dialog");
+            }
+            if ui.button("移除并删文件").danger().clicked() {
+                app.remove_completed_downloads(true);
+                ui.close_dialog("clear_completed_dialog");
+            }
         });
+    });
 
     // Debug modal
-    ui.dialog("debug_modal")
-        .title("下载任务调试")
-        .children(|ui| {
-            ui.text("查看分块状态、连接池资源与诊断日志").text_sm().muted();
-            ui.column().w(660).gap(10).children(|ui| {
+    ui.dialog("debug_modal").children(|ui| {
+        dialog_header(ui, "下载任务调试", "debug_modal");
+        ui.text("查看分块状态、连接池资源与诊断日志").text_sm().muted();
+        ui.column().w(660).gap(10).children(|ui| {
             if let Some(info) = app.debug_info.clone() {
                 ui.row().w_fill().justify_between().items_center().children(|ui| {
                     ui.text(format!(
@@ -775,14 +773,21 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                     ui.text("正在加载调试信息…").muted();
                 });
             }
-            if !app.debug_export_path.is_empty()
-                && ui.button("复制导出路径").link().small().clicked()
-            {
-                ui.copy_text(&app.debug_export_path);
-                app.push_toast("路径已复制", ToastKind::Success);
-            }
+            ui.row().w_fill().justify_between().items_center().gap(8).children(|ui| {
+                if !app.debug_export_path.is_empty() {
+                    if ui.button("复制导出路径").link().small().clicked() {
+                        ui.copy_text(&app.debug_export_path);
+                        app.push_toast("路径已复制", ToastKind::Success);
+                    }
+                } else {
+                    ui.text("");
+                }
+                if ui.button("关闭").outline().clicked() {
+                    ui.close_dialog("debug_modal");
+                }
             });
         });
+    });
 }
 
 #[cfg(test)]

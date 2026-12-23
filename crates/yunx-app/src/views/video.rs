@@ -2,7 +2,10 @@ use cpui::{IconName, Sizing, Style, Ui};
 
 use crate::app::YunxApp;
 use crate::bus::ToastKind;
-use crate::theme::{VIDEO_PLATFORMS, card_style, empty_state, fmt_bytes, page_header, platform_display};
+use crate::theme::{
+    VIDEO_PLATFORMS, card_style, dialog_header, empty_state, fmt_bytes, page_header,
+    platform_display,
+};
 
 pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
     page_header(
@@ -208,56 +211,60 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
     });
 
     // Video accounts modal
-    ui.dialog("video_accounts_modal")
-        .title("视频平台账号")
-        .children(|ui| {
-            ui.text("支持系统浏览器一键登录 (CDP) 或手动粘贴 Cookie")
-                .text_sm()
-                .muted();
-            ui.column().gap(8).w_fill().children(|ui| {
-                for (code, name, needs_login, hint) in VIDEO_PLATFORMS {
-                    if !needs_login {
-                        continue;
-                    }
-                    let acct = app
-                        .video_accounts
-                        .iter()
-                        .find(|a| a.platform.eq_ignore_ascii_case(code))
-                        .cloned();
-                    ui.key(*code, |ui| {
-                        ui.row()
-                            .w_fill()
-                            .p(12)
-                            .items_center()
-                            .justify_between()
-                            .bg(t.muted)
-                            .rounded(t.radius)
-                            .children(|ui| {
-                                ui.column().gap(2).children(|ui| {
-                                    ui.row().gap(8).items_center().children(|ui| {
-                                        ui.text(*name).font_semibold();
-                                        if let Some(a) = &acct {
-                                            ui.badge(if a.nickname.is_empty() { "已登录" } else { &a.nickname })
-                                                .success();
-                                        } else {
-                                            ui.badge("未登录");
-                                        }
-                                    });
-                                    ui.text(*hint).text_size(11).muted().mono();
-                                });
-                                if ui
-                                    .button("登录 / 更新")
-                                    .primary()
-                                    .small()
-                                    .clicked()
-                                {
-                                    ui.close_dialog("video_accounts_modal");
-                                    app.open_login_modal(code, true, false);
-                                    ui.open_dialog("login_modal");
-                                }
-                            });
-                    });
+    ui.dialog("video_accounts_modal").children(|ui| {
+        dialog_header(ui, "视频平台账号", "video_accounts_modal");
+        ui.text("支持系统浏览器一键登录 (CDP) 或手动粘贴 Cookie")
+            .text_sm()
+            .muted();
+        ui.column().gap(8).w_fill().children(|ui| {
+            for (code, name, needs_login, hint) in VIDEO_PLATFORMS {
+                if !needs_login {
+                    continue;
                 }
-            });
+                let acct = app
+                    .video_accounts
+                    .iter()
+                    .find(|a| a.platform.eq_ignore_ascii_case(code))
+                    .cloned();
+                ui.key(*code, |ui| {
+                    ui.row()
+                        .w_fill()
+                        .p(12)
+                        .items_center()
+                        .justify_between()
+                        .bg(t.muted)
+                        .rounded(t.radius)
+                        .children(|ui| {
+                            ui.column().gap(2).children(|ui| {
+                                ui.row().gap(8).items_center().children(|ui| {
+                                    ui.text(*name).font_semibold();
+                                    if let Some(a) = &acct {
+                                        ui.badge(if a.nickname.is_empty() { "已登录" } else { &a.nickname })
+                                            .success();
+                                    } else {
+                                        ui.badge("未登录");
+                                    }
+                                });
+                                ui.text(*hint).text_size(11).muted().mono();
+                            });
+                            if ui
+                                .button("登录 / 更新")
+                                .primary()
+                                .small()
+                                .clicked()
+                            {
+                                ui.close_dialog("video_accounts_modal");
+                                app.open_login_modal(code, true, false);
+                                ui.open_dialog("login_modal");
+                            }
+                        });
+                });
+            }
         });
+        ui.row().w_fill().justify_end().gap(8).children(|ui| {
+            if ui.button("关闭").outline().clicked() {
+                ui.close_dialog("video_accounts_modal");
+            }
+        });
+    });
 }

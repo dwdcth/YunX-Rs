@@ -4,7 +4,9 @@ use yunx_downloadd::IfExists;
 
 use crate::app::{PendingNormalSubmit, YunxApp};
 use crate::bus::{AppMsg, ToastKind};
-use crate::theme::{card_style, empty_state, fmt_bytes, fmt_ts, page_header, platform_display};
+use crate::theme::{
+    card_style, dialog_header, empty_state, fmt_bytes, fmt_ts, page_header, platform_display,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InputRoute {
@@ -551,20 +553,19 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
     });
 
     // History modal
-    ui.dialog("history_modal")
-        .title("解析历史")
-        .children(|ui| {
-            ui.text("点击可快速填入并重新解析").text_sm().muted();
-            ui.column().w(620).gap(10).children(|ui| {
-                ui.row().w_fill().justify_between().items_center().children(|ui| {
-                    ui.text(format!("共 {} 条记录", app.history.len())).text_sm().muted();
-                    if !app.history.is_empty()
-                        && ui.button("清空历史").danger().small().clicked()
-                    {
-                        app.clear_history();
-                    }
-                });
-                ui.scroll().w_fill().h(340).gap(6).children(|ui| {
+    ui.dialog("history_modal").children(|ui| {
+        dialog_header(ui, "解析历史", "history_modal");
+        ui.text("点击可快速填入并重新解析").text_sm().muted();
+        ui.column().w(620).gap(10).children(|ui| {
+            ui.row().w_fill().justify_between().items_center().children(|ui| {
+                ui.text(format!("共 {} 条记录", app.history.len())).text_sm().muted();
+                if !app.history.is_empty()
+                    && ui.button("清空历史").danger().small().clicked()
+                {
+                    app.clear_history();
+                }
+            });
+            ui.scroll().w_fill().h(340).gap(6).children(|ui| {
                 if app.history.is_empty() {
                     empty_state(ui, IconName::History, "暂无历史记录", "");
                 } else {
@@ -605,16 +606,22 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                         });
                     }
                 }
-                });
+            });
+            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                if ui.button("关闭").outline().clicked() {
+                    ui.close_dialog("history_modal");
+                }
             });
         });
+    });
 
     // Direct link modal
-    ui.dialog("direct_link_modal")
-        .title("直链信息")
-        .children(|ui| {
-            ui.text("可复制直链地址或使用系统浏览器打开").text_sm().muted();
-            ui.column().w(540).gap(10).children(|ui| {
+    ui.dialog("direct_link_modal").children(|ui| {
+        if dialog_header(ui, "直链信息", "direct_link_modal") {
+            app.direct_link_result = None;
+        }
+        ui.text("可复制直链地址或使用系统浏览器打开").text_sm().muted();
+        ui.column().w(540).gap(10).children(|ui| {
             if let Some(res) = app.direct_link_result.clone() {
                 let mut url_val = res.url.clone();
                 ui.text(format!("文件名：{}", res.filename)).font_medium();
@@ -626,6 +633,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                         app.push_toast("直链已复制", ToastKind::Success);
                     }
                     if ui.button("关闭").outline().clicked() {
+                        app.direct_link_result = None;
                         ui.close_dialog("direct_link_modal");
                     }
                 });
@@ -634,89 +642,102 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                     ui.spinner();
                     ui.text("正在获取直链…").muted();
                 });
+                ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                    if ui.button("关闭").outline().clicked() {
+                        ui.close_dialog("direct_link_modal");
+                    }
+                });
             }
-            });
         });
+    });
+    if ui.dialog_dismissed("direct_link_modal") {
+        app.direct_link_result = None;
+    }
 
     // Magnet 2-step file picker modal
     if app.show_magnet_modal {
         app.show_magnet_modal = false;
         ui.open_dialog("magnet_picker_modal");
     }
-    ui.dialog("magnet_picker_modal")
-        .title("磁力文件选择")
-        .children(|ui| {
-            ui.text("已解析种子元数据，勾选要下载的文件").text_sm().muted();
-            if let Some(info) = app.magnet_info.clone() {
-                ui.row().w_fill().justify_between().items_center().children(|ui| {
-                    ui.text(&info.name).font_semibold().truncate();
-                    ui.row().gap(6).children(|ui| {
-                        if ui.button("全选").ghost().small().clicked() {
-                            app.magnet_selected = info.files.iter().map(|f| f.index).collect();
-                        }
-                        if ui.button("清空").ghost().small().clicked() {
-                            app.magnet_selected.clear();
-                        }
-                    });
+    ui.dialog("magnet_picker_modal").children(|ui| {
+        dialog_header(ui, "磁力文件选择", "magnet_picker_modal");
+        ui.text("已解析种子元数据，勾选要下载的文件").text_sm().muted();
+        if let Some(info) = app.magnet_info.clone() {
+            ui.row().w_fill().justify_between().items_center().children(|ui| {
+                ui.text(&info.name).font_semibold().truncate();
+                ui.row().gap(6).children(|ui| {
+                    if ui.button("全选").ghost().small().clicked() {
+                        app.magnet_selected = info.files.iter().map(|f| f.index).collect();
+                    }
+                    if ui.button("清空").ghost().small().clicked() {
+                        app.magnet_selected.clear();
+                    }
                 });
-                ui.scroll().w_fill().h(300).gap(4).children(|ui| {
-                    for f in &info.files {
-                        let mut chk = app.magnet_selected.contains(&f.index);
-                        ui.key(f.index, |ui| {
-                            ui.row()
-                                .w_fill()
-                                .px(8)
-                                .py(6)
-                                .items_center()
-                                .justify_between()
-                                .bg(t.muted)
-                                .rounded(6)
-                                .children(|ui| {
-                                    if ui.checkbox(&mut chk, &f.path).changed() {
-                                        if chk {
-                                            app.magnet_selected.insert(f.index);
-                                        } else {
-                                            app.magnet_selected.remove(&f.index);
-                                        }
+            });
+            ui.scroll().w_fill().h(300).gap(4).children(|ui| {
+                for f in &info.files {
+                    let mut chk = app.magnet_selected.contains(&f.index);
+                    ui.key(f.index, |ui| {
+                        ui.row()
+                            .w_fill()
+                            .px(8)
+                            .py(6)
+                            .items_center()
+                            .justify_between()
+                            .bg(t.muted)
+                            .rounded(6)
+                            .children(|ui| {
+                                if ui.checkbox(&mut chk, &f.path).changed() {
+                                    if chk {
+                                        app.magnet_selected.insert(f.index);
+                                    } else {
+                                        app.magnet_selected.remove(&f.index);
                                     }
-                                    ui.text(fmt_bytes(f.length)).text_sm().muted().mono();
-                                });
+                                }
+                                ui.text(fmt_bytes(f.length)).text_sm().muted().mono();
+                            });
+                    });
+                }
+            });
+            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                if ui.button("取消").outline().clicked() {
+                    ui.close_dialog("magnet_picker_modal");
+                }
+                if ui
+                    .button(format!("开始下载 ({})", app.magnet_selected.len()))
+                    .primary()
+                    .disabled(app.magnet_selected.is_empty())
+                    .clicked()
+                {
+                    let sel: Vec<i32> = app.magnet_selected.iter().copied().collect();
+                    let save_dir = app.default_save_dir();
+                    let resolve_id = info.resolve_id.clone();
+                    if let (Some(nd), Some(bus)) = (app.normal_dl.clone(), app.bus.clone()) {
+                        bus.spawn(move |b| {
+                            let res = nd.magnet_submit(&resolve_id, &save_dir, &sel, "");
+                            match res {
+                                Ok(r) => b.send(AppMsg::MagnetSubmitted(Ok(r.name))),
+                                Err(e) => b.send(AppMsg::MagnetSubmitted(Err(e))),
+                            }
+                        });
+                    } else {
+                        app.pending_normal_conflict = Some(PendingNormalSubmit {
+                            source: resolve_id,
+                            save_dir,
+                            existing_path: String::new(),
                         });
                     }
-                });
-                ui.row().w_fill().justify_end().gap(8).children(|ui| {
-                    if ui.button("取消").outline().clicked() {
-                        ui.close_dialog("magnet_picker_modal");
-                    }
-                    if ui
-                        .button(format!("开始下载 ({})", app.magnet_selected.len()))
-                        .primary()
-                        .disabled(app.magnet_selected.is_empty())
-                        .clicked()
-                    {
-                        let sel: Vec<i32> = app.magnet_selected.iter().copied().collect();
-                        let save_dir = app.default_save_dir();
-                        let resolve_id = info.resolve_id.clone();
-                        if let (Some(nd), Some(bus)) = (app.normal_dl.clone(), app.bus.clone()) {
-                            bus.spawn(move |b| {
-                                let res = nd.magnet_submit(&resolve_id, &save_dir, &sel, "");
-                                match res {
-                                    Ok(r) => b.send(AppMsg::MagnetSubmitted(Ok(r.name))),
-                                    Err(e) => b.send(AppMsg::MagnetSubmitted(Err(e))),
-                                }
-                            });
-                        } else {
-                            app.pending_normal_conflict = Some(PendingNormalSubmit {
-                                source: resolve_id,
-                                save_dir,
-                                existing_path: String::new(),
-                            });
-                        }
-                        ui.close_dialog("magnet_picker_modal");
-                    }
-                });
-            }
-        });
+                    ui.close_dialog("magnet_picker_modal");
+                }
+            });
+        } else {
+            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                if ui.button("关闭").outline().clicked() {
+                    ui.close_dialog("magnet_picker_modal");
+                }
+            });
+        }
+    });
 }
 
 fn detect_route(app: &YunxApp) -> InputRoute {

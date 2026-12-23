@@ -4,7 +4,9 @@ use cpui::{IconName, Sizing, Style, Ui};
 use yunx_core::BookmarkItem;
 
 use crate::app::{Tab, YunxApp};
-use crate::theme::{card_style, empty_state, fmt_ts, page_header, platform_display};
+use crate::theme::{
+    card_style, dialog_header, empty_state, fmt_ts, page_header, platform_display,
+};
 
 /// #10：收藏过滤缓存——键=(收藏数据版本, 分类, 搜索词)，未变则整帧复用上次的
 /// 分类集合与过滤结果（免每帧克隆全部收藏 + 双字段 to_ascii_lowercase）。
@@ -208,7 +210,8 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
     // #10：归还本帧借出的收藏渲染行（后续弹窗渲染可正常 &mut app）
     return_rows(app, filtered);
 
-    ui.dialog("add_bookmark_modal").title("添加收藏").children(|ui| {
+    ui.dialog("add_bookmark_modal").children(|ui| {
+        dialog_header(ui, "添加收藏", "add_bookmark_modal");
         let r = ui.text_input(&mut app.bm_new_link)
             .placeholder("分享链接（必填）")
             .w_fill().response();

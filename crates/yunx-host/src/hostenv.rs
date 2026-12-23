@@ -78,13 +78,30 @@ fn cached_probe<T: Clone>(cache: &TtlCache<T>, probe: impl FnOnce() -> T) -> T {
 
 static SYSTEM_PROXY_CACHE: TtlCache<Option<(String, i32)>> = TtlCache::new();
 static FFMPEG_CACHE: TtlCache<String> = TtlCache::new();
+static FFPLAY_CACHE: TtlCache<String> = TtlCache::new();
 static CHROMIUM_CACHE: TtlCache<Option<String>> = TtlCache::new();
+static CUSTOM_FFMPEG_PATH: OnceLock<RwLock<String>> = OnceLock::new();
+static CUSTOM_FFPLAY_PATH: OnceLock<RwLock<String>> = OnceLock::new();
 
-/// 失效全部 host_status 外部探测缓存（系统代理 / ffmpeg / 浏览器自动探测）。
+fn set_custom_slot(slot: &OnceLock<RwLock<String>>, val: &str) {
+    let lock = slot.get_or_init(|| RwLock::new(String::new()));
+    if let Ok(mut g) = lock.write() {
+        *g = val.trim().to_string();
+    }
+}
+
+fn get_custom_slot(slot: &OnceLock<RwLock<String>>) -> String {
+    slot.get()
+        .and_then(|l| l.read().ok().map(|g| g.clone()))
+        .unwrap_or_default()
+}
+
+/// 失效全部 host_status 外部探测缓存（系统代理 / ffmpeg / ffplay / 浏览器自动探测）。
 /// 保存工具路径设置或手动点刷新时由调用方调用，确保设置变更立即生效（不被 30s TTL 拖住）。
 pub fn invalidate_host_status_cache() {
     SYSTEM_PROXY_CACHE.invalidate();
     FFMPEG_CACHE.invalidate();
+    FFPLAY_CACHE.invalidate();
     CHROMIUM_CACHE.invalidate();
 }
 
@@ -338,26 +355,103 @@ fn ffmpeg_auto_with(probe: impl Fn() -> String) -> String {
     cached_probe(&FFMPEG_CACHE, probe)
 }
 
+/// 根据给定的 ffmpeg 可执行文件路径查找同目录下的 ffplay / ffplay.exe。
+fn ffplay_sibling_of(ffmpeg_path: &str) -> Option<String> {
+    let trimmed = ffmpeg_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let dir = Path::new(trimmed).parent()?;
+    let p = dir.join(if cfg!(target_os = "windows") {
+        "ffplay.exe"
+    } else {
+        "ffplay"
+    });
+    p.is_file().then(|| p.to_string_lossy().into_owned())
+}
+
+/// 自动探测 ffplay（带 30s TTL 缓存，含"未找到"负结果缓存）：
+/// 1) 自动探测到的 ffmpeg 同目录；2) core locate_ffmpeg 同目录；3) PATH 及系统常见目录（含 macOS Homebrew）。
 pub fn ffplay_auto() -> String {
-    let ff = ffmpeg_auto();
-    if !ff.is_empty()
-        && let Some(dir) = Path::new(&ff).parent()
+    cached_probe(&FFPLAY_CACHE, || {
+        if let Some(p) = ffplay_sibling_of(&ffmpeg_auto()) {
+            return p;
+        }
+        if let Some(core_ff) = yunx_core::download::ffmpeg_muxer::locate_ffmpeg()
+            && let Some(p) = ffplay_sibling_of(&core_ff.to_string_lossy())
+        {
+            return p;
+        }
+        find_in_path("ffplay").unwrap_or_default()
+    })
+}
+
+/// 按优先级解析有效 ffplay 路径：
+/// 1) 用户显式配置的 `settings.ffplayPath`；
+/// 2) 用户显式配置的 `settings.ffmpegPath` 同级目录；
+/// 3) 自动探测（`ffplay_auto()`，含 macOS `/opt/homebrew/bin`、`/usr/local/bin` 等）。
+pub fn ffplay_effective(core: Option<&CoreClient>) -> String {
+    let custom_ffplay = core
+        .and_then(|c| c.kv_get("settings.ffplayPath"))
+        .unwrap_or_else(|| get_custom_slot(&CUSTOM_FFPLAY_PATH));
+    let custom_ffmpeg = core
+        .and_then(|c| c.kv_get("settings.ffmpegPath"))
+        .unwrap_or_else(|| get_custom_slot(&CUSTOM_FFMPEG_PATH));
+    resolve_ffplay_path(&custom_ffplay, &custom_ffmpeg, ffplay_auto)
+}
+
+fn resolve_ffplay_path(
+    custom_ffplay: &str,
+    custom_ffmpeg: &str,
+    auto_probe: impl FnOnce() -> String,
+) -> String {
+    let fp = custom_ffplay.trim();
+    if !fp.is_empty() && Path::new(fp).is_file() {
+        return fp.to_string();
+    }
+    if let Some(sib) = ffplay_sibling_of(custom_ffmpeg) {
+        return sib;
+    }
+    auto_probe()
+}
+
+/// 平台常见外部工具目录兜底：macOS 从 Finder 启动 `.app` 时 `PATH` 往往只有 `/usr/bin:/bin`，
+/// 缺少 Homebrew (`/opt/homebrew/bin`、`/usr/local/bin`) 与 MacPorts (`/opt/local/bin`)。
+fn extra_bin_dirs() -> Vec<PathBuf> {
+    let mut dirs_out = Vec::new();
+    #[cfg(target_os = "macos")]
     {
-        let p = dir.join(if cfg!(target_os = "windows") {
-            "ffplay.exe"
-        } else {
-            "ffplay"
-        });
-        if p.is_file() {
-            return p.to_string_lossy().into_owned();
+        for d in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"] {
+            dirs_out.push(PathBuf::from(d));
+        }
+        if let Some(home) = dirs::home_dir() {
+            dirs_out.push(home.join(".local").join("bin"));
         }
     }
-    find_in_path("ffplay").unwrap_or_default()
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(home) = dirs::home_dir() {
+            dirs_out.push(home.join(".local").join("bin"));
+        }
+        for d in ["/usr/local/bin", "/usr/bin"] {
+            dirs_out.push(PathBuf::from(d));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        dirs_out.push(PathBuf::from(r"C:\ffmpeg\bin"));
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            dirs_out.push(PathBuf::from(local).join("Microsoft").join("WinGet").join("Links"));
+        }
+        if let Some(home) = dirs::home_dir() {
+            dirs_out.push(home.join("scoop").join("shims"));
+        }
+    }
+    dirs_out
 }
 
 pub fn find_in_path(name: &str) -> Option<String> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    let probe_dir = |dir: &Path| -> Option<String> {
         let p = dir.join(name);
         if p.is_file() {
             return Some(p.to_string_lossy().into_owned());
@@ -368,6 +462,19 @@ pub fn find_in_path(name: &str) -> Option<String> {
             if pe.is_file() {
                 return Some(pe.to_string_lossy().into_owned());
             }
+        }
+        None
+    };
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if let Some(found) = probe_dir(&dir) {
+                return Some(found);
+            }
+        }
+    }
+    for dir in extra_bin_dirs() {
+        if let Some(found) = probe_dir(&dir) {
+            return Some(found);
         }
     }
     None
@@ -407,7 +514,14 @@ pub fn apply_host_defaults(core: &CoreClient) {
         .kv_get_direct("settings.ffmpegPath")
         .filter(|s| !s.is_empty())
     {
+        set_custom_slot(&CUSTOM_FFMPEG_PATH, &ff);
         let _ = core.host_set_ffmpeg_direct(&ff);
+    }
+    if let Some(fp) = core
+        .kv_get_direct("settings.ffplayPath")
+        .filter(|s| !s.is_empty())
+    {
+        set_custom_slot(&CUSTOM_FFPLAY_PATH, &fp);
     }
 }
 
@@ -457,16 +571,31 @@ pub fn set_proxy(core: &CoreClient, mode: &str, host: &str, port: i32) -> Result
 
 pub fn set_ffmpeg(core: &CoreClient, path: &str) -> Result<Value, String> {
     core.ensure_open().map_err(|e| e.to_string())?;
-    let effective = if path.trim().is_empty() {
+    let trimmed = path.trim();
+    let effective = if trimmed.is_empty() {
         ffmpeg_auto()
     } else {
-        path.trim().to_string()
+        trimmed.to_string()
     };
     let res = core
         .host_set_ffmpeg_direct(&effective)
         .map_err(|e| e.to_string())?;
+    set_custom_slot(&CUSTOM_FFMPEG_PATH, trimmed);
     let _ = core.kv_put("settings.ffmpegPath", &effective);
     Ok(res)
+}
+
+pub fn set_ffplay(core: &CoreClient, path: &str) -> Result<String, String> {
+    core.ensure_open().map_err(|e| e.to_string())?;
+    let trimmed = path.trim();
+    if !trimmed.is_empty() && !Path::new(trimmed).is_file() {
+        return Err(format!("指定的 ffplay 文件不存在：{trimmed}"));
+    }
+    set_custom_slot(&CUSTOM_FFPLAY_PATH, trimmed);
+    core.kv_put("settings.ffplayPath", trimmed)
+        .map_err(|e| e.to_string())?;
+    invalidate_host_status_cache();
+    Ok(ffplay_effective(Some(core)))
 }
 
 /// 浏览器探测（带 30s TTL 缓存）：配置的自定义路径（settings.browserPath）优先于缓存探测结果，
@@ -497,6 +626,11 @@ pub fn host_status(core: &CoreClient) -> Value {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default()
     };
+    let ffplay_custom = core.kv_get("settings.ffplayPath").unwrap_or_default();
+    let ffplay_auto_path = ffplay_auto();
+    let ffplay_detected = resolve_ffplay_path(&ffplay_custom, &ffmpeg_detected, || {
+        ffplay_auto_path.clone()
+    });
     let browser = detect_browser_cached(&core.kv_get("settings.browserPath").unwrap_or_default());
     json!({
         "systemProxyHost": sys.as_ref().map(|s| s.0.as_str()).unwrap_or(""),
@@ -505,7 +639,10 @@ pub fn host_status(core: &CoreClient) -> Value {
         "ffmpegAuto": ffmpeg_auto_path,
         "ffmpegDetected": ffmpeg_detected,
         "ffmpegFound": !ffmpeg_detected.is_empty(),
-        "ffplayAuto": ffplay_auto(),
+        "ffplayPath": ffplay_custom,
+        "ffplayAuto": ffplay_auto_path,
+        "ffplayDetected": ffplay_detected,
+        "ffplayFound": !ffplay_detected.is_empty(),
         "browserPath": browser.unwrap_or_default(),
         "machineIdAvailable": !machine_id().is_empty(),
     })
@@ -867,5 +1004,39 @@ mod tests {
         // 唤醒阻塞在 accept 上的服务线程使其退出
         let _ = std::net::TcpStream::connect(addr);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn ffplay_resolution_prefers_custom_then_ffmpeg_sibling_then_auto() {
+        let dir = tempfile::tempdir().unwrap();
+        let ffplay_name = if cfg!(target_os = "windows") { "ffplay.exe" } else { "ffplay" };
+        let ffmpeg_name = if cfg!(target_os = "windows") { "ffmpeg.exe" } else { "ffmpeg" };
+
+        let sib_dir = dir.path().join("brew");
+        let custom_dir = dir.path().join("custom");
+        std::fs::create_dir_all(&sib_dir).unwrap();
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let sib_ffmpeg = sib_dir.join(ffmpeg_name);
+        let sib_ffplay = sib_dir.join(ffplay_name);
+        let custom_ffplay = custom_dir.join(ffplay_name);
+        std::fs::write(&sib_ffmpeg, b"").unwrap();
+        std::fs::write(&sib_ffplay, b"").unwrap();
+        std::fs::write(&custom_ffplay, b"").unwrap();
+
+        // 1. 显式自定义 ffplay 优先
+        let got = resolve_ffplay_path(
+            &custom_ffplay.to_string_lossy(),
+            &sib_ffmpeg.to_string_lossy(),
+            || "/auto/ffplay".into(),
+        );
+        assert_eq!(got, custom_ffplay.to_string_lossy());
+
+        // 2. 自定义 ffplay 为空或不存在时，回退到自定义 ffmpeg 同级目录
+        let got = resolve_ffplay_path("", &sib_ffmpeg.to_string_lossy(), || "/auto/ffplay".into());
+        assert_eq!(got, sib_ffplay.to_string_lossy());
+
+        // 3. 均未配置时，走自动探测回退
+        let got = resolve_ffplay_path("", "", || "/auto/ffplay".into());
+        assert_eq!(got, "/auto/ffplay");
     }
 }

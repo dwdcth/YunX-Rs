@@ -116,6 +116,19 @@
 
       <label class="form-control">
         <div class="flex items-center gap-2 mb-1">
+          <span class="label-text text-xs">ffplay 路径（留空自动查找系统 ffplay，优先同级 ffmpeg 目录）</span>
+          {% if ffplay_ok %}
+          <span class="badge badge-success badge-xs">已识别</span>
+          {% else %}
+          <span class="badge badge-warning badge-xs">未找到</span>
+          {% endif %}
+        </div>
+        <input type="text" name="ffplay_path" value="{{ ffplay_path_val }}"
+               class="input input-bordered input-sm mono" placeholder="留空自动查找系统 ffplay">
+      </label>
+
+      <label class="form-control">
+        <div class="flex items-center gap-2 mb-1">
           <span class="label-text text-xs">服务端 Chromium/Chrome 路径（留空自动探测，用于抖音无头解析）</span>
           {% if browser_ok %}
           <span class="badge badge-success badge-xs">已识别</span>

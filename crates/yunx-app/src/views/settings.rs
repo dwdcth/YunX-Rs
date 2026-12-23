@@ -33,6 +33,13 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
         app.ffmpeg_path_draft = s.clone();
         app.apply_ffmpeg_path(&s);
     }
+    if let Some(paths) = ui.file_dialog_result("set_ffplay_bin")
+        && let Some(p) = paths.first()
+    {
+        let s = p.to_string_lossy().into_owned();
+        app.ffplay_path_draft = s.clone();
+        app.apply_ffplay_path(&s);
+    }
     if let Some(paths) = ui.file_dialog_result("set_browser_bin")
         && let Some(p) = paths.first()
     {
@@ -77,6 +84,9 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                 }
                 if app.ffmpeg_path_draft.trim().is_empty() {
                     app.ffmpeg_path_autofilled = false;
+                }
+                if app.ffplay_path_draft.trim().is_empty() {
+                    app.ffplay_path_autofilled = false;
                 }
                 if app.browser_path_draft.trim().is_empty() {
                     app.browser_path_autofilled = false;
@@ -487,6 +497,8 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                 });
                 let ffmpeg_detected = app.detected_ffmpeg_path();
                 let ffmpeg_ok = !ffmpeg_detected.is_empty();
+                let ffplay_detected = app.detected_ffplay_path();
+                let ffplay_ok = !ffplay_detected.is_empty();
                 ui.container(card_style(&t)).children(|ui| {
                     ui.text("外部工具路径").font_semibold();
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -537,6 +549,31 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                         if ui.button("保存").primary().clicked() {
                             let p = app.ffmpeg_path_draft.clone();
                             app.apply_ffmpeg_path(&p);
+                        }
+                    });
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.row().w(Sizing::Fixed(156.0)).gap(6).items_center().children(|ui| {
+                            ui.text("ffplay 路径").text_sm();
+                            ui.badge(if ffplay_ok { "已识别" } else { "未找到" })
+                                .tone(if ffplay_ok { Tone::Success } else { Tone::Warning });
+                        });
+                        let r = ui
+                            .text_input(&mut app.ffplay_path_draft)
+                            .placeholder("留空自动查找系统 ffplay（优先同级 ffmpeg 目录）")
+                            .w_fill()
+                            .response();
+                        if r.focused() {
+                            app.text_editing = true;
+                        }
+                        if ui.button("浏览").outline().clicked() {
+                            ui.show_file_dialog(
+                                "set_ffplay_bin",
+                                FileDialog::open_file().title("选择 ffplay 可执行文件"),
+                            );
+                        }
+                        if ui.button("保存").primary().clicked() {
+                            let p = app.ffplay_path_draft.clone();
+                            app.apply_ffplay_path(&p);
                         }
                     });
                 });

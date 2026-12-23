@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use reqwest::blocking::Client;
 use yunx_core::{CoreClient, ShareFile};
 
-use crate::hostenv::{ffplay_auto, try_acquire_conn};
+use crate::hostenv::{ffplay_effective, try_acquire_conn};
 
 struct PreviewTarget {
     url: String,
@@ -199,9 +199,9 @@ pub fn preview_proxy_url(url: &str, referer: &str) -> Result<String, String> {
 }
 
 pub fn cloud_preview_play(core: &CoreClient, platform: &str, f: &ShareFile) -> Result<String, String> {
-    let exe = ffplay_auto();
+    let exe = ffplay_effective(Some(core));
     if exe.is_empty() {
-        return Err("未找到 ffplay".to_string());
+        return Err("未找到 ffplay，请在「设置 → 外部工具路径」中指定 ffplay 路径或安装 ffmpeg".to_string());
     }
     let res = core
         .cloud_stream_start(platform, f)
@@ -234,9 +234,9 @@ pub fn cloud_preview_play(core: &CoreClient, platform: &str, f: &ShareFile) -> R
 }
 
 pub fn preview_play_url(url: &str, referer: &str, title: &str) -> Result<String, String> {
-    let exe = ffplay_auto();
+    let exe = ffplay_effective(None);
     if exe.is_empty() {
-        return Err("未找到 ffplay".to_string());
+        return Err("未找到 ffplay，请在「设置 → 外部工具路径」中指定 ffplay 路径或安装 ffmpeg".to_string());
     }
     // 同上：ffplay 弹播放器窗口是产品本意，绝不加 CREATE_NO_WINDOW
     let mut cmd = Command::new(&exe);

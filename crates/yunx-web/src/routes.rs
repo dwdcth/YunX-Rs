@@ -995,8 +995,18 @@ async fn api_accounts_list_partial(State(state): State<Arc<AppState>>) -> Respon
 
 async fn page_settings(State(state): State<Arc<AppState>>) -> Response {
     let rt = state.runtime.clone();
-    let (settings, plugins, aria2_ok, aria2_val, ffmpeg_ok, ffmpeg_val, browser_ok, browser_val) =
-        tokio::task::spawn_blocking(move || {
+    let (
+        settings,
+        plugins,
+        aria2_ok,
+        aria2_val,
+        ffmpeg_ok,
+        ffmpeg_val,
+        ffplay_ok,
+        ffplay_val,
+        browser_ok,
+        browser_val,
+    ) = tokio::task::spawn_blocking(move || {
             let s = rt.core.settings_list().unwrap_or_default();
             let (p, _) = rt.plugins.lock().unwrap_or_else(|e| e.into_inner()).list();
 
@@ -1023,6 +1033,19 @@ async fn page_settings(State(state): State<Arc<AppState>>) -> Response {
                 ffmpeg_det
             };
 
+            let ffplay_det = hs
+                .get("ffplayDetected")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let ffplay_ok = !ffplay_det.is_empty();
+            let ffplay_custom = rt.core.kv_get("settings.ffplayPath").unwrap_or_default();
+            let ffplay_val = if !ffplay_custom.trim().is_empty() {
+                ffplay_custom.trim().to_string()
+            } else {
+                ffplay_det
+            };
+
             let bp = rt.core.kv_get("settings.browserPath").unwrap_or_default();
             let browser_det = yunx_cdp::find_chromium(if bp.trim().is_empty() {
                 None
@@ -1038,7 +1061,18 @@ async fn page_settings(State(state): State<Arc<AppState>>) -> Response {
                 browser_det
             };
 
-            (s, p, aria2_ok, aria2_val, ffmpeg_ok, ffmpeg_val, browser_ok, browser_val)
+            (
+                s,
+                p,
+                aria2_ok,
+                aria2_val,
+                ffmpeg_ok,
+                ffmpeg_val,
+                ffplay_ok,
+                ffplay_val,
+                browser_ok,
+                browser_val,
+            )
         })
         .await
         .unwrap_or_default();
@@ -1058,6 +1092,8 @@ async fn page_settings(State(state): State<Arc<AppState>>) -> Response {
     ctx.insert("aria2_path_val", &aria2_val);
     ctx.insert("ffmpeg_ok", &ffmpeg_ok);
     ctx.insert("ffmpeg_path_val", &ffmpeg_val);
+    ctx.insert("ffplay_ok", &ffplay_ok);
+    ctx.insert("ffplay_path_val", &ffplay_val);
     ctx.insert("browser_ok", &browser_ok);
     ctx.insert("browser_path_val", &browser_val);
     insert_bookmarks_ctx(&mut ctx, &state, "", "").await;
@@ -3318,6 +3354,8 @@ struct SettingsForm {
     #[serde(default)]
     ffmpeg_path: Option<String>,
     #[serde(default)]
+    ffplay_path: Option<String>,
+    #[serde(default)]
     browser_path: Option<String>,
     #[serde(default)]
     bt_trackers: String,
@@ -3366,6 +3404,9 @@ async fn api_settings_save(
         }
         if let Some(fp) = form.ffmpeg_path.as_deref() {
             let _ = yunx_host::set_ffmpeg(&rt.core, fp.trim());
+        }
+        if let Some(fpp) = form.ffplay_path.as_deref() {
+            let _ = yunx_host::set_ffplay(&rt.core, fpp.trim());
         }
         if let Some(bp) = form.browser_path.as_deref() {
             let trimmed = bp.trim();
@@ -3868,6 +3909,8 @@ mod tests {
         sctx.insert("aria2_path_val", "/usr/bin/aria2-next");
         sctx.insert("ffmpeg_ok", &true);
         sctx.insert("ffmpeg_path_val", "/usr/bin/ffmpeg");
+        sctx.insert("ffplay_ok", &true);
+        sctx.insert("ffplay_path_val", "/usr/bin/ffplay");
         sctx.insert("browser_ok", &true);
         sctx.insert("browser_path_val", "/usr/bin/chromium");
         sctx.insert(
