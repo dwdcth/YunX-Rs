@@ -35,6 +35,7 @@
 <!-- Add normal download modal -->
 <dialog id="add-dl-dialog" class="modal">
   <div class="modal-box max-w-2xl space-y-4">
+    <form method="dialog"><button class="btn btn-sm btn-circle btn-ghost yunx-modal-close" aria-label="关闭" title="关闭">✕</button></form>
     <h3 class="font-bold text-lg m-0">新建普通下载</h3>
     <p class="text-xs opacity-70 m-0">支持 HTTP/HTTPS、magnet:?、ed2k://、ftp/ftps/sftp、thunder/flashget/qqdl 及上传 .torrent / .metalink；多行输入可批量提交，每行一个链接</p>
 
@@ -42,7 +43,7 @@
           hx-post="/api/downloads/add"
           hx-target="#downloads-panel"
           hx-encoding="multipart/form-data"
-          hx-on::after-request="if(event.detail.successful) document.getElementById('add-dl-dialog').close()">
+          hx-on::after-request="window.yunxCloseModalIfOk('add-dl-dialog', event, this)">
       <input type="hidden" name="q" value="{{ q }}">
       <label class="form-control">
         <span class="label-text text-sm mb-1">下载链接（每行一个，支持批量；与上传文件二选一）</span>
@@ -83,11 +84,13 @@
       </div>
     </form>
   </div>
+  <form method="dialog" class="modal-backdrop"><button>关闭</button></form>
 </dialog>
 
 <!-- Clear completed modal -->
 <dialog id="clear-done-dialog" class="modal">
   <div class="modal-box">
+    <form method="dialog"><button class="btn btn-sm btn-circle btn-ghost yunx-modal-close" aria-label="关闭" title="关闭">✕</button></form>
     <h3 class="font-bold text-lg m-0">清理已完成任务</h3>
     <p class="text-sm opacity-70 mt-2">请选择仅移除列表记录，或同时删除对应的本地已下载文件。</p>
     <div class="modal-action">
@@ -102,11 +105,13 @@
               onclick="document.getElementById('clear-done-dialog').close()">移除并删文件</button>
     </div>
   </div>
+  <form method="dialog" class="modal-backdrop"><button>关闭</button></form>
 </dialog>
 
 <!-- Delete single task confirm modal（防误删服务器硬盘文件：先展示任务名与本地路径再二选一） -->
 <dialog id="del-dl-dialog" class="modal">
   <div class="modal-box">
+    <form method="dialog"><button class="btn btn-sm btn-circle btn-ghost yunx-modal-close" aria-label="关闭" title="关闭">✕</button></form>
     <h3 class="font-bold text-lg m-0">删除下载任务</h3>
     <div class="py-3 space-y-2 text-sm">
       <div class="flex gap-2">
@@ -132,6 +137,7 @@
               onclick="document.getElementById('del-dl-dialog').close()">移除并删除本地文件（危险）</button>
     </div>
   </div>
+  <form method="dialog" class="modal-backdrop"><button>关闭</button></form>
 </dialog>
 
 <script>

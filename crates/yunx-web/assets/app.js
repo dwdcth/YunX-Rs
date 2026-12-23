@@ -58,6 +58,33 @@
     ta.remove();
   }
 
+  function toastKindFromEvt(evt) {
+    var hdr = evt && evt.detail && evt.detail.xhr && evt.detail.xhr.getResponseHeader('X-YunX-Toast');
+    if (!hdr) return '';
+    try {
+      var data = JSON.parse(decodeURIComponent(hdr));
+      return (data && data.kind) || '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  // Close modal only when HTTP succeeded AND backend did not emit an error toast;
+  // optionally reset the form so stale links/inputs do not linger next time.
+  window.yunxCloseModalIfOk = function (dialogId, evt, formEl) {
+    if (!evt || !evt.detail || !evt.detail.successful) return;
+    if (toastKindFromEvt(evt) === 'error') return;
+    if (formEl && typeof formEl.reset === 'function') formEl.reset();
+    var dlg = document.getElementById(dialogId);
+    if (dlg && typeof dlg.close === 'function') dlg.close();
+  };
+
+  window.yunxResetIfOk = function (formEl, evt) {
+    if (!evt || !evt.detail || !evt.detail.successful) return;
+    if (toastKindFromEvt(evt) === 'error') return;
+    if (formEl && typeof formEl.reset === 'function') formEl.reset();
+  };
+
   // Listen for HTMX responses carrying X-YunX-Toast header (URL-encoded JSON {"text":..., "kind":...})
   document.addEventListener('htmx:afterRequest', function (evt) {
     var hdr = evt.detail.xhr && evt.detail.xhr.getResponseHeader('X-YunX-Toast');

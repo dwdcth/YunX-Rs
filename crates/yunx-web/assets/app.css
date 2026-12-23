@@ -265,3 +265,5 @@ html, body {
 }
 .htmx-indicator { display: none; }
 .htmx-request .htmx-indicator, .htmx-request.htmx-indicator { display: inline-flex; }
+.modal-box { position: relative; }
+.yunx-modal-close { position: absolute; right: 0.75rem; top: 0.75rem; }

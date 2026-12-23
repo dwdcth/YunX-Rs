@@ -112,7 +112,10 @@
 
     <!-- Tab 3: Paste Cookie / localStorage -->
     <div x-show="tab === 'cookie'" class="space-y-3" x-cloak>
-      <form class="space-y-3" hx-post="/api/accounts/cookie" hx-target="#accounts-list">
+      <form class="space-y-3"
+            hx-post="/api/accounts/cookie"
+            hx-target="#accounts-list"
+            hx-on::after-request="window.yunxResetIfOk(this, event)">
         <div class="flex flex-wrap gap-3 items-center">
           <select name="platform" class="select select-bordered select-sm w-56">
             {% for p in cdp_cloud_platforms %}
@@ -137,7 +140,10 @@
 
     <!-- Tab 4: Password login -->
     <div x-show="tab === 'password'" class="space-y-3" x-cloak>
-      <form class="space-y-3" hx-post="/api/accounts/password" hx-target="#accounts-list">
+      <form class="space-y-3"
+            hx-post="/api/accounts/password"
+            hx-target="#accounts-list"
+            hx-on::after-request="window.yunxResetIfOk(this, event)">
         <select name="platform" class="select select-bordered select-sm w-56">
           <option value="pan123">123云盘</option>
           <option value="guangya">光鸭云盘</option>

@@ -34,10 +34,11 @@
 <!-- 重命名弹窗：行内按钮 data-* 传参 → 弹窗表单 POST /api/drive/rename → 回包刷新列表 -->
 <dialog id="drive-rename-dialog" class="modal">
   <div class="modal-box max-w-lg">
+    <form method="dialog"><button class="btn btn-sm btn-circle btn-ghost yunx-modal-close" aria-label="关闭" title="关闭">✕</button></form>
     <h3 class="font-bold text-lg m-0">重命名</h3>
     <form class="space-y-3 mt-2"
           hx-post="/api/drive/rename" hx-target="#drive-panel"
-          hx-on::after-request="if(event.detail.successful) document.getElementById('drive-rename-dialog').close()">
+          hx-on::after-request="window.yunxCloseModalIfOk('drive-rename-dialog', event)">
       <input type="hidden" id="ren-platform" name="platform">
       <input type="hidden" id="ren-fid" name="fid">
       <input type="hidden" id="ren-fname" name="fname">
@@ -55,11 +56,13 @@
       </div>
     </form>
   </div>
+  <form method="dialog" class="modal-backdrop"><button>关闭</button></form>
 </dialog>
 
 <!-- 创建分享弹窗：提交后结果卡落入 #drive-share-result（链接 + 提取码 + 一键复制） -->
 <dialog id="drive-share-dialog" class="modal">
   <div class="modal-box max-w-lg space-y-3">
+    <form method="dialog"><button class="btn btn-sm btn-circle btn-ghost yunx-modal-close" aria-label="关闭" title="关闭">✕</button></form>
     <h3 class="font-bold text-lg m-0">创建分享链接</h3>
     <form class="space-y-3" id="drive-share-form"
           hx-post="/api/drive/share" hx-target="#drive-share-result">
@@ -94,6 +97,7 @@
     </form>
     <div id="drive-share-result"></div>
   </div>
+  <form method="dialog" class="modal-backdrop"><button>关闭</button></form>
 </dialog>
 
 <script>

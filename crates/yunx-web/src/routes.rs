@@ -3949,6 +3949,10 @@ mod tests {
         // W4：全局下载限速输入框存在且单位为 MB/s
         assert!(shtml.contains("name=\"speed_limit\""), "限速输入框应存在");
         assert!(shtml.contains("MB/s"), "限速输入框应标注 MB/s 单位");
+        assert!(shtml.contains("name=\"ffplay_path\""), "ffplay 路径输入框应存在");
+        // WebUI 弹窗统一右上角 ✕ 关闭按钮与点击遮罩关闭
+        assert!(shtml.contains("yunx-modal-close"), "WebUI 弹窗应含右上角关闭按钮");
+        assert!(shtml.contains("modal-backdrop"), "WebUI 弹窗应支持点击遮罩关闭");
         // #7 收藏夹闭环：搜索框 + 分类胶囊 + 手动添加表单 + 行内改分类 + 删除确认 + 去解析透传 pwd
         assert!(shtml.contains("/api/bookmarks/partial"), "收藏夹应含局部搜索路由");
         assert!(shtml.contains("/api/bookmarks/create"), "收藏夹应含手动添加表单路由");
