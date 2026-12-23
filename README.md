@@ -150,11 +150,13 @@ bash scripts/build-aria2-next-loong64.sh --version v3.1.5 --glibc 2.38
 - 支持通过 `YUNX_DESKTOP_DATA_DIR`、`YUNX_PREFS_USER_ROOT`、`YUNX_PREFS_NODE` 指定独立运行环境。
 - 测试模式自动落盘到临时目录（`/tmp/yunx-*-<pid>`），绝不触碰真实用户数据。
 
-## 上游同步
+## 上游同步与开发指南
+
+- 完整的上游同步分诊流程、Kotlin→Rust 地道改写规范、全链路性能优化、Crate 拆分边界与产品设计原则见 **[docs/ENGINEERING_GUIDE.md](docs/ENGINEERING_GUIDE.md)**（全局开发红线摘要见 **[AGENTS.md](AGENTS.md)**）。
 
 ```bash
 cd upstream/YunX-Desktop && git fetch && git checkout main && git pull --ff-only && cd ../..
-# 对照 upstream/YunX-Desktop 下的 Kotlin 变更，移植至 crates/yunx-core 对应模块
+# 按 docs/ENGINEERING_GUIDE.md 分诊对照上游变更，以地道 Rust 移植至对应 crate
 cargo test --workspace
 ```
 
