@@ -597,7 +597,7 @@ fn hash_range(file: &Path, start: i64, length: i64) -> Option<String> {
     while remaining > 0 {
         let want = (buf.len() as i64).min(remaining) as usize;
         let read = raf.read(&mut buf[..want]).ok()?;
-        if read <= 0 {
+        if read == 0 {
             break;
         }
         digest.update(&buf[..read]);

@@ -679,6 +679,18 @@ async fn dispatch(cmd: &str, req: &Value) -> CmdResult {
             })?;
             Ok(json!({"id": id}))
         }
+        "bookmark_update_category" => {
+            let id = req_i64(req, "id", 0);
+            let category = req_str(req, "category");
+            if id <= 0 || category.trim().is_empty() {
+                return Err("参数无效：缺少收藏 ID 或分类名".into());
+            }
+            let updated = db::global().bookmark_update_category(id, category.trim())?;
+            if updated == 0 {
+                return Err("收藏条目不存在，可能已被删除".into());
+            }
+            Ok(json!({"updated": true}))
+        }
         "bookmark_delete" => {
             db::global().bookmark_delete(req_i64(req, "id", 0))?;
             Ok(json!({"deleted": true}))

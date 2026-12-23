@@ -12,6 +12,7 @@ path = "src/main.rs"
 axum.workspace = true
 chrono.workspace = true
 dirs.workspace = true
+futures-core = "0.3"
 hex.workspace = true
 rand.workspace = true
 serde.workspace = true
@@ -19,6 +20,7 @@ serde_json.workspace = true
 sha2.workspace = true
 tera.workspace = true
 tokio.workspace = true
+tokio-util = { version = "0.7", features = ["io"] }
 url.workspace = true
 yunx-cdp = { path = "../yunx-cdp" }
 yunx-core = { path = "../yunx-core" }

@@ -1,0 +1,92 @@
+{% set bq = bookmark_q | default(value="") %}
+{% set bcat = bookmark_cat | default(value="") %}
+<div class="flex flex-wrap items-center justify-between gap-2">
+  <h2 class="font-bold text-base m-0">收藏夹（{{ bookmarks_total }}）</h2>
+  <span class="text-xs opacity-60">{% if bq or bcat %}筛选命中 {{ bookmarks_filtered_count }} 条{% endif %}</span>
+</div>
+
+<!-- 搜索框（GET /api/bookmarks/partial 局部刷新，#bookmarks-box 内替换） -->
+<form class="flex flex-wrap items-center gap-2"
+      hx-get="/api/bookmarks/partial" hx-target="#bookmarks-box">
+  <input type="hidden" name="cat" value="{{ bcat }}">
+  <input type="search" name="q" value="{{ bq }}" class="input input-bordered input-sm w-56"
+         placeholder="搜索标题 / 链接 / 平台…">
+  <button type="submit" class="btn btn-outline btn-sm">搜索</button>
+  {% if bq %}
+  <button type="button" class="btn btn-ghost btn-sm"
+          hx-get="/api/bookmarks/partial?cat={{ bcat | urlencode }}"
+          hx-target="#bookmarks-box">清除搜索</button>
+  {% endif %}
+</form>
+
+<!-- 分类胶囊 -->
+<div class="flex flex-wrap gap-1.5">
+  {% for c in bookmark_cats %}
+  <button type="button"
+          class="btn btn-xs {% if c.active %}btn-primary{% else %}btn-ghost{% endif %}"
+          hx-get="/api/bookmarks/partial?cat={{ c.name | urlencode }}&q={{ bq | urlencode }}"
+          hx-target="#bookmarks-box">{{ c.label }} {{ c.count }}</button>
+  {% endfor %}
+</div>
+
+<!-- 手动添加收藏 -->
+<form class="grid grid-cols-1 md:grid-cols-12 gap-2 items-end"
+      hx-post="/api/bookmarks/create" hx-target="#bookmarks-box">
+  <label class="form-control md:col-span-4">
+    <span class="label-text text-xs mb-1">链接</span>
+    <input type="text" name="link" class="input input-bordered input-sm mono"
+           placeholder="https://pan.quark.cn/s/…" required>
+  </label>
+  <label class="form-control md:col-span-3">
+    <span class="label-text text-xs mb-1">标题（可选）</span>
+    <input type="text" name="title" class="input input-bordered input-sm" placeholder="留空展示链接">
+  </label>
+  <label class="form-control md:col-span-2">
+    <span class="label-text text-xs mb-1">提取码（可选）</span>
+    <input type="text" name="pwd" class="input input-bordered input-sm mono" placeholder="可选">
+  </label>
+  <label class="form-control md:col-span-2">
+    <span class="label-text text-xs mb-1">分类</span>
+    <input type="text" name="category" value="分享" list="bookmark-cat-options"
+           class="input input-bordered input-sm">
+  </label>
+  <button type="submit" class="btn btn-primary btn-sm md:col-span-1">添加</button>
+</form>
+<datalist id="bookmark-cat-options">
+  {% for c in bookmark_cats %}{% if c.name %}<option value="{{ c.name }}"></option>{% endif %}{% endfor %}
+</datalist>
+
+{% if bookmarks | length == 0 %}
+  <div class="text-xs opacity-60">{% if bq or bcat %}没有匹配的收藏条目{% else %}暂无收藏条目{% endif %}</div>
+{% else %}
+  <div class="space-y-2">
+    {% for b in bookmarks %}
+    <div class="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-lg" style="background: oklch(var(--b2));">
+      <div class="min-w-0 flex-1">
+        <div class="flex items-center gap-2 min-w-0">
+          {% if b.platform %}<span class="badge badge-outline badge-xs">{{ b.platform }}</span>{% endif %}
+          <span class="badge badge-ghost badge-xs">{{ b.category }}</span>
+          <div class="text-sm font-medium truncate">{% if b.title %}{{ b.title }}{% else %}{{ b.link }}{% endif %}</div>
+        </div>
+        <div class="text-xs opacity-60 mono truncate">{{ b.link }}{% if b.pwd %} · 提取码 {{ b.pwd }}{% endif %}</div>
+      </div>
+      <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+        <form class="flex items-center gap-1" hx-post="/api/bookmarks/category" hx-target="#bookmarks-box">
+          <input type="hidden" name="id" value="{{ b.id }}">
+          <input type="hidden" name="q" value="{{ bq }}">
+          <input type="hidden" name="cat" value="{{ bcat }}">
+          <input type="text" name="category" value="{{ b.category }}" list="bookmark-cat-options"
+                 class="input input-bordered input-xs w-24" title="修改分类">
+          <button type="submit" class="btn btn-ghost btn-xs">改分类</button>
+        </form>
+        <a href="/?q={{ b.link | urlencode }}&pwd={{ b.pwd | urlencode }}" class="btn btn-outline btn-xs">去解析</a>
+        <button type="button" class="btn btn-ghost btn-xs text-error"
+                hx-post="/api/bookmarks/delete"
+                hx-vals='{"id":"{{ b.id }}","q": {{ bq | json_encode() }}, "cat": {{ bcat | json_encode() }}}'
+                hx-confirm='确定删除收藏「{% if b.title %}{{ b.title }}{% else %}{{ b.link }}{% endif %}」吗？此操作不可恢复'
+                hx-target="#bookmarks-box">删除</button>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+{% endif %}

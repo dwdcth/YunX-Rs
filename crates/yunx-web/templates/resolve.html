@@ -21,11 +21,11 @@
     </div>
 
     <textarea name="input" rows="3" class="textarea textarea-bordered w-full mono text-sm"
-              placeholder="粘贴夸克 / UC / 百度 / 139 / 123 / 115 / 光鸭 / 蓝奏 / 迅雷分享，或 B站/抖音/小红书、magnet:?、ftp://、ftps://、sftp://、thunder://、flashget://、qqdl://、GitHub 链接…"></textarea>
+              placeholder="粘贴夸克 / UC / 百度 / 139 / 123 / 115 / 光鸭 / 蓝奏 / 迅雷分享，或 B站/抖音/小红书、magnet:?、ftp://、ftps://、sftp://、thunder://、flashget://、qqdl://、GitHub 链接…">{{ prefill_input | default(value="") }}</textarea>
 
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="flex flex-wrap items-center gap-2">
-        <input type="text" name="pwd" class="input input-bordered input-sm w-36" placeholder="提取码（可选）">
+        <input type="text" name="pwd" class="input input-bordered input-sm w-36" placeholder="提取码（可选）" value="{{ prefill_pwd | default(value="") }}">
         <div class="flex items-center gap-1.5">
           <input type="text" id="resolve-save-dir" name="save_dir"
                  value="{{ default_dir }}"

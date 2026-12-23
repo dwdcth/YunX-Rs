@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -9,6 +9,11 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use yunx_core::CoreClient;
+
+use crate::hostenv::{reject_over_limit, try_acquire_conn};
+
+/// 扩展桥并发连接计数（accept 线程抢槽，超限快速 503 关连接不 spawn 线程）。
+static BRIDGE_CONN_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BridgeDecision {
@@ -64,10 +69,19 @@ impl BrowserBridge {
             .name("yunx-bridge".to_string())
             .spawn(move || {
                 for stream in listener.incoming().flatten() {
+                    // 抢并发槽在 accept 线程内完成：超限连接不 spawn 线程，直接 503 关连接
+                    let Some(guard) = try_acquire_conn(&BRIDGE_CONN_ACTIVE) else {
+                        reject_over_limit(stream);
+                        continue;
+                    };
                     let b = b_srv.clone();
                     let core = core.clone();
                     let cb = on_hook.clone();
-                    std::thread::spawn(move || handle_conn(stream, b, core, cb));
+                    std::thread::spawn(move || {
+                        // RAII：连接处理完（含 /hook 120s 等待超时）自动归还并发槽
+                        let _guard = guard;
+                        handle_conn(stream, b, core, cb);
+                    });
                 }
             });
         Some(bridge)

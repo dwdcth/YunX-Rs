@@ -1,16 +1,20 @@
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
+use futures_core::Stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tera::Context as TeraCtx;
+use tokio_util::io::ReaderStream;
 use yunx_core::{json_error, json_ok};
 use yunx_downloadd::IfExists;
 
@@ -71,6 +75,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/resolve", post(api_resolve))
         .route("/api/history/clear", post(api_history_clear))
         .route("/api/bookmarks/add", post(api_bookmark_add))
+        .route("/api/bookmarks/partial", get(api_bookmarks_partial))
+        .route("/api/bookmarks/create", post(api_bookmarks_create))
+        .route("/api/bookmarks/category", post(api_bookmarks_category))
+        .route("/api/bookmarks/delete", post(api_bookmarks_delete))
         .route("/api/share/open", post(api_share_open))
         .route("/api/share/nav", post(api_share_nav))
         .route("/api/share/download-one", post(api_share_download_one))
@@ -82,9 +90,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/downloads/add", post(api_downloads_add))
         .route("/api/downloads/submit-url", post(api_downloads_submit_url))
         .route("/api/downloads/action", post(api_downloads_action))
+        .route("/api/downloads/speed-limit", post(api_downloads_speed_limit))
         .route("/api/drive/files", get(api_drive_files).post(api_drive_files))
         .route("/api/drive/mkdir", post(api_drive_mkdir))
         .route("/api/drive/download", post(api_drive_download))
+        .route("/api/drive/download-batch", post(api_drive_download_batch))
         .route("/api/drive/delete", post(api_drive_delete))
         .route("/api/drive/rename", post(api_drive_rename))
         .route("/api/drive/share", post(api_drive_share))
@@ -221,9 +231,16 @@ fn percent_encode_header(s: &str) -> String {
     out
 }
 
-fn safe_dir(state: &AppState, requested: &str) -> Result<String, String> {
-    let fallback = state.runtime.default_save_dir();
-    resolve_safe_save_dir(requested, state.config.download_root.as_deref(), &fallback)
+async fn safe_dir(state: &AppState, requested: &str) -> Result<String, String> {
+    let requested = requested.to_string();
+    let root = state.config.download_root.clone();
+    let rt = state.runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        let fallback = rt.default_save_dir();
+        resolve_safe_save_dir(&requested, root.as_deref(), &fallback)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()))
 }
 
 fn is_authed_or_token(state: &AppState, headers: &HeaderMap, token: Option<&str>) -> bool {
@@ -265,16 +282,7 @@ fn serve_cached_asset(
     headers: &HeaderMap,
 ) -> Response {
     let etag = etag_cell.get_or_init(|| compute_asset_etag(body));
-    let matched = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| {
-            v.split(',').any(|tag| {
-                let t = tag.trim();
-                t == "*" || t == etag.as_str() || t.strip_prefix("W/") == Some(etag.as_str())
-            })
-        })
-        .unwrap_or(false);
+    let matched = etag_matches(headers, etag);
     let mut resp = if matched {
         (StatusCode::NOT_MODIFIED, "").into_response()
     } else {
@@ -293,6 +301,20 @@ fn serve_cached_asset(
         HeaderValue::from_static("public, max-age=86400, immutable"),
     );
     resp
+}
+
+/// If-None-Match 协商缓存匹配：支持 `*`、强校验精确匹配与 `W/` 弱校验前缀。
+fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            v.split(',').any(|tag| {
+                let t = tag.trim();
+                t == "*" || t == etag || t.strip_prefix("W/") == Some(etag)
+            })
+        })
+        .unwrap_or(false)
 }
 
 static ETAG_DAISYUI: OnceLock<String> = OnceLock::new();
@@ -409,7 +431,10 @@ async fn download_cli_default(
     if !is_authed_or_token(&state, &headers, q.token.as_deref()) {
         return (StatusCode::UNAUTHORIZED, "未授权下载 yunx-cli").into_response();
     }
-    let entries = state.config.resolve_cli_downloads();
+    let cfg = state.config.clone();
+    let entries = tokio::task::spawn_blocking(move || cfg.resolve_cli_downloads())
+        .await
+        .unwrap_or_default();
     let Some(first) = entries.first() else {
         return (
             StatusCode::NOT_FOUND,
@@ -417,7 +442,7 @@ async fn download_cli_default(
         )
             .into_response();
     };
-    stream_file_download(&first.path, &first.name)
+    stream_file_download(&first.path, &first.name, &headers).await
 }
 
 async fn download_cli_named(
@@ -429,45 +454,164 @@ async fn download_cli_named(
     if !is_authed_or_token(&state, &headers, q.token.as_deref()) {
         return (StatusCode::UNAUTHORIZED, "未授权下载 yunx-cli").into_response();
     }
-    let entries = state.config.resolve_cli_downloads();
+    let cfg = state.config.clone();
+    let entries = tokio::task::spawn_blocking(move || cfg.resolve_cli_downloads())
+        .await
+        .unwrap_or_default();
     let Some(ent) = entries.into_iter().find(|e| e.name == name) else {
         return (StatusCode::NOT_FOUND, "未找到指定的 yunx-cli 文件").into_response();
     };
-    stream_file_download(&ent.path, &ent.name)
+    stream_file_download(&ent.path, &ent.name, &headers).await
 }
 
-fn stream_file_download(path: &std::path::Path, name: &str) -> Response {
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            let mut resp = Response::new(Body::from(bytes));
-            resp.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/octet-stream"),
-            );
-            let disp = format!("attachment; filename=\"{name}\"");
-            if let Ok(hv) = HeaderValue::from_str(&disp) {
-                resp.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
-            }
-            resp
-        }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("读取文件失败: {e}"),
-        )
-            .into_response(),
+/// 文件 ETag：由 (文件长度, mtime 秒) 派生的强校验值。元数据不变即可命中 304。
+fn file_etag(len: u64, modified_secs: u64) -> String {
+    format!("\"yunx-file-{len:x}-{modified_secs:x}\"")
+}
+
+/// 流式文件响应体：ReaderStream 读完后随 drop 清理临时文件（Windows 上句柄关闭后才可删除）。
+struct CleanupStream {
+    inner: Pin<Box<ReaderStream<tokio::fs::File>>>,
+    cleanup: Option<std::path::PathBuf>,
+}
+
+impl Stream for CleanupStream {
+    type Item = std::io::Result<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
     }
+}
+
+impl Drop for CleanupStream {
+    fn drop(&mut self) {
+        if let Some(p) = self.cleanup.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// 异步流式文件下载：`tokio::fs::metadata` + `File` + 64 KiB 分块 ReaderStream，
+/// 精确 Content-Length，ETag=(len, mtime_secs)，`Cache-Control: private, no-cache`；
+/// If-None-Match 命中时只做元数据探测并回 304（不打开/读取文件内容）。
+async fn stream_file_download(
+    path: &std::path::Path,
+    name: &str,
+    headers: &HeaderMap,
+) -> Response {
+    stream_file_download_opts(path, name, headers, None).await
+}
+
+async fn stream_file_download_opts(
+    path: &std::path::Path,
+    name: &str,
+    headers: &HeaderMap,
+    cleanup: Option<std::path::PathBuf>,
+) -> Response {
+    let meta = match tokio::fs::metadata(path).await {
+        Ok(m) => m,
+        Err(e) => {
+            if let Some(p) = cleanup {
+                let _ = tokio::fs::remove_file(p).await;
+            }
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("读取文件失败: {e}"),
+            )
+                .into_response();
+        }
+    };
+    let len = meta.len();
+    let modified_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let etag = file_etag(len, modified_secs);
+
+    let mut resp = if etag_matches(headers, &etag) {
+        // 命中协商缓存：零磁盘内容读取，直接 304 空体；临时文件在无句柄时立即清理
+        if let Some(p) = cleanup {
+            let _ = tokio::fs::remove_file(p).await;
+        }
+        (StatusCode::NOT_MODIFIED, Body::empty()).into_response()
+    } else {
+        let file = match tokio::fs::File::open(path).await {
+            Ok(f) => f,
+            Err(e) => {
+                if let Some(p) = cleanup {
+                    let _ = tokio::fs::remove_file(p).await;
+                }
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("读取文件失败: {e}"),
+                )
+                    .into_response();
+            }
+        };
+        let stream = ReaderStream::with_capacity(file, 64 * 1024);
+        let body = match cleanup {
+            Some(p) => Body::from_stream(CleanupStream {
+                inner: Box::pin(stream),
+                cleanup: Some(p),
+            }),
+            None => Body::from_stream(stream),
+        };
+        let mut r = Response::new(body);
+        let h = r.headers_mut();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        if let Ok(hv) = HeaderValue::from_str(&len.to_string()) {
+            h.insert(header::CONTENT_LENGTH, hv);
+        }
+        let disp = format!("attachment; filename=\"{name}\"");
+        if let Ok(hv) = HeaderValue::from_str(&disp) {
+            h.insert(header::CONTENT_DISPOSITION, hv);
+        }
+        r
+    };
+
+    let h = resp.headers_mut();
+    if let Ok(hv) = HeaderValue::from_str(&etag) {
+        h.insert(header::ETAG, hv);
+    }
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
+    resp
 }
 
 // ---- Main Pages ----
 
-async fn page_resolve(State(state): State<Arc<AppState>>) -> Response {
+#[derive(Deserialize)]
+struct ResolvePageQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    pwd: Option<String>,
+}
+
+async fn page_resolve(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ResolvePageQuery>,
+) -> Response {
     let rt = state.runtime.clone();
     let history = tokio::task::spawn_blocking(move || rt.core.link_history_list().unwrap_or_default())
         .await
         .unwrap_or_default();
     let mut ctx = base_ctx(&state, "resolve");
-    ctx.insert("default_dir", &safe_dir(&state, "").unwrap_or_default());
+    ctx.insert(
+        "default_dir",
+        &safe_dir(&state, "").await.unwrap_or_default(),
+    );
     ctx.insert("history", &history);
+    // 收藏夹「去解析」透传：GET /?q=<链接>&pwd=<提取码> 自动预填输入框
+    ctx.insert("prefill_input", &query.q.unwrap_or_default());
+    ctx.insert("prefill_pwd", &query.pwd.unwrap_or_default());
     render_html(&state, "resolve.html", &ctx)
 }
 
@@ -485,7 +629,10 @@ async fn page_downloads(
     let filter = q.filter.unwrap_or_else(|| "all".to_string());
     let search = q.q.unwrap_or_default();
     let mut ctx = build_downloads_ctx(&state, &filter, &search).await;
-    ctx.insert("default_dir", &safe_dir(&state, "").unwrap_or_default());
+    ctx.insert(
+        "default_dir",
+        &safe_dir(&state, "").await.unwrap_or_default(),
+    );
     render_html(&state, "downloads.html", &ctx)
 }
 
@@ -501,14 +648,35 @@ async fn api_downloads_partial(
 
 async fn build_downloads_ctx(state: &AppState, filter: &str, q: &str) -> TeraCtx {
     let rt = state.runtime.clone();
-    let (cloud, normal, aria2) = tokio::task::spawn_blocking(move || {
-        let cloud = rt.core.download_list().map(|r| r.tasks).unwrap_or_default();
-        let normal = rt.normal_dl.list().unwrap_or_default();
-        let aria2 = rt.normal_dl.aria2_status();
-        (cloud, normal, aria2)
-    })
-    .await
-    .unwrap_or_default();
+    let download_root = state.config.download_root.clone();
+    let (cloud, normal, aria2, speed_limit_bytes, disk_free) =
+        tokio::task::spawn_blocking(move || {
+            let cloud = rt.core.download_list().map(|r| r.tasks).unwrap_or_default();
+            let normal = rt.normal_dl.list().unwrap_or_default();
+            let aria2 = rt.normal_dl.aria2_status();
+            let speed_limit_bytes = rt
+                .core
+                .settings_list()
+                .map(|s| s.download_speed_limit)
+                .unwrap_or(0)
+                .max(0);
+            // 磁盘可用空间：下载根目录（jail）优先，否则默认保存目录，空则回退系统临时目录
+            let probe_dir = match download_root {
+                Some(root) => root,
+                None => {
+                    let d = rt.default_save_dir();
+                    if d.trim().is_empty() {
+                        std::env::temp_dir()
+                    } else {
+                        std::path::PathBuf::from(d.trim())
+                    }
+                }
+            };
+            let disk_free = yunx_host::disk_free_bytes(&probe_dir);
+            (cloud, normal, aria2, speed_limit_bytes, disk_free)
+        })
+        .await
+        .unwrap_or_default();
 
     let mut active_count = 0usize;
     let mut done_count = 0usize;
@@ -659,7 +827,75 @@ async fn build_downloads_ctx(state: &AppState, filter: &str, q: &str) -> TeraCtx
         },
     );
     ctx.insert("aria2", &aria2);
+    // #6-web 快捷限速：当前限速状态 + 预设档位高亮 + 自定义值提示
+    ctx.insert("speed_limit_bytes", &speed_limit_bytes);
+    ctx.insert("speed_limit_mb_text", &speed_limit_mb_text(speed_limit_bytes));
+    ctx.insert("speed_limit_presets", &speed_limit_presets(speed_limit_bytes));
+    ctx.insert(
+        "speed_limit_is_custom",
+        &speed_limit_is_custom(speed_limit_bytes),
+    );
+    // #8-web 磁盘可用空间徽章：<5GiB 高亮告警
+    ctx.insert("disk_free_text", &fmt_disk_free(disk_free));
+    ctx.insert("disk_free_low", &disk_free_is_low(disk_free));
     ctx
+}
+
+/// 快捷限速预设档位（MB/s；0 = 不限速）。
+const SPEED_PRESET_MBS: &[i64] = &[0, 2, 5, 10];
+
+fn speed_limit_is_custom(limit_bytes: i64) -> bool {
+    limit_bytes > 0
+        && !SPEED_PRESET_MBS
+            .iter()
+            .any(|mb| mb * 1024 * 1024 == limit_bytes)
+}
+
+/// 预设档位视图：`{mb, label, active}`；字节完全相等时高亮当前档位（0 档对应不限速）。
+fn speed_limit_presets(limit_bytes: i64) -> Vec<Value> {
+    SPEED_PRESET_MBS
+        .iter()
+        .map(|mb| {
+            let active = if *mb == 0 {
+                limit_bytes <= 0
+            } else {
+                limit_bytes == mb * 1024 * 1024
+            };
+            json!({
+                "mb": mb,
+                "label": if *mb == 0 { "不限".to_string() } else { format!("{mb} MB/s") },
+                "active": active,
+            })
+        })
+        .collect()
+}
+
+/// 磁盘可用空间展示文本（None → 未知态；GB/MB/KB 自动换算）。
+pub(crate) fn fmt_disk_free(bytes: Option<u64>) -> String {
+    match bytes {
+        Some(n) => format!("磁盘可用 {}", fmt_free_size(n)),
+        None => "磁盘可用空间未知".to_string(),
+    }
+}
+
+fn fmt_free_size(n: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if n as f64 >= GIB {
+        format!("{:.1} GB", n as f64 / GIB)
+    } else if n as f64 >= MIB {
+        format!("{:.1} MB", n as f64 / MIB)
+    } else if n >= 1024 {
+        format!("{:.1} KB", n as f64 / 1024.0)
+    } else {
+        format!("{n} B")
+    }
+}
+
+/// 磁盘可用空间是否低于 5 GiB 警戒线（None 不告警）。
+pub(crate) fn disk_free_is_low(bytes: Option<u64>) -> bool {
+    const LOW_THRESHOLD: u64 = 5 * 1024 * 1024 * 1024;
+    matches!(bytes, Some(n) if n < LOW_THRESHOLD)
 }
 
 /// 列表排序权重：下载中(1) → 暂停(2) → 失败(4) → 已完成(3)，让失败任务排在完成之前便于处置。
@@ -729,7 +965,11 @@ async fn page_accounts(State(state): State<Arc<AppState>>) -> Response {
         .collect();
     ctx.insert("cdp_cloud_platforms", &cdp_cloud);
     ctx.insert("cdp_video_platforms", &cdp_video);
-    ctx.insert("cli_downloads", &state.config.resolve_cli_downloads());
+    let cfg = state.config.clone();
+    let cli_downloads = tokio::task::spawn_blocking(move || cfg.resolve_cli_downloads())
+        .await
+        .unwrap_or_default();
+    ctx.insert("cli_downloads", &cli_downloads);
     render_html(&state, "accounts.html", &ctx)
 }
 
@@ -755,11 +995,10 @@ async fn api_accounts_list_partial(State(state): State<Arc<AppState>>) -> Respon
 
 async fn page_settings(State(state): State<Arc<AppState>>) -> Response {
     let rt = state.runtime.clone();
-    let (settings, plugins, bookmarks, aria2_ok, aria2_val, ffmpeg_ok, ffmpeg_val, browser_ok, browser_val) =
+    let (settings, plugins, aria2_ok, aria2_val, ffmpeg_ok, ffmpeg_val, browser_ok, browser_val) =
         tokio::task::spawn_blocking(move || {
             let s = rt.core.settings_list().unwrap_or_default();
             let (p, _) = rt.plugins.lock().unwrap_or_else(|e| e.into_inner()).list();
-            let b = rt.core.bookmark_list().unwrap_or_default();
 
             let aria2 = rt.normal_dl.aria2_status();
             let aria2_ok = aria2.found && !aria2.bin_path.is_empty();
@@ -799,7 +1038,7 @@ async fn page_settings(State(state): State<Arc<AppState>>) -> Response {
                 browser_det
             };
 
-            (s, p, b, aria2_ok, aria2_val, ffmpeg_ok, ffmpeg_val, browser_ok, browser_val)
+            (s, p, aria2_ok, aria2_val, ffmpeg_ok, ffmpeg_val, browser_ok, browser_val)
         })
         .await
         .unwrap_or_default();
@@ -810,15 +1049,18 @@ async fn page_settings(State(state): State<Arc<AppState>>) -> Response {
         "speed_limit_mb",
         &speed_limit_mb_text(settings.download_speed_limit),
     );
-    ctx.insert("download_dir", &safe_dir(&state, "").unwrap_or_default());
+    ctx.insert(
+        "download_dir",
+        &safe_dir(&state, "").await.unwrap_or_default(),
+    );
     ctx.insert("plugins", &plugins);
-    ctx.insert("bookmarks", &bookmarks);
     ctx.insert("aria2_ok", &aria2_ok);
     ctx.insert("aria2_path_val", &aria2_val);
     ctx.insert("ffmpeg_ok", &ffmpeg_ok);
     ctx.insert("ffmpeg_path_val", &ffmpeg_val);
     ctx.insert("browser_ok", &browser_ok);
     ctx.insert("browser_path_val", &browser_val);
+    insert_bookmarks_ctx(&mut ctx, &state, "", "").await;
     render_html(&state, "settings.html", &ctx)
 }
 
@@ -831,11 +1073,19 @@ struct DirQuery {
 }
 
 async fn api_dirs(State(state): State<Arc<AppState>>, Query(q): Query<DirQuery>) -> Response {
-    let fallback = state.runtime.default_save_dir();
     let req = q.path.unwrap_or_default();
+    let root = state.config.download_root.clone();
+    let rt = state.runtime.clone();
+    let (listed, fallback) = tokio::task::spawn_blocking(move || {
+        let fallback = rt.default_save_dir();
+        let res = list_subdirs(&req, root.as_deref(), &fallback);
+        (res, fallback)
+    })
+    .await
+    .unwrap_or_else(|e| (Err(e.to_string()), String::new()));
     let mut ctx = TeraCtx::new();
     ctx.insert("target", &q.target);
-    match list_subdirs(&req, state.config.download_root.as_deref(), &fallback) {
+    match listed {
         Ok((current, parent, entries)) => {
             ctx.insert("current", &current);
             ctx.insert("parent", &parent);
@@ -870,7 +1120,7 @@ async fn api_resolve(State(state): State<Arc<AppState>>, Form(form): Form<Resolv
         ctx.insert("error", "请输入链接");
         return render_html(&state, "partials/resolve_result.html", &ctx);
     }
-    let save_dir = match safe_dir(&state, &form.save_dir) {
+    let save_dir = match safe_dir(&state, &form.save_dir).await {
         Ok(d) => d,
         Err(e) => {
             ctx.insert("error", &e);
@@ -1104,6 +1354,8 @@ async fn api_history_clear(State(state): State<Arc<AppState>>) -> Response {
     render_html_toast(&state, "partials/resolve_result.html", &ctx, "历史已清空", "info")
 }
 
+// ---- Bookmarks ----
+
 #[derive(Deserialize)]
 struct BookmarkForm {
     link: String,
@@ -1113,20 +1365,311 @@ struct BookmarkForm {
     platform: String,
     #[serde(default)]
     pwd: String,
+    #[serde(default)]
+    category: String,
 }
 
+/// 兼容既有 resolve_result.html 的 `hx-post="/api/bookmarks/add" hx-swap="none"`：
+/// 只回 toast 头（空体），不改变调用方契约。
 async fn api_bookmark_add(
     State(state): State<Arc<AppState>>,
     Form(form): Form<BookmarkForm>,
 ) -> Response {
+    let has_category = !form.category.trim().is_empty();
+    let category = if has_category {
+        form.category.trim().to_string()
+    } else {
+        "分享".to_string()
+    };
     let core = state.runtime.core.clone();
     let res = tokio::task::spawn_blocking(move || {
-        core.bookmark_add(&form.link, &form.title, &form.platform, &form.pwd, "分享")
+        core.bookmark_add(&form.link, &form.title, &form.platform, &form.pwd, &category)
     })
     .await;
     match res {
         Ok(Ok(v)) if json_ok(&v) => toast_only("已加入收藏夹", "success"),
         _ => toast_only("收藏失败", "error"),
+    }
+}
+
+/// 收藏分类胶囊：去重并按首次出现顺序排列，前置「全部」。
+fn bookmark_categories(all: &[yunx_core::BookmarkItem], active_cat: &str) -> Vec<Value> {
+    let mut names: Vec<String> = Vec::new();
+    for b in all {
+        let c = b.category.trim();
+        if !c.is_empty() && !names.iter().any(|n| n == c) {
+            names.push(c.to_string());
+        }
+    }
+    let mut out = vec![json!({
+        "name": "",
+        "label": "全部",
+        "count": all.len(),
+        "active": active_cat.is_empty(),
+    })];
+    for name in names {
+        let count = all.iter().filter(|b| b.category.trim() == name).count();
+        out.push(json!({
+            "name": name,
+            "label": name,
+            "count": count,
+            "active": active_cat == name,
+        }));
+    }
+    out
+}
+
+/// 收藏筛选纯函数：分类精确匹配 + 关键词大小写不敏感匹配标题/链接/平台/分类。
+fn filter_bookmarks(
+    all: &[yunx_core::BookmarkItem],
+    q: &str,
+    cat: &str,
+) -> Vec<yunx_core::BookmarkItem> {
+    let needle = q.trim().to_lowercase();
+    let cat_trim = cat.trim();
+    all.iter()
+        .filter(|b| cat_trim.is_empty() || b.category.trim() == cat_trim)
+        .filter(|b| {
+            needle.is_empty()
+                || [
+                    b.title.as_str(),
+                    b.link.as_str(),
+                    b.platform.as_str(),
+                    b.category.as_str(),
+                ]
+                .iter()
+                .any(|s| s.to_lowercase().contains(&needle))
+        })
+        .cloned()
+        .collect()
+}
+
+async fn insert_bookmarks_ctx(ctx: &mut TeraCtx, state: &AppState, q: &str, cat: &str) {
+    let rt = state.runtime.clone();
+    let all = tokio::task::spawn_blocking(move || rt.core.bookmark_list().unwrap_or_default())
+        .await
+        .unwrap_or_default();
+    let filtered = filter_bookmarks(&all, q, cat);
+    ctx.insert("bookmarks", &filtered);
+    ctx.insert("bookmarks_total", &all.len());
+    ctx.insert("bookmarks_filtered_count", &filtered.len());
+    ctx.insert("bookmark_cats", &bookmark_categories(&all, cat.trim()));
+    ctx.insert("bookmark_q", q.trim());
+    ctx.insert("bookmark_cat", cat.trim());
+}
+
+async fn build_bookmarks_ctx(state: &AppState, q: &str, cat: &str) -> TeraCtx {
+    let mut ctx = TeraCtx::new();
+    insert_bookmarks_ctx(&mut ctx, state, q, cat).await;
+    ctx
+}
+
+#[derive(Deserialize)]
+struct BookmarkQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    cat: String,
+}
+
+async fn api_bookmarks_partial(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<BookmarkQuery>,
+) -> Response {
+    let ctx = build_bookmarks_ctx(&state, &query.q, &query.cat).await;
+    render_html(&state, "partials/bookmarks_list.html", &ctx)
+}
+
+#[derive(Deserialize)]
+struct BookmarkCreateForm {
+    link: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    pwd: String,
+    #[serde(default)]
+    category: String,
+}
+
+async fn api_bookmarks_create(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<BookmarkCreateForm>,
+) -> Response {
+    let link = form.link.trim().to_string();
+    if link.is_empty() {
+        let ctx = build_bookmarks_ctx(&state, "", "").await;
+        return render_html_toast(
+            &state,
+            "partials/bookmarks_list.html",
+            &ctx,
+            "请填写收藏链接",
+            "error",
+        );
+    }
+    let title = form.title.trim().to_string();
+    let parsed = yunx_core::share_link::parse_share(&link);
+    let platform = parsed
+        .as_ref()
+        .map(|p| p.platform.id().to_string())
+        .unwrap_or_default();
+    // 提取码留空时尝试从分享链接文本中自动识别
+    let mut pwd = form.pwd.trim().to_string();
+    if pwd.is_empty()
+        && let Some(p) = parsed.as_ref()
+        && let Some(found) = p.pwd.clone()
+    {
+        pwd = found;
+    }
+    let category = form.category.trim().to_string();
+    let category = if category.is_empty() {
+        "分享".to_string()
+    } else {
+        category
+    };
+    let cat_for_call = category.clone();
+    let core = state.runtime.core.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        core.bookmark_add(&link, &title, &platform, &pwd, &cat_for_call)
+    })
+    .await;
+    let ctx = build_bookmarks_ctx(&state, "", "").await;
+    match res {
+        Ok(Ok(v)) if json_ok(&v) => render_html_toast(
+            &state,
+            "partials/bookmarks_list.html",
+            &ctx,
+            &format!("已收藏到「{category}」"),
+            "success",
+        ),
+        Ok(Ok(v)) => render_html_toast(
+            &state,
+            "partials/bookmarks_list.html",
+            &ctx,
+            &json_error(&v),
+            "error",
+        ),
+        _ => render_html_toast(
+            &state,
+            "partials/bookmarks_list.html",
+            &ctx,
+            "收藏失败",
+            "error",
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct BookmarkCategoryForm {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    cat: String,
+}
+
+/// 行内修改收藏分类：直接走核心原地 UPDATE（保持条目 id 与 createTime 排序不变）。
+async fn api_bookmarks_category(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<BookmarkCategoryForm>,
+) -> Response {
+    let id: i64 = form.id.trim().parse().unwrap_or(0);
+    let new_cat = form.category.trim().to_string();
+    if id <= 0 || new_cat.is_empty() {
+        let ctx = build_bookmarks_ctx(&state, &form.q, &form.cat).await;
+        return render_html_toast(
+            &state,
+            "partials/bookmarks_list.html",
+            &ctx,
+            "参数无效：缺少收藏 ID 或分类名",
+            "error",
+        );
+    }
+    let core = state.runtime.core.clone();
+    let target_cat = new_cat.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let v = core
+            .bookmark_update_category(id, &target_cat)
+            .map_err(|e| e.to_string())?;
+        if json_ok(&v) {
+            Ok(())
+        } else {
+            Err(json_error(&v))
+        }
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    let ctx = build_bookmarks_ctx(&state, &form.q, &form.cat).await;
+    match res {
+        Ok(()) => render_html_toast(
+            &state,
+            "partials/bookmarks_list.html",
+            &ctx,
+            &format!("已移动到「{new_cat}」"),
+            "success",
+        ),
+        Err(e) => render_html_toast(
+            &state,
+            "partials/bookmarks_list.html",
+            &ctx,
+            &e,
+            "error",
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct BookmarkDeleteForm {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    cat: String,
+}
+
+async fn api_bookmarks_delete(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<BookmarkDeleteForm>,
+) -> Response {
+    let id: i64 = form.id.trim().parse().unwrap_or(0);
+    if id <= 0 {
+        let ctx = build_bookmarks_ctx(&state, &form.q, &form.cat).await;
+        return render_html_toast(
+            &state,
+            "partials/bookmarks_list.html",
+            &ctx,
+            "参数无效：缺少收藏 ID",
+            "error",
+        );
+    }
+    let core = state.runtime.core.clone();
+    let res = tokio::task::spawn_blocking(move || core.bookmark_delete(id)).await;
+    let ctx = build_bookmarks_ctx(&state, &form.q, &form.cat).await;
+    match res {
+        Ok(Ok(v)) if json_ok(&v) => render_html_toast(
+            &state,
+            "partials/bookmarks_list.html",
+            &ctx,
+            "已删除收藏条目",
+            "info",
+        ),
+        Ok(Ok(v)) => render_html_toast(
+            &state,
+            "partials/bookmarks_list.html",
+            &ctx,
+            &json_error(&v),
+            "error",
+        ),
+        _ => render_html_toast(
+            &state,
+            "partials/bookmarks_list.html",
+            &ctx,
+            "删除失败",
+            "error",
+        ),
     }
 }
 
@@ -1159,7 +1702,7 @@ async fn api_share_open(
             ctx.insert("detail", &detail);
             ctx.insert("files", &share_files_json(&files));
             ctx.insert("crumbs", &crumbs);
-            ctx.insert("save_dir", &safe_dir(&state, "").unwrap_or_default());
+            ctx.insert("save_dir", &safe_dir(&state, "").await.unwrap_or_default());
             ctx.insert("raw_url", "");
             ctx.insert("pwd", "");
             render_html(&state, "partials/resolve_result.html", &ctx)
@@ -1215,7 +1758,7 @@ async fn api_share_nav(
             ctx.insert("detail", &detail);
             ctx.insert("files", &share_files_json(&files));
             ctx.insert("crumbs", &crumbs);
-            ctx.insert("save_dir", &safe_dir(&state, "").unwrap_or_default());
+            ctx.insert("save_dir", &safe_dir(&state, "").await.unwrap_or_default());
             ctx.insert("raw_url", "");
             ctx.insert("pwd", "");
             render_html(&state, "partials/resolve_result.html", &ctx)
@@ -1238,7 +1781,7 @@ async fn api_share_download_one(
     State(state): State<Arc<AppState>>,
     Form(form): Form<ShareOneForm>,
 ) -> Response {
-    let dir = match safe_dir(&state, &form.save_dir) {
+    let dir = match safe_dir(&state, &form.save_dir).await {
         Ok(d) => d,
         Err(e) => return toast_only(&e, "error"),
     };
@@ -1278,7 +1821,7 @@ async fn api_share_download_batch(
     if indices.is_empty() {
         return toast_only("请先勾选要下载的项目", "warning");
     }
-    let dir = match safe_dir(&state, &save_dir) {
+    let dir = match safe_dir(&state, &save_dir).await {
         Ok(d) => d,
         Err(e) => return toast_only(&e, "error"),
     };
@@ -1315,7 +1858,7 @@ async fn api_share_download_folder(
     State(state): State<Arc<AppState>>,
     Form(form): Form<ShareFolderForm>,
 ) -> Response {
-    let dir = match safe_dir(&state, &form.save_dir) {
+    let dir = match safe_dir(&state, &form.save_dir).await {
         Ok(d) => d,
         Err(e) => return toast_only(&e, "error"),
     };
@@ -1343,7 +1886,7 @@ async fn api_github_download(
     State(state): State<Arc<AppState>>,
     Form(form): Form<GithubDlForm>,
 ) -> Response {
-    let dir = match safe_dir(&state, &form.save_dir) {
+    let dir = match safe_dir(&state, &form.save_dir).await {
         Ok(d) => d,
         Err(e) => return toast_only(&e, "error"),
     };
@@ -1376,7 +1919,7 @@ async fn api_magnet_submit(
             _ => {}
         }
     }
-    let dir = match safe_dir(&state, &save_dir) {
+    let dir = match safe_dir(&state, &save_dir).await {
         Ok(d) => d,
         Err(e) => return toast_only(&e, "error"),
     };
@@ -1417,11 +1960,11 @@ async fn api_downloads_add(State(state): State<Arc<AppState>>, mut mp: Multipart
                     && !bytes.is_empty()
                 {
                     let up_dir = state.runtime.data_dir.join("uploads");
-                    let _ = std::fs::create_dir_all(&up_dir);
+                    let _ = tokio::fs::create_dir_all(&up_dir).await;
                     let ts = chrono::Utc::now().timestamp_millis();
                     let safe_name = yunx_downloadd::manager::sanitize_file_name(&fname);
                     let dst = up_dir.join(format!("{ts}-{safe_name}"));
-                    if std::fs::write(&dst, &bytes).is_ok() {
+                    if tokio::fs::write(&dst, &bytes).await.is_ok() {
                         uploaded_path = Some(dst);
                     }
                 }
@@ -1443,7 +1986,7 @@ async fn api_downloads_add(State(state): State<Arc<AppState>>, mut mp: Multipart
             .map(str::to_string)
             .collect()
     };
-    let dir = match safe_dir(&state, &save_dir) {
+    let dir = match safe_dir(&state, &save_dir).await {
         Ok(d) => d,
         Err(e) => {
             let ctx = build_downloads_ctx(&state, "all", &search_q).await;
@@ -1463,8 +2006,13 @@ async fn api_downloads_add(State(state): State<Arc<AppState>>, mut mp: Multipart
 
     // Apply inline ignore_ssl toggle immediately across runtime.
     let rt = state.runtime.clone();
-    let _ = rt.core.settings_set("ignoreSslCert", if ignore_ssl { "true" } else { "false" });
-    rt.sync_ignore_ssl(ignore_ssl);
+    let rt_cfg = rt.clone();
+    let ignore_ssl_val = if ignore_ssl { "true" } else { "false" };
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = rt_cfg.core.settings_set("ignoreSslCert", ignore_ssl_val);
+        rt_cfg.sync_ignore_ssl(ignore_ssl);
+    })
+    .await;
 
     let nd = rt.normal_dl.clone();
     let ie = IfExists::parse(&if_exists);
@@ -1522,7 +2070,7 @@ async fn api_downloads_submit_url(
     State(state): State<Arc<AppState>>,
     Form(form): Form<SubmitUrlForm>,
 ) -> Response {
-    let dir = match safe_dir(&state, &form.save_dir) {
+    let dir = match safe_dir(&state, &form.save_dir).await {
         Ok(d) => d,
         Err(e) => return toast_only(&e, "error"),
     };
@@ -1610,7 +2158,7 @@ async fn api_downloads_action(
                 // 普通任务走 normal_dl.resume（对 error 状态内部重投 aria2/FTP）
                 if let Ok(list) = rt.core.download_list() {
                     for t in list.tasks {
-                        if !matches!(t.status, 0 | 1 | 2 | 3)
+                        if !matches!(t.status, 0..=3)
                             && rt.core.download_resume(t.task_id).is_ok()
                         {
                             retried += 1;
@@ -1658,6 +2206,80 @@ async fn api_downloads_action(
         };
     }
     render_html(&state, "partials/downloads_panel.html", &ctx)
+}
+
+#[derive(Deserialize)]
+struct SpeedLimitForm {
+    #[serde(default)]
+    mb: String,
+    #[serde(default)]
+    filter: String,
+    #[serde(default)]
+    q: String,
+}
+
+/// #6-web 快捷限速：`mb` 单位 MB/s（0 = 不限速），换算字节 = mb * 1048576 四舍五入落库
+/// `downloadSpeedLimit` 并立即 apply_global_options；非法/负值走 error toast 不改动现状。
+async fn api_downloads_speed_limit(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<SpeedLimitForm>,
+) -> Response {
+    let filter = if form.filter.trim().is_empty() {
+        "all".to_string()
+    } else {
+        form.filter.clone()
+    };
+    let parsed = form
+        .mb
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let Some(mb) = parsed else {
+        let ctx = build_downloads_ctx(&state, &filter, &form.q).await;
+        return render_html_toast(
+            &state,
+            "partials/downloads_panel.html",
+            &ctx,
+            "限速值无效：请输入不小于 0 的数字（单位 MB/s）",
+            "error",
+        );
+    };
+    let bytes = (mb * 1048576.0).round() as i64;
+    let rt = state.runtime.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        rt.core
+            .settings_set("downloadSpeedLimit", &bytes.to_string())
+            .map_err(|e| e.to_string())?;
+        let _ = rt.normal_dl.apply_global_options();
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    let ctx = build_downloads_ctx(&state, &filter, &form.q).await;
+    match res {
+        Ok(()) => {
+            let msg = if bytes <= 0 {
+                "已取消全局限速（不限速）".to_string()
+            } else {
+                format!("已设置全局限速：{} MB/s", speed_limit_mb_text(bytes))
+            };
+            render_html_toast(
+                &state,
+                "partials/downloads_panel.html",
+                &ctx,
+                &msg,
+                "success",
+            )
+        }
+        Err(e) => render_html_toast(
+            &state,
+            "partials/downloads_panel.html",
+            &ctx,
+            &format!("限速设置失败：{e}"),
+            "error",
+        ),
+    }
 }
 
 // ---- Drive API ----
@@ -1864,7 +2486,7 @@ async fn api_drive_download(
     State(state): State<Arc<AppState>>,
     Form(form): Form<DriveDownloadForm>,
 ) -> Response {
-    let dir = match safe_dir(&state, "") {
+    let dir = match safe_dir(&state, "").await {
         Ok(d) => d,
         Err(e) => return toast_only(&e, "error"),
     };
@@ -1882,6 +2504,98 @@ async fn api_drive_download(
         Ok(Ok(v)) if json_ok(&v) => toast_only(&format!("已加入下载：{}", form.fname), "success"),
         Ok(Ok(v)) => toast_only(&json_error(&v), "error"),
         _ => toast_only("下载提交失败", "error"),
+    }
+}
+
+#[derive(Deserialize)]
+struct DriveBatchItem {
+    #[serde(default)]
+    fid: String,
+    #[serde(default)]
+    fname: String,
+    #[serde(default)]
+    fsize: i64,
+    #[serde(default)]
+    fid_token: String,
+}
+
+#[derive(Deserialize)]
+struct DriveBatchForm {
+    #[serde(default)]
+    platform: String,
+    /// JSON 数组字符串：[{"fid":"…","fname":"…","fsize":123,"fid_token":"…"}, …]
+    #[serde(default)]
+    items: String,
+}
+
+/// #8-web 网盘批量下载：逐项 `core.cloud_download` 入默认保存目录，汇总 Toast 成功 N / 失败 M。
+/// 无登录态 / 单项失败均以 200 + toast 文案回包（与站内其它动作端点风格一致）。
+async fn api_drive_download_batch(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<DriveBatchForm>,
+) -> Response {
+    let platform = form.platform.trim().to_string();
+    if platform.is_empty() {
+        return toast_only("缺少平台参数，无法批量下载", "error");
+    }
+    let items: Vec<DriveBatchItem> = match serde_json::from_str::<Vec<DriveBatchItem>>(&form.items) {
+        Ok(v) => v.into_iter().filter(|i| !i.fid.trim().is_empty()).collect(),
+        Err(_) => Vec::new(),
+    };
+    if items.is_empty() {
+        return toast_only("请先勾选要下载的文件", "warning");
+    }
+    let dir = match safe_dir(&state, "").await {
+        Ok(d) => d,
+        Err(e) => return toast_only(&e, "error"),
+    };
+    let total = items.len();
+    let core = state.runtime.core.clone();
+    let p = platform.clone();
+    let d = dir.clone();
+    let (ok, fail, first_err) = tokio::task::spawn_blocking(move || {
+        let mut ok = 0usize;
+        let mut fail = 0usize;
+        let mut first_err = String::new();
+        for it in items {
+            let f = yunx_core::ShareFile {
+                fid: it.fid.trim().to_string(),
+                fname: it.fname.trim().to_string(),
+                fsize: it.fsize,
+                fid_token: it.fid_token,
+                ..Default::default()
+            };
+            match core.cloud_download(&p, &f, &d) {
+                Ok(v) if json_ok(&v) => ok += 1,
+                Ok(v) => {
+                    fail += 1;
+                    if first_err.is_empty() {
+                        first_err = json_error(&v);
+                    }
+                }
+                Err(e) => {
+                    fail += 1;
+                    if first_err.is_empty() {
+                        first_err = e.to_string();
+                    }
+                }
+            }
+        }
+        (ok, fail, first_err)
+    })
+    .await
+    .unwrap_or_else(|e| (0usize, total, e.to_string()));
+    if fail == 0 && ok == total {
+        toast_only(&format!("批量下载：成功 {ok} / 失败 0"), "success")
+    } else if ok > 0 {
+        toast_only(&format!("批量下载：成功 {ok} / 失败 {fail}"), "warning")
+    } else if first_err.is_empty() {
+        toast_only(&format!("批量下载：成功 0 / 失败 {fail}"), "error")
+    } else {
+        toast_only(
+            &format!("批量下载：成功 0 / 失败 {fail}（{first_err}）"),
+            "error",
+        )
     }
 }
 
@@ -2091,7 +2805,7 @@ async fn api_video_parse(
     let mut ctx = TeraCtx::new();
     ctx.insert("url", &form.url);
     ctx.insert("mode", if form.mode.is_empty() { "merge" } else { &form.mode });
-    ctx.insert("default_dir", &safe_dir(&state, "").unwrap_or_default());
+    ctx.insert("default_dir", &safe_dir(&state, "").await.unwrap_or_default());
     match res {
         Ok(v) if v.ok => {
             let medias: Vec<Value> = v
@@ -2146,7 +2860,7 @@ async fn api_video_download(
     State(state): State<Arc<AppState>>,
     Form(form): Form<VideoDlForm>,
 ) -> Response {
-    let dir = match safe_dir(&state, &form.save_dir) {
+    let dir = match safe_dir(&state, &form.save_dir).await {
         Ok(d) => d,
         Err(e) => return toast_only(&e, "error"),
     };
@@ -2203,7 +2917,10 @@ async fn api_remote_login_start(
         "./yunx-cli remote-login --server {server_url} --token {} --platform {}{extra}",
         entry.token, entry.platform
     );
-    let has_cli = !state.config.resolve_cli_downloads().is_empty();
+    let cfg = state.config.clone();
+    let has_cli = tokio::task::spawn_blocking(move || !cfg.resolve_cli_downloads().is_empty())
+        .await
+        .unwrap_or(false);
     let cmd_oneliner = if has_cli {
         format!(
             "curl -fsSL '{server_url}/downloads/yunx-cli?token={}' -o /tmp/yunx-cli && chmod +x /tmp/yunx-cli && /tmp/yunx-cli remote-login --server {server_url} --token {} --platform {}{extra}",
@@ -2504,11 +3221,11 @@ async fn api_accounts_backup_import(
         .runtime
         .data_dir
         .join(format!("import-backup-{}.enc", chrono::Utc::now().timestamp_millis()));
-    let _ = std::fs::write(&tmp, &bytes);
+    let _ = tokio::fs::write(&tmp, &bytes).await;
     let core = state.runtime.core.clone();
     let path_str = tmp.to_string_lossy().into_owned();
     let res = tokio::task::spawn_blocking(move || core.auth_import(&path_str, &password)).await;
-    let _ = std::fs::remove_file(&tmp);
+    let _ = tokio::fs::remove_file(&tmp).await;
     let ctx = build_accounts_ctx(&state).await;
     match res {
         Ok(Ok(v)) if json_ok(&v) => render_html_toast(
@@ -2536,6 +3253,7 @@ struct BackupExportForm {
 
 async fn api_accounts_backup_export(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Form(form): Form<BackupExportForm>,
 ) -> Response {
     let tmp = state
@@ -2545,12 +3263,16 @@ async fn api_accounts_backup_export(
     let core = state.runtime.core.clone();
     let p_str = tmp.to_string_lossy().into_owned();
     let res = tokio::task::spawn_blocking(move || core.auth_export(&p_str, &form.password)).await;
-    let out = match res {
-        Ok(Ok(v)) if json_ok(&v) => stream_file_download(&tmp, "yunx-auth-backup.enc"),
-        _ => (StatusCode::INTERNAL_SERVER_ERROR, "导出备份失败").into_response(),
-    };
-    let _ = std::fs::remove_file(&tmp);
-    out
+    match res {
+        Ok(Ok(v)) if json_ok(&v) => {
+            // 流式下载临时备份文件；响应体流结束时由 CleanupStream drop 清理（跨平台安全）
+            stream_file_download_opts(&tmp, "yunx-auth-backup.enc", &headers, Some(tmp.clone())).await
+        }
+        _ => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            (StatusCode::INTERNAL_SERVER_ERROR, "导出备份失败").into_response()
+        }
+    }
 }
 
 // ---- Settings & Plugins API ----
@@ -2605,7 +3327,7 @@ async fn api_settings_save(
     State(state): State<Arc<AppState>>,
     Form(form): Form<SettingsForm>,
 ) -> Response {
-    let dl_dir = match safe_dir(&state, &form.download_dir) {
+    let dl_dir = match safe_dir(&state, &form.download_dir).await {
         Ok(d) => d,
         Err(e) => return toast_only(&e, "error"),
     };
@@ -2836,6 +3558,8 @@ mod tests {
         // resolve.html
         let mut ctx = make_base("resolve");
         ctx.insert("default_dir", "/downloads");
+        ctx.insert("prefill_input", "");
+        ctx.insert("prefill_pwd", "");
         ctx.insert(
             "history",
             &vec![yunx_core::LinkHistoryItem {
@@ -2889,6 +3613,13 @@ mod tests {
                 "error": "",
             })],
         );
+        // #6-web 快捷限速 + #8-web 磁盘徽章（注入 fake 值验证渲染）
+        ctx.insert("speed_limit_bytes", &(2i64 * 1048576));
+        ctx.insert("speed_limit_mb_text", "2");
+        ctx.insert("speed_limit_presets", &speed_limit_presets(2 * 1048576));
+        ctx.insert("speed_limit_is_custom", &false);
+        ctx.insert("disk_free_text", "磁盘可用 128.4 GB");
+        ctx.insert("disk_free_low", &false);
         let dhtml = must_render("downloads.html", &ctx);
         // W3：删除确认弹窗与批量输入区在页面模板中
         assert!(dhtml.contains("del-dl-dialog"), "删除确认弹窗应存在");
@@ -2899,6 +3630,54 @@ mod tests {
         assert!(phtml.contains("yunxAskDelete"), "任务行删除按钮应挂接确认逻辑");
         assert!(phtml.contains("data-active-count"), "面板根节点应携带 data-active-count 供前端轮询调速");
         assert!(!phtml.contains("重试失败"), "无失败任务时不应出现重试失败按钮");
+        // #6-web 快捷限速控制栏：档位齐全、当前档位高亮、指向新路由
+        assert!(phtml.contains("/api/downloads/speed-limit"), "限速档位按钮应指向新路由");
+        let mb_s = |n: &str| {
+            let raw = format!("{n} MB/s");
+            let esc = format!("{n} MB&#x2F;s");
+            phtml.contains(&raw) || phtml.contains(&esc)
+        };
+        assert!(phtml.contains("不限"), "限速档位应包含 不限");
+        for n in ["2", "5", "10"] {
+            assert!(mb_s(n), "限速档位应包含 {n} MB/s");
+        }
+        assert!(phtml.contains("btn-primary"), "当前命中的档位应高亮（btn-primary）");
+        assert!(phtml.contains("id=\"speed-limit-current\""), "应显示当前限速状态");
+        // #8-web 磁盘可用空间徽章
+        assert!(phtml.contains("磁盘可用 128.4 GB"), "磁盘徽章应显示可用空间");
+        assert!(phtml.contains("id=\"disk-free-badge\""), "磁盘徽章应带稳定节点 id");
+        let ok_badge_line = phtml
+            .lines()
+            .find(|l| l.contains("id=\"disk-free-badge\""))
+            .expect("磁盘徽章节点应存在");
+        assert!(!ok_badge_line.contains("badge-warning"), "非低空间场景不应高亮警告");
+        // 低空间场景：<5GiB 高亮 warning
+        ctx.insert("disk_free_text", "磁盘可用 2.0 GB");
+        ctx.insert("disk_free_low", &true);
+        let lowhtml = must_render("partials/downloads_panel.html", &ctx);
+        assert!(lowhtml.contains("磁盘可用 2.0 GB"), "低空间徽章文本应渲染");
+        let badge_line = lowhtml
+            .lines()
+            .find(|l| l.contains("id=\"disk-free-badge\""))
+            .expect("磁盘徽章节点应存在");
+        assert!(badge_line.contains("badge-warning"), "低空间徽章应高亮 warning：{badge_line}");
+        // 自定义限速值回显
+        ctx.insert("speed_limit_bytes", &1572864i64);
+        ctx.insert("speed_limit_mb_text", "1.5");
+        ctx.insert("speed_limit_presets", &speed_limit_presets(1572864));
+        ctx.insert("speed_limit_is_custom", &true);
+        let custom_html = must_render("partials/downloads_panel.html", &ctx);
+        assert!(
+            custom_html.contains("1.5 MB/s") || custom_html.contains("1.5 MB&#x2F;s"),
+            "自定义限速值应显示实际 MB/s"
+        );
+        assert!(custom_html.contains("自定义"), "自定义限速应给出提示");
+        ctx.insert("speed_limit_bytes", &(2i64 * 1048576));
+        ctx.insert("speed_limit_mb_text", "2");
+        ctx.insert("speed_limit_presets", &speed_limit_presets(2 * 1048576));
+        ctx.insert("speed_limit_is_custom", &false);
+        ctx.insert("disk_free_text", "磁盘可用 128.4 GB");
+        ctx.insert("disk_free_low", &false);
 
         // 失败任务场景：重试失败按钮可见、计数徽标渲染
         ctx.insert("count_all", &1usize);
@@ -2986,6 +3765,13 @@ mod tests {
         assert!(dhtml.contains("yunxDriveRename"), "任务行应提供重命名按钮");
         assert!(dhtml.contains("yunxDriveShare"), "任务行应提供分享按钮");
         assert!(dhtml.contains("hx-confirm"), "云盘删除按钮应带二次确认");
+        // #8-web 批量下载：非目录行复选框 + 表头全选 + 批量按钮 + 平台标记
+        assert!(dhtml.contains("data-platform=\"quark\""), "根卡片应输出当前平台供批量下载取值");
+        assert!(dhtml.contains("id=\"drive-sel-all\""), "表头应有全选复选框");
+        assert!(dhtml.contains("drive-sel\"") || dhtml.contains("drive-sel "), "非目录文件行应有复选框");
+        assert!(dhtml.contains("批量下载已选"), "应有批量下载按钮");
+        assert!(dhtml.contains("/api/drive/download-batch"), "批量按钮应指向新路由");
+        assert!(dhtml.contains("yunxDriveBatchVals"), "批量按钮应挂接 selection 组装函数");
 
         // partials/drive_files.html 的 share_view 分支（POST /api/drive/share 的回包卡）
         let mut sctx2 = TeraCtx::new();
@@ -3097,23 +3883,62 @@ mod tests {
                 source: String::new(),
             }],
         );
+        let sample_bookmarks = vec![yunx_core::BookmarkItem {
+            id: 1,
+            link: "https://example.com".into(),
+            title: String::new(),
+            platform: "quark".into(),
+            pwd: "abcd".into(),
+            category: "分享".into(),
+            create_time: 0,
+        }];
+        sctx.insert("bookmarks", &sample_bookmarks);
+        sctx.insert("bookmarks_total", &sample_bookmarks.len());
+        sctx.insert("bookmarks_filtered_count", &sample_bookmarks.len());
         sctx.insert(
-            "bookmarks",
-            &vec![yunx_core::BookmarkItem {
-                id: 1,
-                link: "https://example.com".into(),
-                title: String::new(),
-                platform: "quark".into(),
-                pwd: "abcd".into(),
-                category: "分享".into(),
-                create_time: 0,
-            }],
+            "bookmark_cats",
+            &bookmark_categories(&sample_bookmarks, ""),
         );
+        sctx.insert("bookmark_q", "");
+        sctx.insert("bookmark_cat", "");
         let shtml = must_render("settings.html", &sctx);
         assert!(shtml.contains("example.com") && shtml.contains("abcd"));
         // W4：全局下载限速输入框存在且单位为 MB/s
         assert!(shtml.contains("name=\"speed_limit\""), "限速输入框应存在");
         assert!(shtml.contains("MB/s"), "限速输入框应标注 MB/s 单位");
+        // #7 收藏夹闭环：搜索框 + 分类胶囊 + 手动添加表单 + 行内改分类 + 删除确认 + 去解析透传 pwd
+        assert!(shtml.contains("/api/bookmarks/partial"), "收藏夹应含局部搜索路由");
+        assert!(shtml.contains("/api/bookmarks/create"), "收藏夹应含手动添加表单路由");
+        assert!(shtml.contains("/api/bookmarks/category"), "收藏夹应含行内改分类表单路由");
+        assert!(shtml.contains("/api/bookmarks/delete"), "收藏夹应含删除路由");
+        assert!(shtml.contains("hx-confirm"), "收藏删除应带二次确认");
+        assert!(shtml.contains("pwd=abcd"), "去解析链接应透传提取码 pwd");
+        assert!(shtml.contains("id=\"bookmarks-box\""), "收藏夹局部容器应存在");
+
+        // partials/bookmarks_list.html 独立渲染 + 空筛选态
+        let mut bctx = TeraCtx::new();
+        bctx.insert("bookmarks", &sample_bookmarks);
+        bctx.insert("bookmarks_total", &1usize);
+        bctx.insert("bookmarks_filtered_count", &1usize);
+        bctx.insert("bookmark_cats", &bookmark_categories(&sample_bookmarks, "分享"));
+        bctx.insert("bookmark_q", "");
+        bctx.insert("bookmark_cat", "分享");
+        let bhtml = must_render("partials/bookmarks_list.html", &bctx);
+        assert!(bhtml.contains("收藏夹（1）"));
+        assert!(bhtml.contains("example.com"));
+        assert!(bhtml.contains("btn-primary"), "当前分类胶囊应高亮");
+        let mut bempty = TeraCtx::new();
+        bempty.insert("bookmarks", &Vec::<yunx_core::BookmarkItem>::new());
+        bempty.insert("bookmarks_total", &0usize);
+        bempty.insert("bookmarks_filtered_count", &0usize);
+        bempty.insert(
+            "bookmark_cats",
+            &bookmark_categories(&sample_bookmarks, ""),
+        );
+        bempty.insert("bookmark_q", "nomatch");
+        bempty.insert("bookmark_cat", "");
+        let ehtml = must_render("partials/bookmarks_list.html", &bempty);
+        assert!(ehtml.contains("没有匹配的收藏条目"), "筛选无结果应展示空态");
 
         // partials/remote_login_status.html (all 3 states)
         for (st, msg) in [
@@ -3305,5 +4130,119 @@ mod tests {
             navs[1]["path"].as_str().unwrap(),
             r#"[["d1","a"],["d2","b"]]"#
         );
+    }
+
+    /// #8-web 磁盘可用空间格式化纯函数：GB/MB 换算、None 态与 <5GiB 低空间标志
+    #[test]
+    fn disk_free_format_and_low_threshold() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(fmt_disk_free(Some(128 * GIB)), "磁盘可用 128.0 GB");
+        // 128.4 GiB 近似：137_868_410_163 字节 → 128.4 GB
+        assert_eq!(
+            fmt_disk_free(Some(137_868_410_163)),
+            "磁盘可用 128.4 GB"
+        );
+        assert_eq!(fmt_disk_free(Some(512 * MIB)), "磁盘可用 512.0 MB");
+        assert_eq!(fmt_disk_free(Some(1536 * MIB)), "磁盘可用 1.5 GB");
+        assert_eq!(fmt_disk_free(Some(2048)), "磁盘可用 2.0 KB");
+        assert_eq!(fmt_disk_free(Some(0)), "磁盘可用 0 B");
+        assert_eq!(fmt_disk_free(None), "磁盘可用空间未知");
+
+        assert!(disk_free_is_low(Some(0)), "0 字节应视为低空间");
+        assert!(disk_free_is_low(Some(4 * GIB)), "4 GiB < 5 GiB 应告警");
+        assert!(!disk_free_is_low(Some(5 * GIB)), "恰好 5 GiB 不告警");
+        assert!(!disk_free_is_low(Some(128 * GIB)));
+        assert!(!disk_free_is_low(None), "未知状态不误报低空间");
+    }
+
+    /// #6-web 快捷限速预设高亮与自定义值判定
+    #[test]
+    fn speed_limit_presets_highlight_active_and_custom() {
+        let unlimited = speed_limit_presets(0);
+        assert_eq!(unlimited.len(), 4);
+        assert_eq!(unlimited[0]["label"], "不限");
+        assert_eq!(unlimited[0]["active"], true);
+        assert!(unlimited[1..].iter().all(|p| p["active"] == false));
+        assert!(!speed_limit_is_custom(0));
+
+        let two = speed_limit_presets(2 * 1048576);
+        assert_eq!(two[1]["label"], "2 MB/s");
+        assert_eq!(two[1]["active"], true);
+        assert_eq!(two[0]["active"], false);
+        assert!(!speed_limit_is_custom(2 * 1048576));
+
+        let custom_bytes = 3 * 1048576 / 2; // 1.5 MB/s
+        let custom = speed_limit_presets(custom_bytes);
+        assert!(custom.iter().all(|p| p["active"] == false), "自定义值不应命中任何预设");
+        assert!(speed_limit_is_custom(custom_bytes));
+        assert_eq!(speed_limit_mb_text(custom_bytes), "1.5");
+    }
+
+    /// #7 收藏筛选纯函数：分类精确匹配 + 标题/链接大小写不敏感搜索
+    #[test]
+    fn filter_bookmarks_matches_case_insensitively_and_by_category() {
+        let all = vec![
+            yunx_core::BookmarkItem {
+                id: 1,
+                link: "https://pan.quark.cn/s/Alpha".into(),
+                title: "电影合集".into(),
+                platform: "quark".into(),
+                pwd: "1234".into(),
+                category: "影视".into(),
+                create_time: 1,
+            },
+            yunx_core::BookmarkItem {
+                id: 2,
+                link: "https://pan.baidu.com/s/Beta".into(),
+                title: "工具软件".into(),
+                platform: "baidu".into(),
+                pwd: "".into(),
+                category: "工具".into(),
+                create_time: 2,
+            },
+        ];
+        assert_eq!(filter_bookmarks(&all, "", "").len(), 2);
+        assert_eq!(filter_bookmarks(&all, "alpha", "").len(), 1);
+        assert_eq!(filter_bookmarks(&all, "ALPHA", "").len(), 1);
+        assert_eq!(filter_bookmarks(&all, "工具", "").len(), 1);
+        assert_eq!(filter_bookmarks(&all, "", "影视").len(), 1);
+        assert_eq!(filter_bookmarks(&all, "", "影视")[0].id, 1);
+        assert!(filter_bookmarks(&all, "nomatch", "").is_empty());
+        assert!(filter_bookmarks(&all, "", "不存在").is_empty());
+        // 分类胶囊：全部 + 去重有序分类
+        let cats = bookmark_categories(&all, "影视");
+        assert_eq!(cats.len(), 3);
+        assert_eq!(cats[0]["label"], "全部");
+        assert_eq!(cats[0]["count"], 2);
+        assert_eq!(cats[0]["active"], false);
+        assert_eq!(cats[1]["label"], "影视");
+        assert_eq!(cats[1]["active"], true);
+    }
+
+    /// #2 流式下载 ETag 协商匹配与派生稳定性
+    #[test]
+    fn file_etag_and_if_none_match_matching() {
+        let etag = file_etag(4096, 1_700_000_000);
+        assert!(etag.starts_with('"') && etag.ends_with('"'));
+        assert_ne!(etag, file_etag(4097, 1_700_000_000));
+        assert_ne!(etag, file_etag(4096, 1_700_000_001));
+
+        let mut headers = HeaderMap::new();
+        assert!(!etag_matches(&headers, &etag));
+        headers.insert(header::IF_NONE_MATCH, HeaderValue::from_str(&etag).unwrap());
+        assert!(etag_matches(&headers, &etag));
+        headers.insert(header::IF_NONE_MATCH, HeaderValue::from_str("*").unwrap());
+        assert!(etag_matches(&headers, &etag));
+        headers.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_str(&format!("W/{etag}")).unwrap(),
+        );
+        assert!(etag_matches(&headers, &etag));
+        headers.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_static("\"stale\""),
+        );
+        assert!(!etag_matches(&headers, &etag));
     }
 }

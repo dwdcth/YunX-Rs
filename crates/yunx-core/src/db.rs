@@ -239,6 +239,19 @@ const DDL: [&str; 14] = [
     "CREATE TABLE IF NOT EXISTS link_history (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL, platform TEXT NOT NULL, pwd TEXT NOT NULL, createTime INTEGER NOT NULL)",
 ];
 
+/// 高频查询列的二级索引（增量幂等：`CREATE INDEX IF NOT EXISTS`，不动表结构，
+/// 对已存在的库与原版只读导入库均安全）。
+/// - 任务/书签/历史的 createTime DESC：列表页按创建时间倒序是默认排序；
+/// - download_task.status：状态分栏（下载中/已完成/失败）过滤；
+/// - video_account(platform, isPrimary DESC, updatedAt DESC)：按平台取活跃账号。
+const SECONDARY_INDEXES: [&str; 5] = [
+    "CREATE INDEX IF NOT EXISTS idx_download_task_create_time ON download_task(createTime DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_download_task_status ON download_task(status)",
+    "CREATE INDEX IF NOT EXISTS idx_bookmark_create_time ON bookmark(createTime DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_link_history_create_time ON link_history(createTime DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_video_account_platform_primary ON video_account(platform, isPrimary DESC, updatedAt DESC)",
+];
+
 /// 旧库缺列时的兜底 ALTER（已存在时忽略 duplicate column 错误）。
 const MIGRATION_ALTERS: [&str; 11] = [
     "ALTER TABLE download_task ADD COLUMN shareUrl TEXT NOT NULL DEFAULT ''",
@@ -345,6 +358,10 @@ fn open_connection(path: &str) -> CipherResult<Connection> {
     .map_err(|e| format!("设置 PRAGMA 失败: {e}"))?;
     for sql in DDL {
         conn.execute(sql, []).map_err(|e| format!("建表失败: {e}"))?;
+    }
+    for sql in SECONDARY_INDEXES {
+        conn.execute(sql, [])
+            .map_err(|e| format!("建索引失败: {e}"))?;
     }
     for sql in MIGRATION_ALTERS {
         // 列已存在（duplicate column）忽略
@@ -1484,13 +1501,12 @@ impl AppDatabase {
         })
     }
 
-    pub fn bookmark_update_category(&self, id: i64, category: &str) -> CipherResult<()> {
+    pub fn bookmark_update_category(&self, id: i64, category: &str) -> CipherResult<usize> {
         self.with_conn(|conn| {
             conn.execute(
                 "UPDATE bookmark SET category = ?1 WHERE id = ?2",
                 rusqlite::params![category, id],
             )
-            .map(|_| ())
             .map_err(|e| e.to_string())
         })
     }
@@ -1661,6 +1677,70 @@ mod db_tests {
         db.task_mark_interrupted_as_paused().unwrap();
         assert_eq!(db.task_get(id).unwrap().unwrap().status, 3);
         assert_eq!(db.task_get(pending_id).unwrap().unwrap().status, 2);
+    }
+
+    #[test]
+    fn secondary_indexes_created_and_used_by_query_plans() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_at(dir.path()).unwrap();
+        let index_names: Vec<String> = db
+            .with_conn(|c| {
+                let mut stmt = c
+                    .prepare("SELECT name FROM sqlite_master WHERE type='index'")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                Ok(rows.flatten().collect())
+            })
+            .unwrap();
+        for idx in [
+            "idx_download_task_create_time",
+            "idx_download_task_status",
+            "idx_bookmark_create_time",
+            "idx_link_history_create_time",
+            "idx_video_account_platform_primary",
+        ] {
+            assert!(index_names.iter().any(|n| n == idx), "缺少二级索引 {idx}");
+        }
+
+        let query_plan = |sql: &str| -> Vec<String> {
+            db.with_conn(|c| {
+                let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(3))
+                    .map_err(|e| e.to_string())?;
+                Ok(rows.flatten().collect())
+            })
+            .unwrap()
+        };
+        let plan = query_plan("SELECT * FROM download_task ORDER BY createTime DESC");
+        assert!(
+            plan.iter().any(|d| d.contains("USING INDEX idx_download_task_create_time")),
+            "任务列表默认排序应走 createTime 索引，实际 plan: {plan:?}"
+        );
+        let plan = query_plan(
+            "SELECT id, platform FROM video_account ORDER BY platform ASC, isPrimary DESC, updatedAt DESC",
+        );
+        assert!(
+            plan.iter().any(|d| d.contains("USING INDEX idx_video_account_platform_primary")),
+            "平台活跃账号排序应走复合索引，实际 plan: {plan:?}"
+        );
+
+        // 幂等：对已有索引的库重复打开不报错（CREATE INDEX IF NOT EXISTS）
+        drop(db);
+        let db2 = open_at(dir.path()).unwrap();
+        let count: i64 = db2
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_download_task_status'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        assert_eq!(count, 1, "重复打开后索引仍恰好一份");
     }
 
     #[test]

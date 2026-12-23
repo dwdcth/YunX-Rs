@@ -126,6 +126,42 @@
       if (res) res.textContent = '';
       document.getElementById('drive-share-dialog').showModal();
     };
+
+    // 批量下载勾选：原生 JS 维护表头全选 + 已选计数 + 按钮可用态（零外网依赖）
+    window.yunxDriveSelectionChanged = function () {
+      var boxes = Array.prototype.slice.call(document.querySelectorAll('#drive-panel .drive-sel'));
+      var checked = boxes.filter(function (b) { return b.checked; });
+      var cnt = document.getElementById('drive-batch-count');
+      if (cnt) cnt.textContent = String(checked.length);
+      var btn = document.getElementById('drive-batch-btn');
+      if (btn) btn.disabled = checked.length === 0;
+      var all = document.getElementById('drive-sel-all');
+      if (all) {
+        all.checked = boxes.length > 0 && checked.length === boxes.length;
+        all.indeterminate = checked.length > 0 && checked.length < boxes.length;
+      }
+    };
+    window.yunxDriveSelectAll = function (el) {
+      var boxes = document.querySelectorAll('#drive-panel .drive-sel');
+      for (var i = 0; i < boxes.length; i++) boxes[i].checked = !!el.checked;
+      window.yunxDriveSelectionChanged();
+    };
+    window.yunxDriveBatchVals = function () {
+      var card = document.querySelector('#drive-panel [data-platform]');
+      var platform = card ? (card.getAttribute('data-platform') || '') : '';
+      var boxes = document.querySelectorAll('#drive-panel .drive-sel:checked');
+      var items = [];
+      for (var i = 0; i < boxes.length; i++) {
+        var d = boxes[i].dataset || {};
+        items.push({
+          fid: d.fid || '',
+          fname: d.fname || '',
+          fsize: parseInt(d.fsize || '0', 10) || 0,
+          fid_token: d.fidtoken || ''
+        });
+      }
+      return { platform: platform, items: JSON.stringify(items) };
+    };
   })();
 </script>
 {% endblock %}

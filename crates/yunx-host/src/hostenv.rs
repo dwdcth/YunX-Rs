@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -88,6 +88,58 @@ pub fn invalidate_host_status_cache() {
     CHROMIUM_CACHE.invalidate();
 }
 
+// ---------------------------------------------------------------------------
+// 每连接一线程的有界并发守卫（预览代理 / 扩展桥共用）
+// ---------------------------------------------------------------------------
+
+/// 单个「每 TCP 连接一个 OS 线程」服务允许的最大并发连接数。
+/// 超限连接在 accept 线程内直接 503 关闭、不 spawn 线程——防异常客户端风暴打爆线程数。
+pub(crate) const MAX_SERVICE_CONNS: usize = 32;
+
+/// 并发槽 RAII 守卫：持有期间占用计数，Drop 时自动归还（无界线程禁令的守卫形态）。
+pub(crate) struct ConnSlotGuard {
+    counter: &'static AtomicUsize,
+}
+
+/// 原子计数版并发槽获取：当前活跃数已达 MAX_SERVICE_CONNS 时返回 None（调用方快速降级）。
+pub(crate) fn try_acquire_conn(counter: &'static AtomicUsize) -> Option<ConnSlotGuard> {
+    let prev = counter.fetch_add(1, Ordering::AcqRel);
+    if prev >= MAX_SERVICE_CONNS {
+        // 抢过头：立即归还本次多加的计数
+        counter.fetch_sub(1, Ordering::Release);
+        return None;
+    }
+    Some(ConnSlotGuard { counter })
+}
+
+impl Drop for ConnSlotGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// 并发超限的快速降级：写 `503 Service Unavailable` 并立即半关连接（preview/bridge 共用）。
+pub(crate) fn reject_over_limit(mut stream: std::net::TcpStream) {
+    use std::io::Write as _;
+    use std::net::Shutdown;
+    let _ = stream.write_all(
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+/// Windows 下无界面 CLI 子进程（reg query / shutdown 等纯命令行探测与操作）统一入口：
+/// 加 CREATE_NO_WINDOW（0x0800_0000）防弹出控制台黑框（工程红线）。
+/// 注意：ffplay（要弹播放器窗口）与交互式 `--app` 浏览器等带界面的程序**绝不**走此入口。
+#[cfg(target_os = "windows")]
+fn headless_command(program: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new(program);
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 use yunx_core::CoreClient;
@@ -169,7 +221,8 @@ fn resolve_system_proxy_probe() -> Option<(String, i32)> {
 
     #[cfg(target_os = "windows")]
     {
-        if let Ok(out) = Command::new("reg")
+        // reg query 为无界面 CLI 探测：走 headless_command（CREATE_NO_WINDOW 防黑框）
+        if let Ok(out) = headless_command("reg")
             .args([
                 "query",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
@@ -180,7 +233,7 @@ fn resolve_system_proxy_probe() -> Option<(String, i32)> {
         {
             let text = String::from_utf8_lossy(&out.stdout);
             if text.contains("0x1")
-                && let Ok(srv) = Command::new("reg")
+                && let Ok(srv) = headless_command("reg")
                     .args([
                         "query",
                         r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
@@ -235,7 +288,8 @@ fn parse_proxy(raw: &str) -> Option<(String, i32)> {
 pub fn machine_id() -> String {
     #[cfg(target_os = "windows")]
     {
-        if let Ok(out) = Command::new("reg")
+        // reg query 为无界面 CLI 探测：CREATE_NO_WINDOW 防控制台黑框
+        if let Ok(out) = headless_command("reg")
             .args([
                 "query",
                 r"HKLM\SOFTWARE\Microsoft\Cryptography",
@@ -478,8 +532,9 @@ pub fn open_directory(path: &str) -> Result<(), String> {
 }
 
 pub fn shutdown_system() -> Result<(), String> {
+    // Windows 下 shutdown.exe 为无界面 CLI：CREATE_NO_WINDOW 防控制台黑框一闪而过
     #[cfg(target_os = "windows")]
-    let res = Command::new("shutdown").args(["/s", "/t", "0"]).spawn();
+    let res = headless_command("shutdown").args(["/s", "/t", "0"]).spawn();
     #[cfg(target_os = "macos")]
     let res = Command::new("osascript")
         .args(["-e", "tell app \"System Events\" to shut down"])
@@ -511,9 +566,106 @@ pub fn fetch_url(url: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(slice).into_owned())
 }
 
+/// 查询路径所在磁盘的剩余可用字节数（普通用户可写额度）。
+/// 跨平台：Unix 用 `statvfs`（`f_bavail × f_frsize`），Windows 用 `GetDiskFreeSpaceExW`；
+/// 目录尚不存在时向上回退到最近的存在祖先。查询失败返回 None。
+pub fn disk_free_bytes(path: &std::path::Path) -> Option<u64> {
+    // 向上回退到存在的祖先（目标目录可能尚未创建）
+    let mut probe = path.to_path_buf();
+    loop {
+        if probe.exists() {
+            break;
+        }
+        probe = probe.parent()?.to_path_buf();
+    }
+    disk_free_bytes_at(&probe)
+}
+
+#[cfg(unix)]
+fn disk_free_bytes_at(path: &std::path::Path) -> Option<u64> {
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    // f_bavail：非 root 用户可用块数；f_frsize：块字节数。
+    // 个别 FUSE/网络盘会报 f_frsize == 0：回退 f_bsize，且用饱和乘防溢出。
+    let bsize = if stat.f_frsize > 0 { stat.f_frsize as u64 } else { stat.f_bsize as u64 };
+    Some((stat.f_bavail as u64).saturating_mul(bsize))
+}
+
+#[cfg(windows)]
+fn disk_free_bytes_at(path: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    // GetDiskFreeSpaceExW 原生支持任意已存在目录路径（含 NTFS 挂载卷/目录联接），
+    // 直接传探测目录即可（调用方 disk_free_bytes 已向上回退到存在祖先）。
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    #[repr(C)]
+    struct FreeBytes {
+        available: i64,
+        total: i64,
+        free: i64,
+    }
+    let mut out = FreeBytes { available: 0, total: 0, free: 0 };
+    // kernel32 GetDiskFreeSpaceExW：零额外 crate。
+    // edition 2024：extern 块必须 unsafe extern 并显式 link 库名，否则 Windows 编译失败。
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directoryname: *const u16,
+            freebytesavailable: *mut i64,
+            totalnumberofbytes: *mut i64,
+            totalnumberoffreebytes: *mut i64,
+        ) -> i32;
+    }
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut out.available, &mut out.total, &mut out.free) };
+    (ok != 0).then(|| out.available.max(0) as u64)
+}
+
+#[cfg(test)]
+mod disk_free_tests {
+    use super::disk_free_bytes;
+
+    #[test]
+    fn returns_some_for_existing_dir() {
+        // /tmp 所在磁盘必然可查（Linux/macOS/Windows 临时盘）
+        let dir = std::env::temp_dir();
+        let free = disk_free_bytes(&dir);
+        assert!(free.is_some(), "临时目录磁盘剩余空间应可查询");
+        assert!(free.unwrap() > 0, "临时盘剩余空间应为正数");
+    }
+
+    #[test]
+    fn returns_some_positive_for_created_tempdir() {
+        // 真实创建的临时目录（非仅依赖系统 /tmp 存在）：Some 且 > 0
+        let dir = tempfile::tempdir().unwrap();
+        let free = disk_free_bytes(dir.path());
+        assert!(free.is_some(), "tempdir 所在磁盘剩余空间应可查询");
+        assert!(free.unwrap() > 0, "tempdir 磁盘剩余空间应为正数");
+    }
+
+    #[test]
+    fn falls_back_to_existing_ancestor_for_missing_path() {
+        let dir = std::env::temp_dir();
+        // 深层不存在子目录：应回退到存在的祖先并成功查询
+        let deep = dir.join("yunx-disk-free-test/a/b/c");
+        assert!(disk_free_bytes(&deep).is_some(), "不存在路径应回退到祖先");
+    }
+
+    #[test]
+    fn relative_path_without_existing_ancestor_is_none() {
+        // 极端路径安全：相对路径连同其全部祖先都不存在（"" 也不存在，
+        // 且 "" 无 parent）→ 函数应返回 None 而非 panic/死循环
+        let free = disk_free_bytes(std::path::Path::new("yunx-no-such-ancestor/child/a"));
+        assert!(free.is_none(), "无任何存在祖先的相对路径应安全返回 None");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
 
@@ -642,5 +794,78 @@ mod tests {
         assert!(SYSTEM_PROXY_CACHE.read(PROBE_CACHE_TTL).is_none());
         assert!(FFMPEG_CACHE.read(PROBE_CACHE_TTL).is_none());
         assert!(CHROMIUM_CACHE.read(PROBE_CACHE_TTL).is_none());
+    }
+
+    #[test]
+    fn conn_guard_enforces_limit_and_releases_on_drop() {
+        static C: AtomicUsize = AtomicUsize::new(0);
+        // 逐个获取直到上限
+        let guards: Vec<_> = (0..MAX_SERVICE_CONNS)
+            .map(|_| try_acquire_conn(&C))
+            .collect::<Option<Vec<_>>>()
+            .expect("未达上限前应全部获取成功");
+        assert_eq!(C.load(Ordering::SeqCst), MAX_SERVICE_CONNS);
+        // 超限：快速拒绝且不污染计数（抢过头的 add 已被归还）
+        assert!(try_acquire_conn(&C).is_none(), "达到上限后应返回 None");
+        assert!(try_acquire_conn(&C).is_none());
+        assert_eq!(C.load(Ordering::SeqCst), MAX_SERVICE_CONNS);
+        // RAII：Drop 逐个归还
+        for g in guards {
+            drop(g);
+        }
+        assert_eq!(C.load(Ordering::SeqCst), 0, "全部 Drop 后计数应归零");
+        let again = try_acquire_conn(&C);
+        assert!(again.is_some(), "归还后可再次获取");
+        assert_eq!(C.load(Ordering::SeqCst), 1);
+        drop(again);
+        assert_eq!(C.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn over_limit_connection_gets_fast_503_via_tcp_listener() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        static C: AtomicUsize = AtomicUsize::new(0);
+        // 本地 TcpListener 模拟 accept 循环：与 preview/bridge 生产路径共用
+        // try_acquire_conn / reject_over_limit，验证超限连接的 503 快速降级
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stop_srv.load(Ordering::Relaxed) {
+                    break;
+                }
+                match try_acquire_conn(&C) {
+                    // 模拟短连接：guard 获取后立即 Drop 归还
+                    Some(_guard) => {}
+                    None => reject_over_limit(stream),
+                }
+            }
+        });
+
+        // 测试线程直接占满并发槽（与 accept 线程共享同一原子计数）
+        let holders: Vec<_> = (0..MAX_SERVICE_CONNS)
+            .map(|_| try_acquire_conn(&C))
+            .collect::<Option<Vec<_>>>()
+            .expect("占满并发槽");
+        let mut over = std::net::TcpStream::connect(addr).unwrap();
+        over.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut resp = String::new();
+        over.read_to_string(&mut resp).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+            "超限连接应收到 503，实际: {resp}"
+        );
+        assert!(resp.contains("Content-Length: 0"), "503 应带空 body 声明");
+        assert!(resp.contains("Connection: close"), "503 应声明关闭连接");
+
+        drop(holders);
+        stop.store(true, Ordering::Relaxed);
+        // 唤醒阻塞在 accept 上的服务线程使其退出
+        let _ = std::net::TcpStream::connect(addr);
+        srv.join().unwrap();
     }
 }

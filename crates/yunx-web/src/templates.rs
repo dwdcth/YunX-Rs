@@ -41,6 +41,10 @@ pub fn build_tera() -> Result<Tera, String> {
             "partials/dir_picker.html",
             include_str!("../templates/partials/dir_picker.html"),
         ),
+        (
+            "partials/bookmarks_list.html",
+            include_str!("../templates/partials/bookmarks_list.html"),
+        ),
     ];
 
     tera.add_raw_templates(files.iter().copied())

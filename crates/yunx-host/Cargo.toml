@@ -9,6 +9,7 @@ arboard.workspace = true
 dirs.workspace = true
 open.workspace = true
 reqwest.workspace = true
+roxmltree.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 yunx-core = { path = "../yunx-core" }
@@ -18,3 +19,7 @@ hex.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+# Unix 磁盘剩余空间查询（statvfs）；版本已在 workspace Cargo.lock 中
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -31,7 +31,7 @@
   {% endif %}
 </div>
 {% else %}
-<div class="yunx-card space-y-4">
+<div class="yunx-card space-y-4" data-platform="{{ platform }}">
   <div class="flex flex-wrap items-center justify-between gap-2">
     <div class="flex items-center gap-2">
       <span class="badge badge-primary">{{ platform_name }}</span>
@@ -79,10 +79,19 @@
   {% elif files | length == 0 %}
     <div class="text-center py-10 opacity-60 text-sm">当前目录为空（若未登录，请前往「账号与远程登录」授权）</div>
   {% else %}
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <span class="text-xs opacity-60">勾选文件后可批量下载到默认保存目录（表头复选框全选）</span>
+      <button type="button" id="drive-batch-btn" class="btn btn-primary btn-xs" disabled
+              hx-post="/api/drive/download-batch"
+              hx-vals="js:yunxDriveBatchVals()"
+              hx-swap="none">批量下载已选(<span id="drive-batch-count">0</span>)</button>
+    </div>
     <div class="overflow-x-auto">
       <table class="table table-sm">
         <thead>
           <tr>
+            <th class="w-8"><input type="checkbox" id="drive-sel-all" class="checkbox checkbox-xs"
+                                   title="全选 / 取消全选" onchange="yunxDriveSelectAll(this)"></th>
             <th>文件名</th>
             <th class="text-right">大小</th>
             <th class="text-right">操作</th>
@@ -91,6 +100,16 @@
         <tbody>
           {% for f in files %}
           <tr>
+            <td>
+              {% if not f.isdir %}
+              <input type="checkbox" class="checkbox checkbox-xs drive-sel"
+                     onchange="yunxDriveSelectionChanged()"
+                     data-fid="{{ f.fid }}"
+                     data-fname="{{ f.fname }}"
+                     data-fsize="{{ f.fsize }}"
+                     data-fidtoken="{{ f.fidToken }}">
+              {% endif %}
+            </td>
             <td class="max-w-md truncate">
               {% if f.isdir %}
               {# 进入子目录 = 当前链路逐级拼装（重复键 cf/cn）+ 目标目录追加在链尾 #}

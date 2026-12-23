@@ -1,4 +1,24 @@
 <div class="space-y-4" data-active-count="{{ active_count }}">
+  <!-- 顶部控制栏：快捷限速档位（不限/2M/5M/10M）+ 磁盘可用空间徽章 -->
+  <div class="flex flex-wrap items-center justify-between gap-2">
+    <div class="flex flex-wrap items-center gap-1.5">
+      <span class="text-xs opacity-60">全局限速</span>
+      <span id="speed-limit-current" class="badge badge-sm badge-outline mono">{% if speed_limit_bytes > 0 %}{{ speed_limit_mb_text }} MB/s{% else %}不限速{% endif %}</span>
+      {% for p in speed_limit_presets %}
+      <button type="button"
+              class="btn btn-xs {% if p.active %}btn-primary{% else %}btn-outline{% endif %}"
+              hx-post="/api/downloads/speed-limit"
+              hx-vals='{"mb":"{{ p.mb }}","filter":"{{ filter }}","q": {{ q | json_encode() }}}'
+              hx-target="#downloads-panel"
+              title="设置全局下载限速：{{ p.label }}">{{ p.label }}</button>
+      {% endfor %}
+      {% if speed_limit_is_custom %}
+      <span class="text-xs opacity-60">当前为自定义限速 {{ speed_limit_mb_text }} MB/s</span>
+      {% endif %}
+    </div>
+    <span id="disk-free-badge" class="badge badge-sm mono {% if disk_free_low %}badge-warning{% else %}badge-ghost{% endif %}" title="当前保存目录所在磁盘剩余可用空间{% if disk_free_low %}（不足 5 GB，请及时清理）{% endif %}">{{ disk_free_text }}</span>
+  </div>
+
   <!-- KPI cards -->
   <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
     <div class="yunx-stat">

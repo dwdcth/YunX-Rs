@@ -177,23 +177,8 @@
   </div>
 
   <!-- Bookmarks -->
-  <div class="yunx-card space-y-3">
-    <h2 class="font-bold text-base m-0">收藏夹（{{ bookmarks | length }}）</h2>
-    {% if bookmarks | length == 0 %}
-      <div class="text-xs opacity-60">暂无收藏条目</div>
-    {% else %}
-      <div class="space-y-2">
-        {% for b in bookmarks %}
-        <div class="flex items-center justify-between gap-2 p-2.5 rounded-lg" style="background: oklch(var(--b2));">
-          <div class="min-w-0 flex-1">
-            <div class="text-sm font-medium truncate">{% if b.title %}{{ b.title }}{% else %}{{ b.link }}{% endif %}</div>
-            <div class="text-xs opacity-60 mono truncate">{{ b.link }}{% if b.pwd %} · 提取码 {{ b.pwd }}{% endif %}</div>
-          </div>
-          <a href="/?q={{ b.link | urlencode }}" class="btn btn-outline btn-xs">去解析</a>
-        </div>
-        {% endfor %}
-      </div>
-    {% endif %}
+  <div class="yunx-card space-y-3" id="bookmarks-box">
+    {% include "partials/bookmarks_list.html" %}
   </div>
 </div>
 {% endblock %}

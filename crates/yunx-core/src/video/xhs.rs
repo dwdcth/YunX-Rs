@@ -373,7 +373,7 @@ struct ImageResolution {
 impl ImageResolution {
     /// 回退过就给一句面向用户的提示。
     fn notice(&self) -> String {
-        if self.fallback_count <= 0 {
+        if self.fallback_count == 0 {
             String::new()
         } else {
             format!(

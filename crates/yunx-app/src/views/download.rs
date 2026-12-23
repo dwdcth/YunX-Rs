@@ -205,6 +205,38 @@ pub(crate) fn return_rows(app: &mut YunxApp, rows: Vec<MergedRow>) {
     app.dl_view_cache.leased = false;
 }
 
+/// #6-桌面：全局限速快捷档位（MB/s；0 = 不限）
+const SPEED_PRESETS: [(f64, &str); 4] = [(0.0, "不限"), (2.0, "2M"), (5.0, "5M"), (10.0, "10M")];
+
+/// #6-桌面：限速状态文案（字节/秒 → 用户可读）。`limit_bps <= 0` 视为不限速；
+/// 非整 MB 的自定义值保留一位小数。
+pub(crate) fn speed_limit_status_text(limit_bps: i64) -> String {
+    if limit_bps <= 0 {
+        return "限速：不限".to_string();
+    }
+    let mb = limit_bps as f64 / 1_048_576.0;
+    if (mb - mb.round()).abs() < 1e-6 {
+        format!("限速：{mb:.0} MB/s")
+    } else {
+        format!("限速：{mb:.1} MB/s")
+    }
+}
+
+/// #6-桌面：档位命中判断——返回当前限速命中的预设 MB 值（`Some(0.0)` = 不限档）；
+/// 限速为档位外自定义值时返回 `None`（UI 显示「自定义」态，无档位高亮）。
+/// 容差 ±0.01 MB（仅吸收 MB/s 输入的浮点换算误差）：过宽会把 2.4/5.4 MB/s 这类
+/// 自定义值误判成命中档位并锁死按钮，丢失「自定义」徽章。
+pub(crate) fn speed_limit_preset_hit(limit_bps: i64) -> Option<f64> {
+    if limit_bps <= 0 {
+        return Some(0.0);
+    }
+    let mb = limit_bps as f64 / 1_048_576.0;
+    SPEED_PRESETS
+        .iter()
+        .map(|&(preset_mb, _)| preset_mb)
+        .find(|&p| p > 0.0 && (p - mb).abs() < 0.01)
+}
+
 pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
     let (active_count, done_count, fail_count, total_speed) = app.download_kpis();
     let aria2_ok = app.aria2_status.found;
@@ -330,6 +362,35 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                 if ui.switch(&mut sw, "完成后自动关机").changed() {
                     app.update_setting("shutdownWhenDownloadsComplete", if sw { "true" } else { "false" });
                     app.settings.shutdown_when_downloads_complete = sw;
+                }
+            });
+        });
+
+        // #6-桌面：紧凑限速快捷条——与设置页「全局限速」同一通道（apply_speed_limit_mb
+        // 写 downloadSpeedLimit + reapply_aria2_options + 云盘引擎即时生效，并同步
+        // speed_limit_draft 防设置页输入框显示漂移）；档位外自定义值显示「自定义」态
+        let limit_bps = app.settings.download_speed_limit;
+        let preset_hit = speed_limit_preset_hit(limit_bps);
+        ui.row().w_fill().items_center().gap(10).children(|ui| {
+            ui.text(speed_limit_status_text(limit_bps))
+                .text_size(12)
+                .muted()
+                .mono();
+            if limit_bps > 0 && preset_hit.is_none() {
+                ui.badge("自定义");
+            }
+            ui.row().gap(4).items_center().children(|ui| {
+                for &(mb, label) in SPEED_PRESETS.iter() {
+                    // 档位标签为静态常量，ui.key 直接复用（稳定 key，免每帧克隆）
+                    let hit = preset_hit.is_some_and(|p| (p - mb).abs() < 1e-9);
+                    ui.key(label, |ui| {
+                        if hit {
+                            // 命中档位：accent 高亮并禁用（重复提交同值无意义）
+                            ui.button(label).primary().small().disabled(true);
+                        } else if ui.button(label).ghost().small().clicked() {
+                            app.apply_speed_limit_mb(mb);
+                        }
+                    });
                 }
             });
         });
@@ -819,5 +880,32 @@ mod tests {
         assert_eq!(rows3.len(), 1);
         assert_eq!(rows3[0].id, 9);
         return_rows(&mut app, rows3);
+    }
+
+    /// #6-桌面：限速状态文案换算（0 → 不限；整 MB 无小数；自定义值保留一位小数）
+    #[test]
+    fn speed_limit_status_text_conversion() {
+        assert_eq!(speed_limit_status_text(0), "限速：不限");
+        assert_eq!(speed_limit_status_text(-1), "限速：不限");
+        assert_eq!(speed_limit_status_text(2 * 1_048_576), "限速：2 MB/s");
+        assert_eq!(speed_limit_status_text(10 * 1_048_576), "限速：10 MB/s");
+        // 2.5 MB（2_621_440 B）自定义值保留一位小数
+        assert_eq!(speed_limit_status_text(2_621_440), "限速：2.5 MB/s");
+    }
+
+    /// #6-桌面：档位命中判断（不限/2M/5M/10M 精确命中；±0.01 MB 仅吸收浮点换算误差）
+    #[test]
+    fn speed_limit_preset_hit_matching() {
+        assert_eq!(speed_limit_preset_hit(0), Some(0.0));
+        assert_eq!(speed_limit_preset_hit(2 * 1_048_576), Some(2.0));
+        assert_eq!(speed_limit_preset_hit(5 * 1_048_576), Some(5.0));
+        assert_eq!(speed_limit_preset_hit(10 * 1_048_576), Some(10.0));
+        // 7 MB 不在任何档位 → 自定义态（无高亮）
+        assert_eq!(speed_limit_preset_hit(7 * 1_048_576), None);
+        // 2.4 MB / 5.4 MB 是用户自定义值：不得误命中 2M/5M（容差收紧后为自定义态）
+        assert_eq!(speed_limit_preset_hit((2.4 * 1_048_576.0) as i64), None);
+        assert_eq!(speed_limit_preset_hit((5.4 * 1_048_576.0) as i64), None);
+        // 精确档位的浮点换算误差（1.9999999 MB ≈ 2M）仍应命中
+        assert_eq!(speed_limit_preset_hit(2 * 1_048_576 - 8), Some(2.0));
     }
 }

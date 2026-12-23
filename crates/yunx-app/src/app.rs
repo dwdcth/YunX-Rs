@@ -168,6 +168,35 @@ fn downloads_digest(
     h.finish()
 }
 
+/// #5：托盘 Tooltip 纯函数——空闲 / 进行中任务数 + 总速度 / 自动关机倒计时。
+/// 只读内存统计拼串（速度复用 [`fmt_speed`] 的 1024 进制格式），无任何 I/O。
+/// update() 每轮调用，仅当返回值与上次不同才真正下发 `set_tooltip`。
+fn format_tray_tooltip(active: usize, speed_bps: i64, shutdown_left_secs: Option<i64>) -> String {
+    let mut tip = if active == 0 {
+        "云析 YunX · 空闲".to_string()
+    } else if speed_bps > 0 {
+        format!("云析 YunX · {active} 个进行中 · {}", fmt_speed(speed_bps))
+    } else {
+        // 有进行中任务但暂无速度（等待/排队中）：省略速度段，避免「· —」噪音
+        format!("云析 YunX · {active} 个进行中")
+    };
+    if let Some(left) = shutdown_left_secs
+        && left > 0
+    {
+        // 倒计时自适应粒度：现有自动关机倒计时最长 60s，秒级展示才诚实；
+        // 更长（未来扩展）时升为「M 分」（向上取整）/「H 时 M 分」
+        let eta = if left >= 3600 {
+            format!("{} 时 {} 分", left / 3600, (left % 3600) / 60)
+        } else if left >= 60 {
+            format!("{} 分", (left + 59) / 60)
+        } else {
+            format!("{left} 秒")
+        };
+        tip.push_str(&format!(" · 将在 {eta}后关机"));
+    }
+    tip
+}
+
 pub struct YunxApp {
     // Runtime handles (None in headless Offscreen demo mode)
     pub core: Option<CoreClient>,
@@ -177,6 +206,9 @@ pub struct YunxApp {
     pub web_server: Option<yunx_web::WebServerHandle>,
     single_instance: Option<SingleInstance>,
     tray: Option<Tray>,
+    /// #5：最近一次下发到托盘的 Tooltip 文本——update() 每轮重算，
+    /// 仅当新串与上次不同才真正调用 `tray.set_tooltip`（静止状态零系统调用）
+    last_tray_tooltip: String,
     notifications: Option<Notifications>,
     bridge: Option<Arc<BrowserBridge>>,
     pub bus: Option<UiBus>,
@@ -389,6 +421,7 @@ impl YunxApp {
             web_server: None,
             single_instance: None,
             tray: None,
+            last_tray_tooltip: String::new(),
             notifications: None,
             bridge: None,
             bus: None,
@@ -631,10 +664,17 @@ impl YunxApp {
         // System tray
         let tray_icon = load_app_icon().unwrap_or_else(fallback_tray_icon);
         if let Ok(tray) = Tray::new(APP_ID, &tray_icon) {
-            tray.set_tooltip("云析 YunX");
+            // #5：初始即用统一格式的空闲态；后续 update() 只在内容变化时刷新
+            let tip = format_tray_tooltip(0, 0, None);
+            tray.set_tooltip(&tip);
+            self.last_tray_tooltip = tip;
             let menu = TrayMenu::new()
                 .item(TrayItem::new("open", "打开主界面"))
                 .item(TrayItem::new("downloads", "下载管理"))
+                .separator()
+                // #5：托盘快捷「全部暂停/全部继续」——分发复用下载页同一逻辑
+                .item(TrayItem::new("pause_all", "全部暂停"))
+                .item(TrayItem::new("resume_all", "全部继续"))
                 .separator()
                 .item(TrayItem::new("quit", "退出"));
             tray.set_menu(&menu);
@@ -3381,6 +3421,16 @@ impl App for YunxApp {
                             self.active_tab = Tab::Download;
                             self.reopen_main = true;
                         }
+                        // #5：托盘快捷全部暂停/继续——复用桌面端既有函数，
+                        // 并立即刷一轮让任务列表与托盘 Tooltip 马上跟上
+                        "pause_all" => {
+                            self.pause_all_downloads();
+                            self.refresh_downloads();
+                        }
+                        "resume_all" => {
+                            self.resume_all_downloads();
+                            self.refresh_downloads();
+                        }
                         "quit" => {
                             if let Some(mut ws) = self.web_server.take() {
                                 ws.stop();
@@ -3418,8 +3468,9 @@ impl App for YunxApp {
         // #9：自适应轮询——前台有活动任务 1s / 无活动任务退避 4s；
         // 托盘态（主窗关闭驻留托盘）且无活动任务且无自动关机倒计时 → 暂停定时轮询。
         // 判定基于最近一次回包快照：期间任何新任务回包（含操作触发路径）都会恢复轮询。
+        // KPI 快照一次取用：轮询节流（#9）与托盘 Tooltip（#5）共用，均为纯内存读
+        let (active_count, _, _, total_speed) = self.download_kpis();
         if self.core.is_some() {
-            let (active_count, _, _, _) = self.download_kpis();
             let tray_idle = self.main_closed_to_tray
                 && active_count == 0
                 && self.shutdown_countdown.is_none();
@@ -3446,6 +3497,23 @@ impl App for YunxApp {
                 let _ = yunx_host::shutdown_system();
             } else {
                 self.shutdown_countdown = Some(left - 1);
+            }
+        }
+
+        // #5：托盘实时 Tooltip——按活动任务数/总速度/关机倒计时拼串（只读内存统计，
+        // 放在倒计时 tick 之后以反映刚跳变的秒数）；仅当字符串真正变化才下发
+        // set_tooltip，静止状态零系统调用、无多余唤醒
+        if self.tray.is_some() {
+            let tip = format_tray_tooltip(
+                active_count,
+                total_speed,
+                self.shutdown_countdown.map(i64::from),
+            );
+            if tip != self.last_tray_tooltip {
+                self.last_tray_tooltip.clone_from(&tip);
+                if let Some(tray) = self.tray.as_ref() {
+                    tray.set_tooltip(&tip);
+                }
             }
         }
 
@@ -3817,5 +3885,62 @@ mod tests {
         cloud3[0].speed = 0;
         app.handle_msg(mk_msg(cloud3, normal));
         assert_eq!(app.downloads_cache_version, 3, "速度变化应递增缓存版本");
+    }
+
+    /// #5：托盘 Tooltip 纯函数——空闲 / 单任务 / 多任务 / 速度格式 / 关机倒计时
+    #[test]
+    fn tray_tooltip_formats() {
+        // 空闲：无视传入速度（无任务时总速度无意义）
+        assert_eq!(format_tray_tooltip(0, 0, None), "云析 YunX · 空闲");
+        assert_eq!(format_tray_tooltip(0, 9_000_000, None), "云析 YunX · 空闲");
+        // 单任务但暂无速度（等待/排队）：省略速度段，不出「· —」噪音
+        assert_eq!(format_tray_tooltip(1, 0, None), "云析 YunX · 1 个进行中");
+        // 多任务 + 速度：复用 fmt_speed 的 1024 进制格式
+        assert_eq!(
+            format_tray_tooltip(3, 19_335_000, None),
+            "云析 YunX · 3 个进行中 · 18.4 MB/s"
+        );
+        assert_eq!(
+            format_tray_tooltip(1, 5_242_880, None),
+            "云析 YunX · 1 个进行中 · 5.0 MB/s"
+        );
+        // 关机倒计时：秒级（<60s）逐秒诚实展示
+        assert_eq!(
+            format_tray_tooltip(1, 1_000, Some(45)),
+            "云析 YunX · 1 个进行中 · 1000 B/s · 将在 45 秒后关机"
+        );
+        // 分钟级向上取整（60s→1 分、61s/90s→2 分）；空闲态也可叠加倒计时
+        assert_eq!(
+            format_tray_tooltip(0, 0, Some(60)),
+            "云析 YunX · 空闲 · 将在 1 分后关机"
+        );
+        assert_eq!(
+            format_tray_tooltip(0, 0, Some(61)),
+            "云析 YunX · 空闲 · 将在 2 分后关机"
+        );
+        assert_eq!(
+            format_tray_tooltip(0, 0, Some(90)),
+            "云析 YunX · 空闲 · 将在 2 分后关机"
+        );
+        // 更长倒计时升为「H 时 M 分」
+        assert_eq!(
+            format_tray_tooltip(0, 0, Some(7_200)),
+            "云析 YunX · 空闲 · 将在 2 时 0 分后关机"
+        );
+        // 无倒计时 / 已到期（0 或负）不拼尾缀
+        assert_eq!(format_tray_tooltip(0, 0, Some(0)), "云析 YunX · 空闲");
+        assert_eq!(format_tray_tooltip(2, 512, None), "云析 YunX · 2 个进行中 · 512 B/s");
+    }
+
+    /// #5：Tooltip 仅在内容变化时更新——同输入重复计算结果稳定（update() 的
+    /// `tip != last_tray_tooltip` 守卫依赖此性质实现零多余 set_tooltip 调用）
+    #[test]
+    fn tray_tooltip_stable_for_same_input() {
+        for _ in 0..3 {
+            assert_eq!(
+                format_tray_tooltip(2, 19_335_000, Some(45)),
+                format_tray_tooltip(2, 19_335_000, Some(45))
+            );
+        }
     }
 }

@@ -738,6 +738,14 @@ impl CoreClient {
         self.call_json(req)
     }
 
+    pub fn bookmark_update_category(&self, id: i64, category: &str) -> Result<Value, CoreError> {
+        self.call_json(json!({
+            "cmd": "bookmark_update_category",
+            "id": id,
+            "category": category,
+        }))
+    }
+
     pub fn bookmark_delete(&self, id: i64) -> Result<Value, CoreError> {
         self.call_json(json!({"cmd": "bookmark_delete", "id": id}))
     }

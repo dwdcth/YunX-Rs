@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use base64::Engine;
@@ -345,12 +346,27 @@ fn classify_http(s: &str, ignore_ssl: bool) -> Classification {
     }
 }
 
+/// 拉取 .torrent/.metalink 的复用客户端：按 `ignore_ssl` 两槽 OnceLock 缓存
+/// （连接池 Keep-Alive + 合理超时），批量添加任务不再每次重建 TLS 栈；
+/// ignore_ssl 翻转时自动换槽，旧槽实例无需失效。
+fn fetch_client(ignore_ssl: bool) -> &'static reqwest::blocking::Client {
+    static PLAIN: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    static INSECURE: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    let slot = if ignore_ssl { &INSECURE } else { &PLAIN };
+    slot.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(10))
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .danger_accept_invalid_certs(ignore_ssl)
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new())
+    })
+}
+
 fn fetch_bytes(raw_url: &str, ignore_ssl: bool) -> Result<Vec<u8>, String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .danger_accept_invalid_certs(ignore_ssl)
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = fetch_client(ignore_ssl);
     let resp = client.get(raw_url).send().map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
