@@ -51,7 +51,7 @@ cargo install --locked --git https://github.com/rust-cross/cargo-zigbuild cargo-
 ```
 
 其他宿主辅助工具：
-- `python3`（含 `Pillow`，用于把 `crates/yunx-app/assets/appicon.png` 转为多尺寸 Apple `.icns`）
+- `python3`（含 `Pillow`，配合 [make-macos-icns.py](../scripts/make-macos-icns.py) 从高分源图生成透明底、符合 macOS HIG 规范的 `1024×1024` 画布、`824×824` 主体 + 柔和阴影 `.icns`）
 - `objdump`（GNU binutils，供 `audit_binary.py` 审计 ELF/PE）
 - `7z`（校验生成的 `.dmg` HFS+ 文件系统权限与完整性）
 - `xorriso` + `dmg`（`libdmg-hfsplus`，用于在 Linux 上无 macOS 机器直接生成压缩 HFS+ UDIF `.dmg`）
@@ -153,7 +153,7 @@ SDK="/mnt/s790/cache/jiyi-cross/MacOSX14.5.sdk"
 export SDKROOT="$SDK"
 export MACOSX_DEPLOYMENT_TARGET="13.0"
 export CARGO_TARGET_DIR="/mnt/s790/cache/yunx-cross-target"
-export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="-C link-arg=-F${SDK}/System/Library/Frameworks -C link-arg=-L${SDK}/usr/lib -C link-arg=-Wl,-dead_strip"
+export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="-C link-arg=-F${SDK}/System/Library/Frameworks -C link-arg=-L${SDK}/usr/lib -C link-arg=-Wl,-dead_strip -C link-arg=-Wl,-dead_strip_dylibs"
 
 # 1. Zig 交叉编译 3 个二进制
 nice -n 10 ionice -c 3 cargo zigbuild --release -j 8 \
@@ -235,7 +235,7 @@ export MACOSX_DEPLOYMENT_TARGET="13.0"
 export CARGO_TARGET_DIR="/mnt/s790/cache/yunx-cross-target"
 
 # macOS ARM64 (Apple Silicon)
-CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="-C link-arg=-F${SDK}/System/Library/Frameworks -C link-arg=-L${SDK}/usr/lib -C link-arg=-Wl,-dead_strip" \
+CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="-C link-arg=-F${SDK}/System/Library/Frameworks -C link-arg=-L${SDK}/usr/lib -C link-arg=-Wl,-dead_strip -C link-arg=-Wl,-dead_strip_dylibs" \
   nice -n 10 ionice -c 3 cargo zigbuild --release -j 8 \
   --target aarch64-apple-darwin --bin yunx --bin yunx-web --bin yunx-cli
 for b in yunx yunx-web yunx-cli; do
@@ -243,7 +243,7 @@ for b in yunx yunx-web yunx-cli; do
 done
 
 # macOS x86_64 (Intel)
-CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS="-C link-arg=-F${SDK}/System/Library/Frameworks -C link-arg=-L${SDK}/usr/lib -C link-arg=-Wl,-dead_strip" \
+CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS="-C link-arg=-F${SDK}/System/Library/Frameworks -C link-arg=-L${SDK}/usr/lib -C link-arg=-Wl,-dead_strip -C link-arg=-Wl,-dead_strip_dylibs" \
   nice -n 10 ionice -c 3 cargo zigbuild --release -j 8 \
   --target x86_64-apple-darwin --bin yunx --bin yunx-web --bin yunx-cli
 for b in yunx yunx-web yunx-cli; do
@@ -257,7 +257,7 @@ done
 | --- | --- |
 | **Linux (ELF)** | 校验 `e_machine` 与 `--arch` 一致；扫描 `objdump -T`，所有 `GLIBC_*` 符号不超过 `--max-glibc` |
 | **Windows (PE64)** | 校验 PE 头；扫描 `objdump -p` 导入表，严禁出现 `libwinpthread`、`libgcc`、`libstdc++`、`msys-` |
-| **macOS (Mach-O64)** | 校验 `cputype`；`arm64` **必须**含 `LC_CODE_SIGNATURE`（否则 Apple Silicon 会被 `SIGKILL`）；所有 `LC_LOAD_DYLIB` 仅允许系统路径 `/System/Library/Frameworks/`、`/usr/lib/`、`@rpath/`、`@loader_path/` |
+| **macOS (Mach-O64)** | 校验 `cputype`；`arm64` **必须**含 `LC_CODE_SIGNATURE`（否则 Apple Silicon 会被 `SIGKILL`）；**严禁重复 `LC_LOAD_DYLIB`**（否则现代 macOS 启动即 `dyld` abort）；所有 `LC_LOAD_DYLIB` 仅允许系统路径 `/System/Library/Frameworks/`、`/usr/lib/`、`@rpath/`、`@loader_path/` |
 
 ---
 
@@ -268,13 +268,12 @@ done
 ### 6.1 公共资产生成（`AppIcon.icns`、`Info.plist`、`README.txt`）
 
 ```bash
-# 从 crates/yunx-app/assets/appicon.png 生成多尺寸 Apple .icns
-python3 - "crates/yunx-app/assets/appicon.png" "$STAGE/AppIcon.icns" <<'PY'
-import sys
-from PIL import Image
-img = Image.open(sys.argv[1]).convert("RGBA")
-img.save(sys.argv[2], format="ICNS", sizes=[(16,16),(32,32),(64,64),(128,128),(256,256),(512,512)])
-PY
+# 如需从上游高分源图重新生成全平台共用的透明底托盘/窗口/Linux 桌面图标（已提交在仓库中）：
+python3 scripts/make-macos-icns.py --appicon-png crates/yunx-app/assets/appicon.png --size 128
+
+# 优先从 upstream/YunX-Desktop/.../icon.png (748x748) 生成透明底、符合 macOS HIG 规范的 AppIcon.icns
+# （自动抠除纯白背景与丝带镂空、边缘去白边、1024 画布 + 824 主体 + 柔和阴影；若需白底可加 --keep-bg）
+python3 scripts/make-macos-icns.py "$STAGE/AppIcon.icns"
 ```
 
 `YunX.app/Contents/Info.plist` 关键要求：
@@ -298,12 +297,7 @@ STAGE="$(mktemp -d /tmp/yunx_pack_stage.XXXXXX)"
 trap 'rm -rf "$STAGE"' EXIT
 
 # 1. 生成 AppIcon.icns 与 Info.plist
-python3 - "crates/yunx-app/assets/appicon.png" "$STAGE/AppIcon.icns" <<'PY'
-import sys
-from PIL import Image
-img = Image.open(sys.argv[1]).convert("RGBA")
-img.save(sys.argv[2], format="ICNS", sizes=[(16,16),(32,32),(64,64),(128,128),(256,256),(512,512)])
-PY
+python3 scripts/make-macos-icns.py "$STAGE/AppIcon.icns"
 
 cat > "$STAGE/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -480,6 +474,7 @@ gh release upload "$TAG" dist/* --clobber
 | `error: unable to read exported symbols list "-dead_strip"` | `cargo-zigbuild <= 0.23` 与 Zig `>= 0.16` 不兼容（Issue #479） | 升级 `cargo-zigbuild >= 0.25.1` |
 | macOS 链接报错 `unable to find dynamic system library iconv / framework Security` | `zig cc` 不会自动搜索 `SDKROOT` 下框架与库 | 仅在 `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` 中传 `-C link-arg=-F${SDK}/System/Library/Frameworks -C link-arg=-L${SDK}/usr/lib` |
 | 宿主 proc-macro / `build.rs` 报不支持 `-F` 或未知链接参数 | 误导出了全局 `RUSTFLAGS` | 取消 `RUSTFLAGS`，改用目标作用域 `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` |
+| macOS 启动立即崩溃报 `dyld: duplicate linked dylib` | Zig 0.17 链接多 crate 共享的 `-framework` 时会输出重复 `LC_LOAD_DYLIB` | 在 `CARGO_TARGET_{AARCH64,X86_64}_APPLE_DARWIN_RUSTFLAGS` 中必须加上 `-C link-arg=-Wl,-dead_strip_dylibs`，并用新版 `audit_binary.py macos` 复检 |
 | Apple Silicon 双击 `YunX.app` 闪退或报「已损坏」 | 缺少 `LC_CODE_SIGNATURE` 或浏览器下载带隔离属性 | 确认 `audit_binary.py macos --arch arm64` 显示 `LC_CODE_SIGNATURE=yes`；对下载包执行 `xattr -dr com.apple.quarantine /Applications/YunX.app` |
 | Linux ARM64 / LoongArch64 交叉编译报找不到 C 头文件或系统库 | 未传对应 `--sysroot` | 通过 `cross_build_rust.sh --sysroot <dir>` 指定解包好的 sysroot |
 | `/` 根分区编译中途报 `No space left on device` | 6 平台 `target/` 与 SDK 放在默认分区 | 设置 `export CARGO_TARGET_DIR=/mnt/s790/cache/yunx-cross-target` |
