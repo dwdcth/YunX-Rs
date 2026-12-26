@@ -1,4 +1,4 @@
 # YunX 工具链（100% 纯 Rust：核心/引擎/宿主全部单工具链）
 [tools]
-# Rust 工具链（CPUI 0.4.3 原生桌面端 + 全部宿主机模块；交叉编译目标见 README）
-rust = "latest"
+# Rust 工具链（CPUI 0.4.3 原生桌面端 + 全部宿主机模块；交叉编译目标见 docs/PACKAGING.md）
+rust = "1.101.0"
