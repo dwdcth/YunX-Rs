@@ -166,6 +166,136 @@
       }
       return { platform: platform, items: JSON.stringify(items) };
     };
+
+    // 网盘表格排序：与桌面端/核心完全一致（目录置顶、文件名自然排序、任意长度数字不溢出、空时间沉底）。
+    var SORT_KEY = 'yunx_drive_sort';
+    function loadSortState() {
+      try {
+        var raw = sessionStorage.getItem(SORT_KEY);
+        if (raw) {
+          var s = JSON.parse(raw);
+          if (s && (s.col === 'name' || s.col === 'size' || s.col === 'mtime') && (s.dir === 'asc' || s.dir === 'desc')) {
+            return s;
+          }
+        }
+      } catch (_) {}
+      return { col: 'name', dir: 'asc' };
+    }
+    function saveSortState(s) {
+      try { sessionStorage.setItem(SORT_KEY, JSON.stringify(s)); } catch (_) {}
+    }
+    function isAsciiDigit(ch) {
+      var code = ch.charCodeAt(0);
+      return code >= 48 && code <= 57;
+    }
+    function naturalCmp(a, b) {
+      var i = 0, j = 0;
+      var al = a.length, bl = b.length;
+      var zeroTie = 0;
+      while (i < al && j < bl) {
+        if (isAsciiDigit(a[i]) && isAsciiDigit(b[j])) {
+          var ai = i;
+          while (ai < al && isAsciiDigit(a[ai])) ai++;
+          var bj = j;
+          while (bj < bl && isAsciiDigit(b[bj])) bj++;
+          var as = i;
+          while (as < ai && a[as] === '0') as++;
+          var bs = j;
+          while (bs < bj && b[bs] === '0') bs++;
+          var aSigLen = ai - as;
+          var bSigLen = bj - bs;
+          if (aSigLen !== bSigLen) return aSigLen < bSigLen ? -1 : 1;
+          for (var k = 0; k < aSigLen; k++) {
+            var ca = a.charCodeAt(as + k);
+            var cb = b.charCodeAt(bs + k);
+            if (ca !== cb) return ca < cb ? -1 : 1;
+          }
+          if (zeroTie === 0 && (ai - i) !== (bj - j)) {
+            zeroTie = (ai - i) < (bj - j) ? -1 : 1;
+          }
+          i = ai;
+          j = bj;
+        } else {
+          var ap = a.codePointAt(i);
+          var bp = b.codePointAt(j);
+          var ac = String.fromCodePoint(ap);
+          var bc = String.fromCodePoint(bp);
+          var acl = ac.toLowerCase();
+          var bcl = bc.toLowerCase();
+          if (acl !== bcl) return acl < bcl ? -1 : 1;
+          i += ac.length;
+          j += bc.length;
+        }
+      }
+      if (i !== al || j !== bl) return (al - i) < (bl - j) ? -1 : 1;
+      if (zeroTie !== 0) return zeroTie;
+      return a === b ? 0 : (a < b ? -1 : 1);
+    }
+    window.yunxDriveApplySort = function () {
+      var tbody = document.getElementById('drive-tbody');
+      if (!tbody) return;
+      var st = loadSortState();
+      var rows = Array.prototype.slice.call(tbody.querySelectorAll('tr'));
+      var mul = st.dir === 'desc' ? -1 : 1;
+      rows.sort(function (ra, rb) {
+        var ad = ra.dataset.isdir === '1';
+        var bd = rb.dataset.isdir === '1';
+        if (ad !== bd) return ad ? -1 : 1;
+        var an = ra.dataset.name || '';
+        var bn = rb.dataset.name || '';
+        if (st.col === 'size') {
+          if (ad) return naturalCmp(an, bn);
+          var asz = parseInt(ra.dataset.size || '0', 10) || 0;
+          var bsz = parseInt(rb.dataset.size || '0', 10) || 0;
+          if (asz !== bsz) return (asz < bsz ? -1 : 1) * mul;
+          return naturalCmp(an, bn);
+        }
+        if (st.col === 'mtime') {
+          var am = ra.dataset.mtime || '';
+          var bm = rb.dataset.mtime || '';
+          if (!am && !bm) return naturalCmp(an, bn);
+          if (!am) return 1;
+          if (!bm) return -1;
+          if (am !== bm) return (am < bm ? -1 : 1) * mul;
+          return naturalCmp(an, bn);
+        }
+        return naturalCmp(an, bn) * mul;
+      });
+      var frag = document.createDocumentFragment();
+      for (var idx = 0; idx < rows.length; idx++) frag.appendChild(rows[idx]);
+      tbody.appendChild(frag);
+
+      var ths = document.querySelectorAll('#drive-panel [data-sort-th]');
+      for (var t = 0; t < ths.length; t++) {
+        var col = ths[t].getAttribute('data-sort-th');
+        var active = col === st.col;
+        ths[t].setAttribute('aria-sort', active ? (st.dir === 'asc' ? 'ascending' : 'descending') : 'none');
+        var btn = ths[t].querySelector('.yunx-sort-btn');
+        if (btn) btn.classList.toggle('active', active);
+        var arrow = ths[t].querySelector('.yunx-sort-arrow');
+        if (arrow) arrow.textContent = active ? (st.dir === 'asc' ? '↑' : '↓') : '';
+      }
+    };
+    window.yunxDriveSort = function (col) {
+      var st = loadSortState();
+      if (st.col === col) {
+        st.dir = st.dir === 'asc' ? 'desc' : 'asc';
+      } else {
+        st.col = col;
+        // 切换列时：文件名默认升序（1→9→10），大小/修改时间默认降序（最大/最新在前）
+        st.dir = col === 'name' ? 'asc' : 'desc';
+      }
+      saveSortState(st);
+      window.yunxDriveApplySort();
+    };
+    if (!window.__yunxDriveSortBound) {
+      window.__yunxDriveSortBound = true;
+      document.addEventListener('htmx:afterSwap', function (evt) {
+        if (evt.detail && evt.detail.target && evt.detail.target.id === 'drive-panel') {
+          window.yunxDriveApplySort();
+        }
+      });
+    }
   })();
 </script>
 {% endblock %}

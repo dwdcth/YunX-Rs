@@ -87,19 +87,32 @@
               hx-swap="none">批量下载已选(<span id="drive-batch-count">0</span>)</button>
     </div>
     <div class="overflow-x-auto">
-      <table class="table table-sm">
+      <table class="table table-sm" id="drive-table">
         <thead>
           <tr>
             <th class="w-8"><input type="checkbox" id="drive-sel-all" class="checkbox checkbox-xs"
                                    title="全选 / 取消全选" onchange="yunxDriveSelectAll(this)"></th>
-            <th>文件名</th>
-            <th class="text-right">大小</th>
+            <th data-sort-th="name" aria-sort="ascending">
+              <button type="button" class="yunx-sort-btn active" data-sort-col="name"
+                      onclick="yunxDriveSort('name')">文件名<span class="yunx-sort-arrow" aria-hidden="true">↑</span></button>
+            </th>
+            <th class="text-right" data-sort-th="size" aria-sort="none">
+              <button type="button" class="yunx-sort-btn yunx-sort-end" data-sort-col="size"
+                      onclick="yunxDriveSort('size')">大小<span class="yunx-sort-arrow" aria-hidden="true"></span></button>
+            </th>
+            <th class="text-right" data-sort-th="mtime" aria-sort="none">
+              <button type="button" class="yunx-sort-btn yunx-sort-end" data-sort-col="mtime"
+                      onclick="yunxDriveSort('mtime')">修改时间<span class="yunx-sort-arrow" aria-hidden="true"></span></button>
+            </th>
             <th class="text-right">操作</th>
           </tr>
         </thead>
-        <tbody>
+        <tbody id="drive-tbody">
           {% for f in files %}
-          <tr>
+          <tr data-isdir="{% if f.isdir %}1{% else %}0{% endif %}"
+              data-name="{{ f.fname }}"
+              data-size="{{ f.fsize }}"
+              data-mtime="{{ f.modify_time_sort }}">
             <td>
               {% if not f.isdir %}
               <input type="checkbox" class="checkbox checkbox-xs drive-sel"
@@ -125,6 +138,7 @@
               {% endif %}
             </td>
             <td class="text-right mono text-xs opacity-70">{% if f.isdir %}文件夹{% else %}{{ f.size_text }}{% endif %}</td>
+            <td class="text-right mono text-xs opacity-70 whitespace-nowrap">{{ f.modify_time_text }}</td>
             <td class="text-right">
               <div class="flex justify-end gap-1">
                 {% if not f.isdir %}

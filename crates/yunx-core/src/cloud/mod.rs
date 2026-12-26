@@ -938,13 +938,169 @@ pub async fn resolve_share(url: &str, pwd: Option<&str>) -> crate::ApiResult<Res
     })
 }
 
-/// 文件列表排序 + JSON（对齐 DllFacade.filesJson：目录在前、名字大小写不敏感）。
+/// 各网盘列表接口的修改时间五花八门：夸克/UC 的毫秒时间戳、百度 PCS 的秒级 epoch、
+/// pan123 的 ISO8601、pan115 的既有文本……统一在引擎 JSON 出口（`files_json`）归一为
+/// `YYYY-MM-DD HH:MM:SS`（本地时区），桌面端与 WebUI 共享同一份结果。
+/// 无法识别的文本原样透传，空串保持空（UI 各自渲染「—」）。
+pub fn normalize_modify_time(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    let fmt = |dt: chrono::DateTime<chrono::Local>| dt.format("%Y-%m-%d %H:%M:%S").to_string();
+    // 纯数字：13 位毫秒 / 10 位秒级 Unix 时间戳
+    if s.len() == 13 && s.bytes().all(|b| b.is_ascii_digit()) {
+        if let Some(dt) = chrono::DateTime::from_timestamp_millis(s.parse::<i64>().unwrap_or(0)) {
+            return fmt(dt.with_timezone(&chrono::Local));
+        }
+    }
+    if s.len() == 10 && s.bytes().all(|b| b.is_ascii_digit()) {
+        if let Some(dt) = chrono::DateTime::from_timestamp(s.parse::<i64>().unwrap_or(0), 0) {
+            return fmt(dt.with_timezone(&chrono::Local));
+        }
+    }
+    // RFC3339（含 Z / 数字偏移），如 2026-08-06T12:00:00Z
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return fmt(dt.with_timezone(&chrono::Local));
+    }
+    // 无时区 ISO（T 分隔）：pan123 UpdateAt 等，仅把 T 换成空格保持其余不变
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
+        return dt.format("%Y-%m-%d %H:%M:%S").to_string();
+    }
+    // 已是 `YYYY-MM-DD HH:MM(:SS)` 或平台自有文本：原样透传
+    s.to_string()
+}
+
+/// 文件列表排序字段（桌面端与 WebUI 共享语义）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FileSortField {
+    #[default]
+    Name,
+    Size,
+    ModifyTime,
+}
+
+/// 文件列表排序方向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FileSortDir {
+    #[default]
+    Asc,
+    Desc,
+}
+
+/// 自然语言（数值感知）字符串比较：
+/// - 连续 ASCII 数字按数值大小比较（如 `"9" < "10"`、`"第2集" < "第10集"`），任意长度不溢出；
+/// - 数值相同但前导零个数不同时（如 `"1"` 与 `"01"`），延迟到其余文本相同后再决出稳定次序；
+/// - 非数字字符按大小写不敏感比较（ASCII 走零分配快路径）。
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    let mut ai = a;
+    let mut bi = b;
+    let mut zero_tie: Option<Ordering> = None;
+
+    while !ai.is_empty() && !bi.is_empty() {
+        let a_digit = ai.as_bytes()[0].is_ascii_digit();
+        let b_digit = bi.as_bytes()[0].is_ascii_digit();
+        if a_digit && b_digit {
+            let a_end = ai.bytes().position(|c| !c.is_ascii_digit()).unwrap_or(ai.len());
+            let b_end = bi.bytes().position(|c| !c.is_ascii_digit()).unwrap_or(bi.len());
+            let (a_run, a_rest) = ai.split_at(a_end);
+            let (b_run, b_rest) = bi.split_at(b_end);
+
+            let a_trim = a_run.bytes().position(|c| c != b'0').unwrap_or(a_run.len());
+            let b_trim = b_run.bytes().position(|c| c != b'0').unwrap_or(b_run.len());
+            let a_sig = &a_run[a_trim..];
+            let b_sig = &b_run[b_trim..];
+
+            let ord = a_sig.len().cmp(&b_sig.len()).then_with(|| a_sig.cmp(b_sig));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            if zero_tie.is_none() && a_run.len() != b_run.len() {
+                zero_tie = Some(a_run.len().cmp(&b_run.len()));
+            }
+            ai = a_rest;
+            bi = b_rest;
+        } else {
+            let Some(ac) = ai.chars().next() else { break };
+            let Some(bc) = bi.chars().next() else { break };
+            let ord = if ac.is_ascii() && bc.is_ascii() {
+                ac.to_ascii_lowercase().cmp(&bc.to_ascii_lowercase())
+            } else {
+                ac.to_lowercase().cmp(bc.to_lowercase())
+            };
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            ai = &ai[ac.len_utf8()..];
+            bi = &bi[bc.len_utf8()..];
+        }
+    }
+
+    ai.len()
+        .cmp(&bi.len())
+        .then_with(|| zero_tie.unwrap_or(Ordering::Equal))
+        .then_with(|| a.cmp(b))
+}
+
+/// 统一的文件条目排序比较（调用方应提前通过 [`normalize_modify_time`] 归一时间戳以避免重复解析）：
+/// - 目录始终排在文件之前；
+/// - 按文件名：自然语言排序（随升/降序翻转）；
+/// - 按大小：文件按字节大小排序（随升/降序翻转），目录固定按自然文件名升序；
+/// - 按修改时间：空时间在升/降序中均沉底，非空按归一时间字符串排序（随升/降序翻转）。
+#[allow(clippy::too_many_arguments)]
+pub fn compare_file_entry(
+    a_isdir: bool,
+    a_name: &str,
+    a_size: i64,
+    a_norm_mtime: &str,
+    b_isdir: bool,
+    b_name: &str,
+    b_size: i64,
+    b_norm_mtime: &str,
+    field: FileSortField,
+    dir: FileSortDir,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    let apply_dir = |ord: Ordering| match dir {
+        FileSortDir::Asc => ord,
+        FileSortDir::Desc => ord.reverse(),
+    };
+
+    match b_isdir.cmp(&a_isdir) {
+        Ordering::Equal => {}
+        ord => return ord,
+    }
+
+    match field {
+        FileSortField::Name => apply_dir(natural_cmp(a_name, b_name)),
+        FileSortField::Size => {
+            if a_isdir {
+                natural_cmp(a_name, b_name)
+            } else {
+                apply_dir(a_size.cmp(&b_size)).then_with(|| natural_cmp(a_name, b_name))
+            }
+        }
+        FileSortField::ModifyTime => match (a_norm_mtime.is_empty(), b_norm_mtime.is_empty()) {
+            (true, true) => natural_cmp(a_name, b_name),
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => {
+                apply_dir(a_norm_mtime.cmp(b_norm_mtime)).then_with(|| natural_cmp(a_name, b_name))
+            }
+        },
+    }
+}
+
+/// 文件列表排序 + JSON（目录在前、文件名默认自然语言升序、时间归一为 `YYYY-MM-DD HH:MM:SS`）。
 pub fn files_json(files: &[CloudFile]) -> Value {
     let mut sorted: Vec<&CloudFile> = files.iter().collect();
     sorted.sort_by(|a, b| {
         b.isdir
             .cmp(&a.isdir)
-            .then_with(|| a.fname.to_lowercase().cmp(&b.fname.to_lowercase()))
+            .then_with(|| natural_cmp(&a.fname, &b.fname))
     });
     let arr: Vec<Value> = sorted
         .iter()
@@ -955,7 +1111,7 @@ pub fn files_json(files: &[CloudFile]) -> Value {
                 "fsize": f.fsize,
                 "isdir": f.isdir,
                 "fidToken": f.fid_token,
-                "modifyTime": f.modify_time,
+                "modifyTime": normalize_modify_time(&f.modify_time),
             })
         })
         .collect();
@@ -974,3 +1130,180 @@ pub mod pan115;
 pub mod guangya;
 pub mod ilanzou;
 pub mod lanzou;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_modify_time_covers_epoch_iso_and_passthrough() {
+        // 空串保持空（UI 渲染「—」）
+        assert_eq!(normalize_modify_time(""), "");
+        assert_eq!(normalize_modify_time("   "), "");
+        // 13 位毫秒时间戳（夸克/UC 实际形态）→ 本地时区年月日时分秒
+        let ms = 1_786_063_494_742i64;
+        let expect = chrono::DateTime::from_timestamp_millis(ms)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        assert_eq!(normalize_modify_time("1786063494742"), expect);
+        // 10 位秒级 epoch（百度 PCS server_mtime）→ 同一格式
+        let secs = 1_753_512_000i64;
+        let expect = chrono::DateTime::from_timestamp(secs, 0)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        assert_eq!(normalize_modify_time("1753512000"), expect);
+        // RFC3339（含 Z）→ 转本地
+        let expect = chrono::DateTime::parse_from_rfc3339("2026-08-06T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        assert_eq!(normalize_modify_time("2026-08-06T12:00:00Z"), expect);
+        // 无时区 ISO：T 换空格
+        assert_eq!(normalize_modify_time("2026-08-06T12:00:01"), "2026-08-06 12:00:01");
+        // 既有文本 / 前后空白：透传 + 去空白
+        assert_eq!(normalize_modify_time("2026-01-01 00:00:00"), "2026-01-01 00:00:00");
+        assert_eq!(normalize_modify_time(" 2025-05-05 08:30 "), "2025-05-05 08:30");
+        assert_eq!(normalize_modify_time("昨天"), "昨天");
+    }
+
+    #[test]
+    fn files_json_normalizes_modify_time() {
+        let files = vec![CloudFile {
+            fid: "a".into(),
+            fname: "f.bin".into(),
+            fsize: 1,
+            isdir: false,
+            fid_token: String::new(),
+            modify_time: "1786063494742".into(),
+            pdir_fid: String::new(),
+        }];
+        let arr = files_json(&files);
+        let expect = chrono::DateTime::from_timestamp_millis(1_786_063_494_742)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        assert_eq!(arr[0]["modifyTime"].as_str().unwrap(), expect);
+    }
+
+    #[test]
+    fn natural_cmp_orders_numbers_naturally() {
+        let mut names = vec![
+            "第10集.mp4",
+            "第2集.mp4",
+            "第1集.mp4",
+            "第9集.mp4",
+            "100.txt",
+            "20.txt",
+            "9.txt",
+            "10.txt",
+            "1.txt",
+            "ep02.mkv",
+            "ep10.mkv",
+            "Ep1.mkv",
+            "ep01.mkv",
+        ];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(
+            names,
+            vec![
+                "1.txt",
+                "9.txt",
+                "10.txt",
+                "20.txt",
+                "100.txt",
+                "Ep1.mkv",
+                "ep01.mkv",
+                "ep02.mkv",
+                "ep10.mkv",
+                "第1集.mp4",
+                "第2集.mp4",
+                "第9集.mp4",
+                "第10集.mp4",
+            ]
+        );
+        // 超长数字不溢出
+        assert_eq!(
+            natural_cmp("999999999999999999999999999999", "1000000000000000000000000000000"),
+            std::cmp::Ordering::Less
+        );
+        // 前导零延迟到后续文本比较
+        assert_eq!(natural_cmp("ep01_a.mp4", "ep1_b.mp4"), std::cmp::Ordering::Less);
+    }
+
+    #[test]
+    fn compare_file_entry_keeps_dirs_top_and_empty_mtime_bottom() {
+        let mut rows = vec![
+            (false, "file10.mp4", 100i64, "2025-01-01 00:00:00"),
+            (false, "file2.mp4", 500i64, ""),
+            (false, "file9.mp4", 300i64, "2026-05-01 12:00:00"),
+            (true, "dir10", 0i64, "2025-03-01 00:00:00"),
+            (true, "dir2", 0i64, ""),
+        ];
+
+        // 默认文件名升序：目录置顶且自然排序，文件自然排序
+        rows.sort_by(|a, b| {
+            compare_file_entry(a.0, a.1, a.2, a.3, b.0, b.1, b.2, b.3, FileSortField::Name, FileSortDir::Asc)
+        });
+        assert_eq!(
+            rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+            vec!["dir2", "dir10", "file2.mp4", "file9.mp4", "file10.mp4"]
+        );
+
+        // 文件名降序：目录仍置顶
+        rows.sort_by(|a, b| {
+            compare_file_entry(a.0, a.1, a.2, a.3, b.0, b.1, b.2, b.3, FileSortField::Name, FileSortDir::Desc)
+        });
+        assert_eq!(
+            rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+            vec!["dir10", "dir2", "file10.mp4", "file9.mp4", "file2.mp4"]
+        );
+
+        // 大小降序：目录置顶且保持自然名升序，文件按大小降序
+        rows.sort_by(|a, b| {
+            compare_file_entry(a.0, a.1, a.2, a.3, b.0, b.1, b.2, b.3, FileSortField::Size, FileSortDir::Desc)
+        });
+        assert_eq!(
+            rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+            vec!["dir2", "dir10", "file2.mp4", "file9.mp4", "file10.mp4"]
+        );
+
+        // 修改时间降序 / 升序：空时间均沉底
+        rows.sort_by(|a, b| {
+            compare_file_entry(a.0, a.1, a.2, a.3, b.0, b.1, b.2, b.3, FileSortField::ModifyTime, FileSortDir::Desc)
+        });
+        assert_eq!(
+            rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+            vec!["dir10", "dir2", "file9.mp4", "file10.mp4", "file2.mp4"]
+        );
+
+        rows.sort_by(|a, b| {
+            compare_file_entry(a.0, a.1, a.2, a.3, b.0, b.1, b.2, b.3, FileSortField::ModifyTime, FileSortDir::Asc)
+        });
+        assert_eq!(
+            rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+            vec!["dir10", "dir2", "file10.mp4", "file9.mp4", "file2.mp4"]
+        );
+    }
+
+    #[test]
+    fn files_json_uses_natural_filename_order() {
+        let mk = |name: &str, isdir: bool| CloudFile {
+            fid: name.into(),
+            fname: name.into(),
+            fsize: 1,
+            isdir,
+            fid_token: String::new(),
+            modify_time: String::new(),
+            pdir_fid: String::new(),
+        };
+        let arr = files_json(&[mk("10.mp4", false), mk("2.mp4", false), mk("9.mp4", false), mk("1.mp4", false), mk("dir10", true), mk("dir2", true)]);
+        let got: Vec<&str> = arr.as_array().unwrap().iter().map(|v| v["fname"].as_str().unwrap()).collect();
+        assert_eq!(got, vec!["dir2", "dir10", "1.mp4", "2.mp4", "9.mp4", "10.mp4"]);
+    }
+}

@@ -280,6 +280,7 @@ pub struct YunxApp {
     pub drive_files: Vec<ShareFile>,
     pub drive_selected: HashSet<usize>,
     pub drive_filter: String,
+    pub drive_sort: Option<cpui::Sort>,
     pub drive_loading: bool,
     /// 网盘目录数据版本：CloudListLoaded 替换文件列表时 +1（视图过滤缓存键，#10）
     pub drive_files_version: u64,
@@ -479,6 +480,7 @@ impl YunxApp {
             drive_files: Vec::new(),
             drive_selected: HashSet::new(),
             drive_filter: String::new(),
+            drive_sort: Some(cpui::Sort::ascending(views::drive::COL_NAME)),
             drive_loading: false,
             drive_files_version: 0,
             drive_view_cache: views::drive::DriveViewCache::default(),

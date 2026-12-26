@@ -43,6 +43,7 @@
             <th class="w-10">选</th>
             <th>文件名</th>
             <th class="text-right">大小</th>
+            <th class="text-right">修改时间</th>
             <th class="text-right">操作</th>
           </tr>
         </thead>
@@ -61,6 +62,7 @@
               {% endif %}
             </td>
             <td class="text-right mono text-xs opacity-70">{% if f.isdir %}文件夹{% else %}{{ f.size_text }}{% endif %}</td>
+            <td class="text-right mono text-xs opacity-70 whitespace-nowrap">{{ f.modify_time_text }}</td>
             <td class="text-right">
               {% if f.isdir %}
               <button type="button" class="btn btn-outline btn-xs"

@@ -1369,6 +1369,8 @@ fn share_files_json(files: &[yunx_core::ShareFile]) -> Vec<Value> {
     files
         .iter()
         .map(|f| {
+            // 修改时间统一年月日时分秒（毫秒/秒时间戳、ISO 均归一），空值渲染「—」
+            let mtime = yunx_core::cloud::normalize_modify_time(&f.modify_time);
             json!({
                 "fid": f.fid,
                 "fname": f.fname,
@@ -1376,6 +1378,8 @@ fn share_files_json(files: &[yunx_core::ShareFile]) -> Vec<Value> {
                 "isdir": f.isdir,
                 "fidToken": f.fid_token,
                 "size_text": fmt_bytes(f.fsize),
+                "modify_time_text": if mtime.is_empty() { "—".to_string() } else { mtime.clone() },
+                "modify_time_sort": mtime,
             })
         })
         .collect()
@@ -3782,7 +3786,7 @@ mod tests {
                 fsize: 2048,
                 isdir: false,
                 fid_token: "tok123".into(),
-                modify_time: "".into(),
+                modify_time: "1786063494742".into(),
             },
         ];
         let mut dctx = TeraCtx::new();
@@ -3799,6 +3803,22 @@ mod tests {
         dctx.insert("error", &Option::<String>::None);
         dctx.insert("files", &share_files_json(&sample_files));
         let dhtml = must_render("partials/drive_files.html", &dctx);
+        // 修改时间列：毫秒时间戳归一为年月日时分秒，空值渲染「—」
+        assert!(dhtml.contains("修改时间"), "文件表应有修改时间列");
+        assert!(!dhtml.contains("1786063494742"), "原始毫秒时间戳不得直接渲染");
+        let expect_mtime = chrono::DateTime::from_timestamp_millis(1_786_063_494_742)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        assert!(dhtml.contains(&expect_mtime), "修改时间应渲染为 {expect_mtime}");
+        assert!(dhtml.contains("—"), "无时间条目应渲染占位符");
+        assert!(dhtml.contains("data-sort-col=\"name\""), "文件名表头应可点击排序");
+        assert!(dhtml.contains("data-sort-col=\"size\""), "大小表头应可点击排序");
+        assert!(dhtml.contains("data-sort-col=\"mtime\""), "修改时间表头应可点击排序");
+        assert!(dhtml.contains("yunxDriveSort('name')"), "文件名表头应绑定自然排序事件");
+        assert!(dhtml.contains(&format!("data-mtime=\"{expect_mtime}\"")), "文件行应输出归一排序时间戳");
+        assert!(dhtml.contains("data-isdir=\"1\""), "目录行应输出目录标记供排序置顶");
         assert!(dhtml.contains("tok123"));
         assert!(dhtml.contains("根目录"), "面包屑应提供返回根目录入口");
         assert!(dhtml.contains("影视"), "面包屑应渲染上级目录名");

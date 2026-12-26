@@ -267,3 +267,21 @@ html, body {
 .htmx-request .htmx-indicator, .htmx-request.htmx-indicator { display: inline-flex; }
 .modal-box { position: relative; }
 .yunx-modal-close { position: absolute; right: 0.75rem; top: 0.75rem; }
+.yunx-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  background: transparent;
+  border: 0;
+  padding: 0.1rem 0.2rem;
+  margin: -0.1rem -0.2rem;
+  border-radius: 0.35rem;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  transition: color 120ms ease, background 120ms ease;
+}
+.yunx-sort-btn:hover { background: oklch(var(--b2)); color: oklch(var(--bc)); }
+.yunx-sort-btn.active { color: oklch(var(--p)); font-weight: 700; }
+.yunx-sort-end { flex-direction: row-reverse; }
+.yunx-sort-arrow { display: inline-block; width: 0.85rem; text-align: center; font-size: 0.7rem; opacity: 0.9; }

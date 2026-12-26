@@ -1,5 +1,6 @@
-use cpui::{Align, Color, IconName, Style, TableColumn, Ui};
+use cpui::{Align, Color, IconName, Sort, SortDirection, Style, TableColumn, Ui};
 use yunx_core::ShareFile;
+use yunx_core::cloud::{FileSortDir, FileSortField, compare_file_entry, normalize_modify_time};
 
 use crate::app::YunxApp;
 use crate::bus::ToastKind;
@@ -7,15 +8,60 @@ use crate::theme::{
     CLOUD_PLATFORMS, card_style, dialog_header, empty_state, fmt_bytes, page_header,
 };
 
-/// #10：网盘目录过滤缓存——键=(目录数据版本, 筛选词)，未变则整帧复用上次的
-/// 过滤结果（免每帧对全目录 to_ascii_lowercase + 克隆）。行 Vec 采用
+pub(crate) const COL_NAME: usize = 1;
+pub(crate) const COL_SIZE: usize = 2;
+pub(crate) const COL_MTIME: usize = 3;
+
+fn sort_spec(sort: Option<Sort>) -> (FileSortField, FileSortDir) {
+    let Some(s) = sort else {
+        return (FileSortField::Name, FileSortDir::Asc);
+    };
+    let field = match s.column {
+        COL_SIZE => FileSortField::Size,
+        COL_MTIME => FileSortField::ModifyTime,
+        _ => FileSortField::Name,
+    };
+    let dir = match s.direction {
+        SortDirection::Ascending => FileSortDir::Asc,
+        SortDirection::Descending => FileSortDir::Desc,
+    };
+    (field, dir)
+}
+
+/// 将 CPUI 表头点击后的三态切换（Asc → Desc → None）收敛为清晰的二态切换：
+/// - 切换到不同列：文件名默认升序（1→9→10），大小/修改时间默认降序（最大/最新在前）；
+/// - 重复点击当前列：直接翻转 Asc ⇄ Desc。
+pub(crate) fn apply_header_sort_click(prev: Option<Sort>, toggled: Option<Sort>) -> Sort {
+    match (prev, toggled) {
+        (Some(p), Some(n)) if p.column != n.column => {
+            if n.column == COL_NAME {
+                Sort::ascending(n.column)
+            } else {
+                Sort::descending(n.column)
+            }
+        }
+        (None, Some(n)) => {
+            if n.column == COL_NAME {
+                Sort::ascending(n.column)
+            } else {
+                Sort::descending(n.column)
+            }
+        }
+        (Some(p), None) => Sort::ascending(p.column),
+        (_, Some(n)) => n,
+        (None, None) => Sort::ascending(COL_NAME),
+    }
+}
+
+/// #10：网盘目录过滤与排序缓存——键=(目录数据版本, 筛选词, 排序状态)，未变则整帧复用上次结果
+/// （免每帧对全目录 to_ascii_lowercase + 自然排序 + 克隆）。行 Vec 采用
 /// 「本帧借出、帧末归还」模式，渲染闭包内可自由 `&mut app`。
 #[derive(Default)]
 pub(crate) struct DriveViewCache {
     built: bool,
     /// 行已借出未归还（异常路径漏还时下帧自动重建，自愈）
     leased: bool,
-    key: (u64, String),
+    key: (u64, String, Option<Sort>),
     pub(crate) rows: Vec<(usize, ShareFile)>,
     /// 测试观测：缓存重建次数
     pub(crate) rebuilds: u32,
@@ -24,18 +70,49 @@ pub(crate) struct DriveViewCache {
 /// #10：取本帧目录渲染行。键命中则零重建直接复用；帧末须 [`return_rows`] 归还。
 pub(crate) fn take_rows(app: &mut YunxApp) -> Vec<(usize, ShareFile)> {
     let filter = app.drive_filter.trim().to_ascii_lowercase();
-    let key = (app.drive_files_version, filter.clone());
+    let sort = app.drive_sort;
+    let key = (app.drive_files_version, filter.clone(), sort);
     let cache = &app.drive_view_cache;
     if !cache.built || cache.leased || cache.key != key {
-        let filtered: Vec<(usize, ShareFile)> = app
-            .drive_files
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| {
-                filter.is_empty() || f.fname.to_ascii_lowercase().contains(&filter)
-            })
-            .map(|(i, f)| (i, f.clone()))
-            .collect();
+        let (field, dir) = sort_spec(sort);
+        let filtered: Vec<(usize, ShareFile)> = if field == FileSortField::ModifyTime {
+            // 修改时间排序时预归一一次，避免排序比较器重复解析时间戳
+            let mut keyed: Vec<(usize, ShareFile, String)> = app
+                .drive_files
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| {
+                    filter.is_empty() || f.fname.to_ascii_lowercase().contains(&filter)
+                })
+                .map(|(i, f)| (i, f.clone(), normalize_modify_time(&f.modify_time)))
+                .collect();
+            keyed.sort_by(|a, b| {
+                compare_file_entry(
+                    a.1.isdir, &a.1.fname, a.1.fsize, &a.2,
+                    b.1.isdir, &b.1.fname, b.1.fsize, &b.2,
+                    field, dir,
+                )
+            });
+            keyed.into_iter().map(|(i, f, _)| (i, f)).collect()
+        } else {
+            let mut rows: Vec<(usize, ShareFile)> = app
+                .drive_files
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| {
+                    filter.is_empty() || f.fname.to_ascii_lowercase().contains(&filter)
+                })
+                .map(|(i, f)| (i, f.clone()))
+                .collect();
+            rows.sort_by(|a, b| {
+                compare_file_entry(
+                    a.1.isdir, &a.1.fname, a.1.fsize, "",
+                    b.1.isdir, &b.1.fname, b.1.fsize, "",
+                    field, dir,
+                )
+            });
+            rows
+        };
         let c = &mut app.drive_view_cache;
         c.rows = filtered;
         c.built = true;
@@ -311,9 +388,9 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
             } else {
                 let cols = [
                     TableColumn::new("选").w(44),
-                    TableColumn::new("文件名").w_fill(),
-                    TableColumn::new("大小").w(104).align(Align::End),
-                    TableColumn::new("修改时间").w(140),
+                    TableColumn::new("文件名").w_fill().sortable(),
+                    TableColumn::new("大小").w(104).align(Align::End).sortable(),
+                    TableColumn::new("修改时间").w(160).sortable(),
                     TableColumn::new("操作").w(220).align(Align::End),
                 ];
                 let table_h = ((filtered.len() as f32) * t.row_height + 40.0).clamp(220.0, 480.0);
@@ -321,9 +398,12 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                 let mut dl_file: Option<ShareFile> = None;
                 let mut preview_file: Option<ShareFile> = None;
                 let mut rename_file: Option<ShareFile> = None;
-                ui.table(&cols, filtered.len())
+                let prev_sort = app.drive_sort;
+                let table_resp = ui
+                    .table(&cols, filtered.len())
                     .h(table_h)
                     .row_height(t.row_height)
+                    .sort(&mut app.drive_sort)
                     .show(|row, idx| {
                         let (orig_i, f) = &filtered[idx];
                         let mut chk = app.drive_selected.contains(orig_i);
@@ -392,6 +472,10 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                             });
                         });
                     });
+
+                if table_resp.sort_changed() {
+                    app.drive_sort = Some(apply_header_sort_click(prev_sort, app.drive_sort));
+                }
 
                 if let Some(dir) = enter_dir {
                     let fid = dir.fid.clone();
@@ -598,5 +682,45 @@ mod tests {
         assert_eq!(rows3.len(), 1, "过滤应只命中 Movie.4K.mkv");
         assert_eq!(rows3[0].1.fname, "Movie.4K.mkv");
         return_rows(&mut app, rows3);
+    }
+
+    #[test]
+    fn sort_change_rebuilds_cache_and_uses_natural_order_and_preserves_orig_index() {
+        let mut app = YunxApp::base_empty();
+        app.drive_files = vec![
+            ShareFile { fid: "a".into(), fname: "第10集.mp4".into(), fsize: 100, modify_time: "2025-01-01 00:00:00".into(), ..Default::default() },
+            ShareFile { fid: "b".into(), fname: "第2集.mp4".into(), fsize: 500, modify_time: "".into(), ..Default::default() },
+            ShareFile { fid: "c".into(), fname: "第9集.mp4".into(), fsize: 300, modify_time: "2026-05-01 12:00:00".into(), ..Default::default() },
+            ShareFile { fid: "d".into(), fname: "合集".into(), isdir: true, ..Default::default() },
+        ];
+        // 默认按文件名升序：目录置顶，10 排在 9 后面，orig_i 保留原下标供复选框使用
+        let r1 = take_rows(&mut app);
+        assert_eq!(r1.iter().map(|(_, f)| f.fname.as_str()).collect::<Vec<_>>(), vec!["合集", "第2集.mp4", "第9集.mp4", "第10集.mp4"]);
+        assert_eq!(r1[1].0, 1);
+        return_rows(&mut app, r1);
+
+        // 切到大小降序
+        app.drive_sort = Some(apply_header_sort_click(app.drive_sort, Some(Sort::ascending(COL_SIZE))));
+        assert_eq!(app.drive_sort, Some(Sort::descending(COL_SIZE)));
+        let r2 = take_rows(&mut app);
+        assert_eq!(app.drive_view_cache.rebuilds, 2);
+        assert_eq!(r2.iter().map(|(_, f)| f.fname.as_str()).collect::<Vec<_>>(), vec!["合集", "第2集.mp4", "第9集.mp4", "第10集.mp4"]);
+        return_rows(&mut app, r2);
+
+        // 再点大小列：从 Desc 切到 Asc（跳过 None）
+        app.drive_sort = Some(apply_header_sort_click(app.drive_sort, None));
+        assert_eq!(app.drive_sort, Some(Sort::ascending(COL_SIZE)));
+        let r3 = take_rows(&mut app);
+        assert_eq!(app.drive_view_cache.rebuilds, 3);
+        assert_eq!(r3.iter().map(|(_, f)| f.fname.as_str()).collect::<Vec<_>>(), vec!["合集", "第10集.mp4", "第9集.mp4", "第2集.mp4"]);
+        return_rows(&mut app, r3);
+
+        // 切到修改时间降序：最新在前，空时间沉底
+        app.drive_sort = Some(apply_header_sort_click(app.drive_sort, Some(Sort::ascending(COL_MTIME))));
+        assert_eq!(app.drive_sort, Some(Sort::descending(COL_MTIME)));
+        let r4 = take_rows(&mut app);
+        assert_eq!(app.drive_view_cache.rebuilds, 4);
+        assert_eq!(r4.iter().map(|(_, f)| f.fname.as_str()).collect::<Vec<_>>(), vec!["合集", "第9集.mp4", "第10集.mp4", "第2集.mp4"]);
+        return_rows(&mut app, r4);
     }
 }
