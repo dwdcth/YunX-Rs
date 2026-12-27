@@ -16,41 +16,75 @@
     </div>
   </div>
 
-  <div class="breadcrumbs text-xs">
-    <ul>
-      <li>
-        <a href="#" hx-post="/api/share/nav" hx-vals='{"depth": 0}' hx-target="#resolve-result">根目录</a>
-      </li>
-      {% for c in crumbs %}
-      <li>
-        <a href="#" hx-post="/api/share/nav" hx-vals='{"depth": {{ loop.index }}}' hx-target="#resolve-result">{{ c.1 }}</a>
-      </li>
-      {% endfor %}
-    </ul>
+  <div class="flex flex-wrap items-center gap-2 text-xs">
+    <div class="breadcrumbs p-0">
+      <ul>
+        <li>
+          <a href="#" hx-post="/api/share/nav" hx-vals='{"depth": 0}' hx-target="#resolve-result">根目录</a>
+        </li>
+        {% for c in crumbs %}
+        <li>
+          <a href="#" hx-post="/api/share/nav" hx-vals='{"depth": {{ loop.index }}}' hx-target="#resolve-result">{{ c.1 }}</a>
+        </li>
+        {% endfor %}
+      </ul>
+    </div>
+    {% if crumbs | length > 0 %}
+    <button type="button" class="btn btn-outline btn-xs"
+            hx-post="/api/share/nav"
+            hx-vals='{"depth": {{ crumbs | length - 1 }}}'
+            hx-target="#resolve-result">⬆ 上级</button>
+    {% endif %}
   </div>
 
   <form hx-post="/api/share/download-batch" hx-swap="none" class="space-y-3">
     <input type="hidden" name="save_dir" value="{{ save_dir }}">
-    <div class="flex items-center justify-between">
-      <span class="text-xs opacity-60">保存目录：<span class="mono">{{ save_dir }}</span></span>
-      <button type="submit" class="btn btn-primary btn-xs">下载选中项</button>
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <input type="search" id="share-filter-input" data-quick-search
+               class="input input-bordered input-xs w-44"
+               placeholder="筛选当前列表… ( / )"
+               oninput="yunxShareFilter(this.value)">
+        <span id="share-count-text" class="text-xs opacity-60">共 {{ files | length }} 项</span>
+        <span class="text-xs opacity-50">保存至：<span class="mono">{{ save_dir }}</span></span>
+      </div>
+      <button type="submit" id="share-batch-btn" class="btn btn-primary btn-xs" disabled>下载选中项 (<span id="share-sel-count">0</span>)</button>
+    </div>
+
+    <div id="share-filter-empty" class="hidden text-center py-6 text-sm opacity-60">
+      <span>没有匹配筛选的文件</span>
+      <button type="button" class="btn btn-outline btn-xs" style="margin-left:0.5rem;"
+              onclick="yunxShareClearFilter()">清空筛选</button>
     </div>
 
     <div class="overflow-x-auto">
-      <table class="table table-sm">
+      <table class="table table-sm" id="share-table">
         <thead>
           <tr>
-            <th class="w-10">选</th>
-            <th>文件名</th>
-            <th class="text-right">大小</th>
-            <th class="text-right">修改时间</th>
+            <th class="w-10"><input type="checkbox" id="share-sel-all" class="checkbox checkbox-xs"
+                                    title="全选 / 取消全选" onchange="yunxShareSelectAll(this)"></th>
+            <th data-sort-th="name" aria-sort="ascending">
+              <button type="button" class="yunx-sort-btn active" data-sort-col="name"
+                      onclick="yunxShareSort('name')">文件名<span class="yunx-sort-arrow" aria-hidden="true">↑</span></button>
+            </th>
+            <th class="text-right" data-sort-th="size" aria-sort="none">
+              <button type="button" class="yunx-sort-btn yunx-sort-end" data-sort-col="size"
+                      onclick="yunxShareSort('size')">大小<span class="yunx-sort-arrow" aria-hidden="true"></span></button>
+            </th>
+            <th class="text-right" data-sort-th="mtime" aria-sort="none">
+              <button type="button" class="yunx-sort-btn yunx-sort-end" data-sort-col="mtime"
+                      onclick="yunxShareSort('mtime')">修改时间<span class="yunx-sort-arrow" aria-hidden="true"></span></button>
+            </th>
             <th class="text-right">操作</th>
           </tr>
         </thead>
-        <tbody>
+        <tbody id="share-tbody">
           {% for f in files %}
-          <tr>
-            <td><input type="checkbox" name="idx" value="{{ loop.index0 }}" class="checkbox checkbox-xs"></td>
+          <tr data-isdir="{% if f.isdir %}1{% else %}0{% endif %}"
+              data-name="{{ f.fname }}"
+              data-size="{{ f.fsize }}"
+              data-mtime="{{ f.modify_time_sort }}">
+            <td><input type="checkbox" name="idx" value="{{ loop.index0 }}" class="checkbox checkbox-xs share-sel" onchange="yunxShareSelectionChanged()"></td>
             <td class="max-w-md truncate">
               {% if f.isdir %}
               <a href="#" class="link link-primary"
@@ -134,15 +168,19 @@
 <form class="yunx-card space-y-3" hx-post="/api/magnet/submit" hx-swap="none">
   <input type="hidden" name="resolve_id" value="{{ magnet.resolveId }}">
   <input type="hidden" name="save_dir" value="{{ save_dir }}">
-  <div class="flex items-center justify-between">
+  <div class="flex flex-wrap items-center justify-between gap-2">
     <div class="font-semibold truncate">磁力文件选择：{{ magnet.name }}</div>
-    <button type="submit" class="btn btn-primary btn-xs">下载选中文件</button>
+    <div class="flex items-center gap-1.5 shrink-0">
+      <button type="button" class="btn btn-ghost btn-xs" onclick="yunxMagnetSelectAll(true)">全选</button>
+      <button type="button" class="btn btn-ghost btn-xs" onclick="yunxMagnetSelectAll(false)">清空</button>
+      <button type="submit" id="magnet-submit-btn" class="btn btn-primary btn-xs">下载选中文件 (<span id="magnet-sel-count">{{ magnet.files | length }}</span>)</button>
+    </div>
   </div>
-  <div class="space-y-1.5">
+  <div class="space-y-1.5" id="magnet-files-list">
     {% for f in magnet.files %}
     <label class="flex items-center justify-between p-2 rounded-lg cursor-pointer" style="background: oklch(var(--b2));">
       <span class="flex items-center gap-2 min-w-0">
-        <input type="checkbox" name="selected" value="{{ f.index }}" class="checkbox checkbox-xs" checked>
+        <input type="checkbox" name="selected" value="{{ f.index }}" class="checkbox checkbox-xs magnet-sel" onchange="yunxMagnetSelectionChanged()" checked>
         <span class="text-sm truncate">{{ f.path }}</span>
       </span>
       <span class="text-xs opacity-60 mono shrink-0">{{ f.size_text }}</span>
@@ -151,9 +189,10 @@
   </div>
 </form>
 {% elif kind == "video_redirect" %}
+{% set vurl = raw_url | default(value="") %}
 <div class="yunx-card flex items-center justify-between gap-3">
   <div class="text-sm">已识别为视频链接，点击前往视频解析页继续：</div>
-  <a href="/video" class="btn btn-primary btn-sm">前往视频解析</a>
+  <a href="{% if vurl %}/video?url={{ vurl | urlencode }}{% else %}/video{% endif %}" class="btn btn-primary btn-sm">前往视频解析</a>
 </div>
 {% elif kind == "message" %}
 <div class="alert alert-success text-sm py-2 px-4">{{ message }}</div>

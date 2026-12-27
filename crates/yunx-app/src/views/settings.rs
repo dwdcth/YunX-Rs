@@ -1,4 +1,4 @@
-use cpui::{Color, FileDialog, IconName, Sizing, Style, Tone, Ui};
+use cpui::{Color, FileDialog, IconName, Key, Shortcut, Sizing, Style, Tone, Ui};
 
 use crate::app::{SettingsTab, YunxApp};
 use crate::bus::ToastKind;
@@ -79,26 +79,8 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
         "外观主题、下载引擎、系统浏览器 (CDP)、账号备份、插件与安全存储",
         |ui| {
             if ui.button("刷新状态").outline().icon(IconName::Refresh).clicked() {
-                if app.aria2_path_draft.trim().is_empty() {
-                    app.aria2_path_autofilled = false;
-                }
-                if app.ffmpeg_path_draft.trim().is_empty() {
-                    app.ffmpeg_path_autofilled = false;
-                }
-                if app.ffplay_path_draft.trim().is_empty() {
-                    app.ffplay_path_autofilled = false;
-                }
-                if app.browser_path_draft.trim().is_empty() {
-                    app.browser_path_autofilled = false;
-                }
                 // 立即失效外部探测缓存（系统代理 / ffmpeg / 浏览器），刷新不再被 30s TTL 拖住
-                yunx_host::invalidate_host_status_cache();
-                app.baidu_cred_health = None;
-                app.load_settings();
-                app.load_host_status();
-                app.refresh_downloads();
-                app.load_plugins();
-                app.load_accounts();
+                app.refresh_settings_status();
             }
         },
     );
@@ -243,6 +225,28 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                         }
                     });
                 });
+
+                ui.container(card_style(&t)).children(|ui| {
+                    ui.text("快捷键一览").font_semibold();
+                    let shortcuts = [
+                        (format!("{} ~ {}", Shortcut::command('1'), Shortcut::command('6')), "切换页面（解析 / 网盘 / 视频 / 下载 / 收藏 / 设置）"),
+                        (format!("{}", Shortcut::command('n')), "打开「新建下载」弹窗"),
+                        (format!("{}", Shortcut::command('r')), "刷新当前页面数据"),
+                        (format!("{}", Shortcut::command(Key::Enter)), "多行输入框快捷提交（解析 / 下载 / 凭证）"),
+                        ("Backspace".to_string(), "网盘 / 分享列表返回上级目录（非输入状态）"),
+                        ("Esc".to_string(), "关闭弹窗，或快速隐藏到托盘"),
+                    ];
+                    ui.column().w_fill().gap(6).children(|ui| {
+                        for (keys, desc) in shortcuts {
+                            ui.key(desc, |ui| {
+                                ui.row().w_fill().justify_between().items_center().children(|ui| {
+                                    ui.text(desc).text_sm().muted();
+                                    ui.badge(&keys);
+                                });
+                            });
+                        }
+                    });
+                });
             }
 
             SettingsTab::Download => {
@@ -272,7 +276,8 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                                 FileDialog::open_folder().title("选择默认下载目录"),
                             );
                         }
-                        if ui.button("保存").primary().clicked() {
+                        let save_dl_dir = ui.button("保存").primary().clicked() || r.submitted();
+                        if save_dl_dir {
                             // 草稿非空才写回，避免误清空
                             let d = app.download_dir_draft.trim().to_string();
                             if !d.is_empty() {
@@ -375,14 +380,9 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                 ui.container(card_style(&t)).children(|ui| {
                     ui.row().w_fill().justify_between().items_center().children(|ui| {
                         ui.text("全局限速").font_semibold();
-                        ui.text(if app.settings.download_speed_limit > 0 {
-                            format!(
-                                "当前 {:.0} MB/s",
-                                app.settings.download_speed_limit as f64 / 1_048_576.0
-                            )
-                        } else {
-                            "未限速".to_string()
-                        })
+                        ui.text(crate::views::download::speed_limit_status_text(
+                            app.settings.download_speed_limit,
+                        ))
                         .text_sm()
                         .muted()
                         .mono();
@@ -393,7 +393,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                                 app.settings.download_speed_limit <= 0
                             } else {
                                 (app.settings.download_speed_limit as f64 / 1_048_576.0 - mb).abs()
-                                    < 0.5
+                                    < 0.01
                             };
                             let label = if mb <= 0.0 {
                                 "不限速".to_string()
@@ -401,13 +401,9 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                                 format!("{mb:.0} MB/s")
                             };
                             ui.key(label.clone(), |ui| {
-                                if ui
-                                    .button(label)
-                                    .outline()
-                                    .small()
-                                    .disabled(selected)
-                                    .clicked()
-                                {
+                                if selected {
+                                    ui.button(label).primary().small().disabled(true);
+                                } else if ui.button(label).outline().small().clicked() {
                                     app.apply_speed_limit_mb(mb);
                                 }
                             });
@@ -422,7 +418,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                         if r.focused() {
                             app.text_editing = true;
                         }
-                        if ui.button("应用").primary().small().clicked() {
+                        if ui.button("应用").primary().small().clicked() || r.submitted() {
                             let d = app.speed_limit_draft.trim().to_string();
                             if d.is_empty() {
                                 app.apply_speed_limit_mb(0.0);
@@ -521,7 +517,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                                 FileDialog::open_file().title("选择 aria2 可执行文件"),
                             );
                         }
-                        if ui.button("保存").primary().clicked() {
+                        if ui.button("保存").primary().clicked() || r.submitted() {
                             let p = app.aria2_path_draft.clone();
                             app.save_aria2_path(&p);
                         }
@@ -546,7 +542,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                                 FileDialog::open_file().title("选择 ffmpeg 可执行文件"),
                             );
                         }
-                        if ui.button("保存").primary().clicked() {
+                        if ui.button("保存").primary().clicked() || r.submitted() {
                             let p = app.ffmpeg_path_draft.clone();
                             app.apply_ffmpeg_path(&p);
                         }
@@ -571,7 +567,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                                 FileDialog::open_file().title("选择 ffplay 可执行文件"),
                             );
                         }
-                        if ui.button("保存").primary().clicked() {
+                        if ui.button("保存").primary().clicked() || r.submitted() {
                             let p = app.ffplay_path_draft.clone();
                             app.apply_ffplay_path(&p);
                         }
@@ -648,7 +644,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                                 FileDialog::open_file().title("选择 Chromium/Chrome/Edge 可执行文件"),
                             );
                         }
-                        if ui.button("保存").primary().clicked() {
+                        if ui.button("保存").primary().clicked() || r.submitted() {
                             let p = app.browser_path_draft.clone();
                             app.save_browser_path(&p);
                         }
@@ -692,6 +688,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                     }) {
                         app.settings.proxy_mode = pmode;
                     }
+                    let mut proxy_submitted = false;
                     if app.settings.proxy_mode == "manual" {
                         // #2：端口绑定持久草稿，可自由删空编辑（不再每帧从数字重建）
                         let port_invalid = !app.proxy_port_draft.trim().is_empty()
@@ -710,6 +707,9 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                             if rh.focused() {
                                 app.text_editing = true;
                             }
+                            if rh.submitted() {
+                                proxy_submitted = true;
+                            }
                             ui.container(Style::row().w(120)).children(|ui| {
                                 let rp = ui
                                     .text_input(&mut app.proxy_port_draft)
@@ -719,6 +719,9 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                                 if rp.focused() {
                                     app.text_editing = true;
                                 }
+                                if rp.submitted() {
+                                    proxy_submitted = true;
+                                }
                             });
                             if port_invalid {
                                 ui.badge("端口需为 1-65535").warning();
@@ -726,7 +729,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                         });
                     }
                     ui.row().w_fill().justify_end().children(|ui| {
-                        if ui.button("应用代理设置").primary().small().clicked() {
+                        if ui.button("应用代理设置").primary().small().clicked() || proxy_submitted {
                             if app.settings.proxy_mode == "manual" {
                                 let d = app.proxy_port_draft.trim().to_string();
                                 if d.is_empty() {
@@ -1046,11 +1049,13 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                         if r.focused() {
                             app.text_editing = true;
                         }
-                        if ui
+                        if (ui
                             .button("远程安装")
                             .primary()
                             .disabled(app.plugin_url_draft.trim().is_empty())
                             .clicked()
+                            || r.submitted())
+                            && !app.plugin_url_draft.trim().is_empty()
                         {
                             let u = app.plugin_url_draft.trim().to_string();
                             app.install_plugin_from_url(u);

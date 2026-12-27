@@ -117,6 +117,9 @@ pub struct CachedShare {
     pub detail: Option<ShareDetail>,
     pub files: Vec<ShareFile>,
     pub crumbs: Vec<(String, String)>,
+    pub raw_url: String,
+    pub pwd: String,
+    pub save_dir: String,
 }
 
 pub struct AppState {

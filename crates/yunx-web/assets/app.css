@@ -261,8 +261,15 @@ html, body {
     z-index: 50;
     box-shadow: 0 20px 40px rgba(0, 0, 0, 0.3);
   }
+  .yunx-mobile-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    background: rgba(0, 0, 0, 0.38);
+  }
   .yunx-content { padding: 1rem; }
 }
+.opacity-45 { opacity: 0.45; }
 .htmx-indicator { display: none; }
 .htmx-request .htmx-indicator, .htmx-request.htmx-indicator { display: inline-flex; }
 .modal-box { position: relative; }

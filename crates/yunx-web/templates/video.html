@@ -14,13 +14,19 @@
         hx-target="#video-result"
         hx-indicator="#video-spinner">
     <div class="flex flex-wrap gap-2 items-center">
-      <input type="text" name="url" class="input input-bordered flex-1 mono text-sm"
+      <input type="text" id="video-url-input" name="url" data-quick-search
+             value="{{ prefill_url | default(value='') }}"
+             class="input input-bordered flex-1 mono text-sm"
              placeholder="粘贴视频 / 图文链接（例如 https://www.bilibili.com/video/BV...?p=2）" required>
       <select name="mode" class="select select-bordered select-sm w-36">
         <option value="merge">音视频合并</option>
         <option value="video">仅视频</option>
         <option value="audio">仅音频</option>
       </select>
+      <button type="button" class="btn btn-outline btn-sm"
+              onclick="window.yunxPasteInto('#video-url-input', true)">粘贴并解析</button>
+      <button type="button" class="btn btn-ghost btn-sm"
+              onclick="document.getElementById('video-url-input').value=''; document.getElementById('video-url-input').focus();">清空</button>
       <button type="submit" class="btn btn-primary btn-sm">解析</button>
     </div>
     <div class="flex items-center justify-between text-xs opacity-70">

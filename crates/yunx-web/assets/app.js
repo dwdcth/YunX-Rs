@@ -96,4 +96,179 @@
       window.yunxToast(decodeURIComponent(hdr), 'info');
     }
   });
+
+  // Shared natural sort matching yunx_core::cloud::natural_cmp (overflow-free ASCII digit runs)
+  function isAsciiDigit(ch) {
+    var code = ch.charCodeAt(0);
+    return code >= 48 && code <= 57;
+  }
+  window.yunxNaturalCmp = function (a, b) {
+    a = String(a || '');
+    b = String(b || '');
+    var i = 0, j = 0;
+    var al = a.length, bl = b.length;
+    var zeroTie = 0;
+    while (i < al && j < bl) {
+      if (isAsciiDigit(a[i]) && isAsciiDigit(b[j])) {
+        var ai = i;
+        while (ai < al && isAsciiDigit(a[ai])) ai++;
+        var bj = j;
+        while (bj < bl && isAsciiDigit(b[bj])) bj++;
+        var as = i;
+        while (as < ai && a[as] === '0') as++;
+        var bs = j;
+        while (bs < bj && b[bs] === '0') bs++;
+        var aSigLen = ai - as;
+        var bSigLen = bj - bs;
+        if (aSigLen !== bSigLen) return aSigLen < bSigLen ? -1 : 1;
+        for (var k = 0; k < aSigLen; k++) {
+          var ca = a.charCodeAt(as + k);
+          var cb = b.charCodeAt(bs + k);
+          if (ca !== cb) return ca < cb ? -1 : 1;
+        }
+        if (zeroTie === 0 && (ai - i) !== (bj - j)) {
+          zeroTie = (ai - i) < (bj - j) ? -1 : 1;
+        }
+        i = ai;
+        j = bj;
+      } else {
+        var ap = a.codePointAt(i);
+        var bp = b.codePointAt(j);
+        var ac = String.fromCodePoint(ap);
+        var bc = String.fromCodePoint(bp);
+        var acl = ac.toLowerCase();
+        var bcl = bc.toLowerCase();
+        if (acl !== bcl) return acl < bcl ? -1 : 1;
+        i += ac.length;
+        j += bc.length;
+      }
+    }
+    if (i !== al || j !== bl) return (al - i) < (bl - j) ? -1 : 1;
+    if (zeroTie !== 0) return zeroTie;
+    return a === b ? 0 : (a < b ? -1 : 1);
+  };
+
+  function loadSortState(storageKey) {
+    try {
+      var raw = sessionStorage.getItem(storageKey);
+      if (raw) {
+        var s = JSON.parse(raw);
+        if (s && (s.col === 'name' || s.col === 'size' || s.col === 'mtime') && (s.dir === 'asc' || s.dir === 'desc')) {
+          return s;
+        }
+      }
+    } catch (_) {}
+    return { col: 'name', dir: 'asc' };
+  }
+  function saveSortState(storageKey, s) {
+    try { sessionStorage.setItem(storageKey, JSON.stringify(s)); } catch (_) {}
+  }
+
+  // Reusable client-side table sorter (folders pinned first, natural name order, empty mtime last)
+  window.yunxSortTable = function (opts) {
+    var tbody = document.getElementById(opts.tbodyId);
+    if (!tbody) return;
+    var st = loadSortState(opts.storageKey);
+    if (opts.toggleCol) {
+      if (st.col === opts.toggleCol) {
+        st.dir = st.dir === 'asc' ? 'desc' : 'asc';
+      } else {
+        st.col = opts.toggleCol;
+        st.dir = opts.toggleCol === 'name' ? 'asc' : 'desc';
+      }
+      saveSortState(opts.storageKey, st);
+    }
+    var rows = Array.prototype.slice.call(tbody.querySelectorAll('tr'));
+    var mul = st.dir === 'desc' ? -1 : 1;
+    rows.sort(function (ra, rb) {
+      var ad = ra.dataset.isdir === '1';
+      var bd = rb.dataset.isdir === '1';
+      if (ad !== bd) return ad ? -1 : 1;
+      var an = ra.dataset.name || '';
+      var bn = rb.dataset.name || '';
+      if (st.col === 'size') {
+        if (ad) return window.yunxNaturalCmp(an, bn);
+        var asz = parseInt(ra.dataset.size || '0', 10) || 0;
+        var bsz = parseInt(rb.dataset.size || '0', 10) || 0;
+        if (asz !== bsz) return (asz < bsz ? -1 : 1) * mul;
+        return window.yunxNaturalCmp(an, bn);
+      }
+      if (st.col === 'mtime') {
+        var am = ra.dataset.mtime || '';
+        var bm = rb.dataset.mtime || '';
+        if (!am && !bm) return window.yunxNaturalCmp(an, bn);
+        if (!am) return 1;
+        if (!bm) return -1;
+        if (am !== bm) return (am < bm ? -1 : 1) * mul;
+        return window.yunxNaturalCmp(an, bn);
+      }
+      return window.yunxNaturalCmp(an, bn) * mul;
+    });
+    var frag = document.createDocumentFragment();
+    for (var idx = 0; idx < rows.length; idx++) frag.appendChild(rows[idx]);
+    tbody.appendChild(frag);
+
+    var ths = document.querySelectorAll(opts.thScopeSelector + ' [data-sort-th]');
+    for (var t = 0; t < ths.length; t++) {
+      var col = ths[t].getAttribute('data-sort-th');
+      var active = col === st.col;
+      ths[t].setAttribute('aria-sort', active ? (st.dir === 'asc' ? 'ascending' : 'descending') : 'none');
+      var btn = ths[t].querySelector('.yunx-sort-btn');
+      if (btn) btn.classList.toggle('active', active);
+      var arrow = ths[t].querySelector('.yunx-sort-arrow');
+      if (arrow) arrow.textContent = active ? (st.dir === 'asc' ? '↑' : '↓') : '';
+    }
+  };
+
+  // Paste from clipboard into target input/textarea, gracefully degrading on plain LAN HTTP
+  window.yunxPasteInto = function (selector, autoSubmit) {
+    var el = document.querySelector(selector);
+    if (!el) return;
+    if (!navigator.clipboard || !window.isSecureContext || typeof navigator.clipboard.readText !== 'function') {
+      window.yunxToast('当前 HTTP 环境浏览器禁止脚本读取剪贴板，请直接 Ctrl+V 粘贴', 'warning');
+      el.focus();
+      return;
+    }
+    navigator.clipboard.readText().then(function (text) {
+      var val = (text || '').trim();
+      if (!val) {
+        window.yunxToast('剪贴板为空', 'warning');
+        return;
+      }
+      el.value = val;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.focus();
+      if (autoSubmit && el.form) {
+        if (typeof el.form.requestSubmit === 'function') el.form.requestSubmit();
+        else el.form.submit();
+      }
+    }).catch(function () {
+      window.yunxToast('读取剪贴板被浏览器拦截，请直接 Ctrl+V 粘贴', 'warning');
+      el.focus();
+    });
+  };
+
+  // Global keyboard shortcuts: Ctrl/Cmd+Enter submits textarea form; '/' focuses quick search
+  document.addEventListener('keydown', function (e) {
+    var t = e.target;
+    var tag = t && t.tagName ? t.tagName.toUpperCase() : '';
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && tag === 'TEXTAREA' && t.form) {
+      e.preventDefault();
+      if (typeof t.form.requestSubmit === 'function') t.form.requestSubmit();
+      else t.form.submit();
+      return;
+    }
+    if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (t && t.isContentEditable)) return;
+      if (document.querySelector('dialog[open]')) return;
+      var candidates = document.querySelectorAll('[data-quick-search]');
+      for (var i = candidates.length - 1; i >= 0; i--) {
+        if (candidates[i].offsetParent !== null) {
+          e.preventDefault();
+          candidates[i].focus();
+          break;
+        }
+      }
+    }
+  });
 })();

@@ -43,6 +43,28 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                     }
                 });
                 if ui
+                    .button("粘贴并解析")
+                    .outline()
+                    .icon(IconName::Link)
+                    .disabled(app.video_busy)
+                    .clicked()
+                {
+                    if let Some(text) = ui.clipboard_text()
+                        && !text.trim().is_empty()
+                    {
+                        app.video_input = text.trim().to_string();
+                        app.submit_video_parse("");
+                    } else {
+                        app.push_toast("剪贴板为空", ToastKind::Warning);
+                    }
+                }
+                if (!app.video_input.is_empty() || app.video_result.is_some())
+                    && ui.button("清空").ghost().clicked()
+                {
+                    app.video_input.clear();
+                    app.video_result = None;
+                }
+                if ui
                     .button(if app.video_busy { "解析中…" } else { "解析" })
                     .primary()
                     .icon(IconName::Search)
@@ -56,17 +78,26 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
             ui.flow().gap(6).children(|ui| {
                 for (code, name, needs_login, _) in VIDEO_PLATFORMS {
                     let logged = app.video_accounts.iter().any(|a| a.platform.eq_ignore_ascii_case(code));
-                    ui.container(Style::row().px(10).py(4).gap(6).items_center().bg(t.muted).rounded(999))
-                        .children(|ui| {
-                            let dot = if !needs_login || logged {
-                                success
-                            } else {
-                                t.muted_foreground.alpha(0.45)
-                            };
-                            ui.container(Style::row().w(6).h(6).rounded(999).bg(dot))
-                                .children(|_| {});
-                            ui.text(*name).text_size(12);
-                        });
+                    let dot = if !needs_login || logged {
+                        success
+                    } else {
+                        t.muted_foreground.alpha(0.45)
+                    };
+                    ui.key(*code, |ui| {
+                        ui.container(Style::row().px(10).py(3).gap(6).items_center().bg(t.muted).rounded(999))
+                            .children(|ui| {
+                                ui.container(Style::row().w(6).h(6).rounded(999).bg(dot))
+                                    .children(|_| {});
+                                if *needs_login {
+                                    if ui.button(*name).ghost().small().clicked() {
+                                        app.open_login_modal(code, true, false);
+                                        ui.open_dialog("login_modal");
+                                    }
+                                } else {
+                                    ui.text(*name).text_size(12);
+                                }
+                            });
+                    });
                 }
             });
         });
@@ -197,6 +228,13 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                         });
                     }
                 }
+            });
+        } else if app.video_busy {
+            ui.container(card_style(&t)).children(|ui| {
+                ui.row().w_fill().py(40).justify_center().gap(8).items_center().children(|ui| {
+                    ui.spinner();
+                    ui.text("正在解析视频信息…").muted();
+                });
             });
         } else {
             ui.container(card_style(&t)).children(|ui| {

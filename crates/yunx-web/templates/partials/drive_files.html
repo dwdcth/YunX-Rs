@@ -80,11 +80,22 @@
     <div class="text-center py-10 opacity-60 text-sm">当前目录为空（若未登录，请前往「账号与远程登录」授权）</div>
   {% else %}
     <div class="flex flex-wrap items-center justify-between gap-2">
-      <span class="text-xs opacity-60">勾选文件后可批量下载到默认保存目录（表头复选框全选）</span>
+      <div class="flex flex-wrap items-center gap-2">
+        <input type="search" id="drive-filter-input" data-quick-search
+               class="input input-bordered input-xs w-44"
+               placeholder="筛选当前目录… ( / )"
+               oninput="yunxDriveFilter(this.value)">
+        <span id="drive-count-text" class="text-xs opacity-60">共 {{ files | length }} 项</span>
+      </div>
       <button type="button" id="drive-batch-btn" class="btn btn-primary btn-xs" disabled
               hx-post="/api/drive/download-batch"
               hx-vals="js:yunxDriveBatchVals()"
               hx-swap="none">批量下载已选(<span id="drive-batch-count">0</span>)</button>
+    </div>
+    <div id="drive-filter-empty" class="hidden text-center py-6 text-sm opacity-60">
+      <span>没有匹配筛选的文件</span>
+      <button type="button" class="btn btn-outline btn-xs ml-auto" style="margin-left:0.5rem;"
+              onclick="yunxDriveClearFilter()">清空筛选</button>
     </div>
     <div class="overflow-x-auto">
       <table class="table table-sm" id="drive-table">

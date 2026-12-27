@@ -13,6 +13,7 @@
 <body x-data="{ menuOpen: false, dark: (localStorage.getItem('yunx_theme') || 'light') === 'dark' }">
   <div class="yunx-shell">
     <!-- Left Sidebar -->
+    <div class="yunx-mobile-backdrop" x-show="menuOpen" x-cloak @click="menuOpen = false"></div>
     <aside class="yunx-sidebar" :class="{ 'mobile-open': menuOpen }">
       <div class="yunx-brand">
         <div class="yunx-logo">云</div>

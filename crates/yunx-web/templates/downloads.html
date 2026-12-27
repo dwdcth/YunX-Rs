@@ -18,7 +18,7 @@
 <!-- 任务名搜索（GET /downloads?q=，服务端过滤；不放进轮询面板内，避免被自动刷新打断输入） -->
 <form method="get" action="/downloads" class="flex flex-wrap items-center gap-2 mb-3">
   <input type="hidden" name="filter" value="{{ filter }}">
-  <input type="search" name="q" value="{{ q }}" class="input input-bordered input-sm w-64"
+  <input type="search" name="q" value="{{ q }}" data-quick-search class="input input-bordered input-sm w-64"
          placeholder="搜索任务名（大小写不敏感）…">
   <button type="submit" class="btn btn-outline btn-sm">搜索</button>
   {% if q %}<a href="/downloads?filter={{ filter | urlencode }}" class="btn btn-ghost btn-sm">清除搜索</a>{% endif %}

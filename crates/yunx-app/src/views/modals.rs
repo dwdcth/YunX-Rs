@@ -1,4 +1,4 @@
-use cpui::{FileDialog, IconName, Sizing, Style, Ui};
+use cpui::{FileDialog, IconName, Key, Shortcut, Sizing, Style, Ui};
 use yunx_downloadd::IfExists;
 
 use crate::app::{LoginTab, YunxApp};
@@ -190,6 +190,8 @@ fn render_login_modal(app: &mut YunxApp, ui: &mut Ui<'_>) {
                 if r.focused() {
                     app.text_editing = true;
                 }
+                let mut submit_cookie = !app.login_cookie_input.trim().is_empty()
+                    && ui.shortcut_pressed(Shortcut::command(Key::Enter));
                 ui.row().w_fill().justify_end().gap(8).children(|ui| {
                     if ui.button("取消").outline().clicked() {
                         ui.close_dialog("login_modal");
@@ -200,10 +202,13 @@ fn render_login_modal(app: &mut YunxApp, ui: &mut Ui<'_>) {
                         .disabled(app.login_cookie_input.trim().is_empty())
                         .clicked()
                     {
-                        app.submit_cookie_login();
-                        ui.close_dialog("login_modal");
+                        submit_cookie = true;
                     }
                 });
+                if submit_cookie {
+                    app.submit_cookie_login();
+                    ui.close_dialog("login_modal");
+                }
             }
 
             LoginTab::Password => {
@@ -224,6 +229,9 @@ fn render_login_modal(app: &mut YunxApp, ui: &mut Ui<'_>) {
                 if r2.focused() {
                     app.text_editing = true;
                 }
+                let can_submit = !app.login_account_input.trim().is_empty()
+                    && !app.login_password_input.is_empty();
+                let mut submit_pwd = can_submit && (r1.submitted() || r2.submitted());
                 ui.row().w_fill().justify_end().gap(8).children(|ui| {
                     if ui.button("取消").outline().clicked() {
                         ui.close_dialog("login_modal");
@@ -231,16 +239,16 @@ fn render_login_modal(app: &mut YunxApp, ui: &mut Ui<'_>) {
                     if ui
                         .button("登录")
                         .primary()
-                        .disabled(
-                            app.login_account_input.trim().is_empty()
-                                || app.login_password_input.is_empty(),
-                        )
+                        .disabled(!can_submit)
                         .clicked()
                     {
-                        app.submit_password_login();
-                        ui.close_dialog("login_modal");
+                        submit_pwd = true;
                     }
                 });
+                if submit_pwd {
+                    app.submit_password_login();
+                    ui.close_dialog("login_modal");
+                }
             }
         }
     });
@@ -341,17 +349,29 @@ fn render_dir_picker_modal(app: &mut YunxApp, ui: &mut Ui<'_>) {
     ui.dialog("dir_picker_modal").children(|ui| {
         dialog_header(ui, title, "dir_picker_modal");
         let mut jump: Option<usize> = None;
-        ui.breadcrumb().children(|b| {
-            if b.item("根目录").icon(IconName::Home).clicked() {
-                jump = Some(0);
+        ui.row().gap(6).items_center().children(|ui| {
+            if !app.dir_picker_crumbs.is_empty()
+                && ui
+                    .button("上级")
+                    .outline()
+                    .small()
+                    .icon(IconName::ArrowUp)
+                    .clicked()
+            {
+                jump = Some(app.dir_picker_crumbs.len() - 1);
             }
-            for (i, (_, name)) in app.dir_picker_crumbs.iter().enumerate() {
-                if i + 1 == app.dir_picker_crumbs.len() {
-                    b.current(name);
-                } else if b.item(name).clicked() {
-                    jump = Some(i + 1);
+            ui.breadcrumb().children(|b| {
+                if b.item("根目录").icon(IconName::Home).clicked() {
+                    jump = Some(0);
                 }
-            }
+                for (i, (_, name)) in app.dir_picker_crumbs.iter().enumerate() {
+                    if i + 1 == app.dir_picker_crumbs.len() {
+                        b.current(name);
+                    } else if b.item(name).clicked() {
+                        jump = Some(i + 1);
+                    }
+                }
+            });
         });
         if let Some(d) = jump {
             app.navigate_dir_picker(d);
@@ -516,6 +536,19 @@ fn render_add_download_modal(app: &mut YunxApp, ui: &mut Ui<'_>) {
             app.text_editing = true;
         }
         ui.row().w_fill().gap(8).items_center().children(|ui| {
+            if ui.button("粘贴").outline().icon(IconName::Link).clicked() {
+                if let Some(text) = ui.clipboard_text()
+                    && !text.trim().is_empty()
+                {
+                    let trimmed = text.trim();
+                    if !app.normal_dl_input.is_empty() && !app.normal_dl_input.ends_with('\n') {
+                        app.normal_dl_input.push('\n');
+                    }
+                    app.normal_dl_input.push_str(trimmed);
+                } else {
+                    app.push_toast("剪贴板为空", ToastKind::Warning);
+                }
+            }
             if ui.button("选文件").outline().icon(IconName::Folder).clicked() {
                 ui.show_file_dialog(
                     "dl_add_file",
@@ -532,6 +565,7 @@ fn render_add_download_modal(app: &mut YunxApp, ui: &mut Ui<'_>) {
             "保存目录（留空使用默认 {}）",
             app.default_save_dir()
         );
+        let mut dir_submitted = false;
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             let r = ui
                 .text_input(&mut app.normal_dl_dir)
@@ -541,6 +575,7 @@ fn render_add_download_modal(app: &mut YunxApp, ui: &mut Ui<'_>) {
             if r.focused() {
                 app.text_editing = true;
             }
+            dir_submitted = r.submitted();
             if ui.button("浏览").outline().icon(IconName::Folder).clicked() {
                 ui.show_file_dialog(
                     "dl_add_dir",
@@ -555,6 +590,9 @@ fn render_add_download_modal(app: &mut YunxApp, ui: &mut Ui<'_>) {
         {
             app.set_ignore_ssl_cert(ssl);
         }
+        let can_submit = !app.normal_dl_input.trim().is_empty();
+        let mut submit_dl = can_submit
+            && (dir_submitted || ui.shortcut_pressed(Shortcut::command(Key::Enter)));
         ui.row().w_fill().justify_end().gap(8).children(|ui| {
             if ui.button("取消").outline().clicked() {
                 ui.close_dialog("add_normal_dl_modal");
@@ -562,23 +600,26 @@ fn render_add_download_modal(app: &mut YunxApp, ui: &mut Ui<'_>) {
             if ui
                 .button("提交下载")
                 .primary()
-                .disabled(app.normal_dl_input.trim().is_empty())
+                .disabled(!can_submit)
                 .clicked()
             {
-                let lines: Vec<String> = app
-                    .normal_dl_input
-                    .lines()
-                    .map(|l| l.trim().to_string())
-                    .filter(|l| !l.is_empty())
-                    .collect();
-                let dir = app.normal_dl_dir.trim().to_string();
-                let n = app.submit_normal_batch(lines, dir);
-                if n > 0 {
-                    app.push_toast(format!("已加入 {n} 个下载任务"), ToastKind::Success);
-                }
-                ui.close_dialog("add_normal_dl_modal");
+                submit_dl = true;
             }
         });
+        if submit_dl {
+            let lines: Vec<String> = app
+                .normal_dl_input
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            let dir = app.normal_dl_dir.trim().to_string();
+            let n = app.submit_normal_batch(lines, dir);
+            if n > 0 {
+                app.push_toast(format!("已加入 {n} 个下载任务"), ToastKind::Success);
+            }
+            ui.close_dialog("add_normal_dl_modal");
+        }
     });
 }
 

@@ -264,6 +264,10 @@ pub struct YunxApp {
     pub share_files: Vec<ShareFile>,
     pub share_crumbs: Vec<(String, String)>,
     pub share_selected: HashSet<usize>,
+    pub share_filter: String,
+    pub share_sort: Option<cpui::Sort>,
+    pub share_files_version: u64,
+    pub(crate) share_view_cache: views::resolve::ShareViewCache,
     pub github_result: Option<GithubResolveResult>,
     pub plugin_result: Option<(String, PluginParseResult)>,
     pub direct_link_result: Option<DirectLinkResult>,
@@ -466,6 +470,10 @@ impl YunxApp {
             share_files: Vec::new(),
             share_crumbs: Vec::new(),
             share_selected: HashSet::new(),
+            share_filter: String::new(),
+            share_sort: Some(cpui::Sort::ascending(views::drive::COL_NAME)),
+            share_files_version: 0,
+            share_view_cache: views::resolve::ShareViewCache::default(),
             github_result: None,
             plugin_result: None,
             direct_link_result: None,
@@ -934,6 +942,8 @@ impl YunxApp {
                 match res {
                     Ok(detail) if detail.ok => {
                         self.share_files = detail.files.clone();
+                        self.share_files_version += 1;
+                        self.share_filter.clear();
                         self.share_crumbs.clear();
                         self.share_selected.clear();
                         self.github_result = None;
@@ -957,6 +967,8 @@ impl YunxApp {
             } => match files {
                 Ok(list) => {
                     self.share_files = list;
+                    self.share_files_version += 1;
+                    self.share_filter.clear();
                     self.share_selected.clear();
                     if !name.is_empty() {
                         self.share_crumbs.push((dir_fid, name));
@@ -1056,6 +1068,7 @@ impl YunxApp {
                         self.drive_files_version += 1;
                         self.drive_dir_fid = r.dir_fid;
                         if let Some(c) = push_crumb {
+                            self.drive_filter.clear();
                             self.drive_crumbs.push(c);
                         }
                     }
@@ -2114,6 +2127,7 @@ impl YunxApp {
     pub fn navigate_drive_crumb(&mut self, depth: usize) {
         let plat = self.drive_platform.clone();
         self.drive_selected.clear();
+        self.drive_filter.clear();
         if depth == 0 {
             self.drive_crumbs.clear();
             self.load_cloud_list(&plat, "0", None);
@@ -2187,6 +2201,96 @@ impl YunxApp {
                     kind: ToastKind::Error,
                 }),
             });
+        }
+    }
+
+    pub fn cloud_download_selected(&mut self, platform: &str) {
+        let (files, skipped_dirs) = partition_downloadable_files(&self.drive_files, &self.drive_selected);
+        self.drive_selected.clear();
+        if files.is_empty() {
+            if skipped_dirs > 0 {
+                self.push_toast("选中的均是文件夹，请进入文件夹后选择文件下载", ToastKind::Warning);
+            }
+            return;
+        }
+        let dir = self.default_save_dir();
+        if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
+            let p = platform.to_string();
+            b.spawn(move |b| {
+                let mut ok_cnt = 0usize;
+                let mut err_cnt = 0usize;
+                let mut first_err = String::new();
+                for f in files {
+                    match c.cloud_download(&p, &f, &dir) {
+                        Ok(v) if json_ok(&v) => ok_cnt += 1,
+                        Ok(v) => {
+                            err_cnt += 1;
+                            if first_err.is_empty() {
+                                first_err = json_error(&v);
+                            }
+                        }
+                        Err(e) => {
+                            err_cnt += 1;
+                            if first_err.is_empty() {
+                                first_err = e.to_string();
+                            }
+                        }
+                    }
+                }
+                let mut msg = format!("已加入下载 {ok_cnt} 个文件");
+                if skipped_dirs > 0 {
+                    msg.push_str(&format!("（跳过 {skipped_dirs} 个文件夹）"));
+                }
+                let kind = if err_cnt > 0 {
+                    msg.push_str(&format!("，失败 {err_cnt} 个：{first_err}"));
+                    if ok_cnt > 0 {
+                        ToastKind::Warning
+                    } else {
+                        ToastKind::Error
+                    }
+                } else {
+                    ToastKind::Success
+                };
+                b.send(AppMsg::Toast { text: msg, kind });
+            });
+        }
+    }
+
+    pub fn refresh_settings_status(&mut self) {
+        if self.aria2_path_draft.trim().is_empty() {
+            self.aria2_path_autofilled = false;
+        }
+        if self.ffmpeg_path_draft.trim().is_empty() {
+            self.ffmpeg_path_autofilled = false;
+        }
+        if self.ffplay_path_draft.trim().is_empty() {
+            self.ffplay_path_autofilled = false;
+        }
+        if self.browser_path_draft.trim().is_empty() {
+            self.browser_path_autofilled = false;
+        }
+        yunx_host::invalidate_host_status_cache();
+        self.baidu_cred_health = None;
+        self.load_settings();
+        self.load_host_status();
+        self.refresh_downloads();
+        self.load_plugins();
+        self.load_accounts();
+    }
+
+    pub fn refresh_current_tab(&mut self) {
+        match self.active_tab {
+            Tab::Drive => {
+                let plat = self.drive_platform.clone();
+                let fid = self.drive_dir_fid.clone();
+                self.load_cloud_list(&plat, &fid, None);
+                self.load_quotas();
+            }
+            Tab::Download => self.refresh_downloads(),
+            Tab::Bookmarks => self.load_bookmarks(),
+            Tab::Resolve => self.load_history(),
+            Tab::Video => self.load_video_accounts(),
+            Tab::Settings => self.refresh_settings_status(),
         }
     }
 
@@ -3372,11 +3476,31 @@ impl App for YunxApp {
         self.text_editing = false;
 
         // #13：全局快捷键（聚焦文本输入时 CPUI 自动将粘贴判为 claimed，不会触发）
-        if ui.shortcut_pressed(Shortcut::command('n'))
-            && !DIALOG_KEYS.iter().any(|k| ui.is_dialog_open(k))
-        {
-            self.prepare_add_download();
-            ui.open_dialog("add_normal_dl_modal");
+        let any_dialog_open = DIALOG_KEYS.iter().any(|k| ui.is_dialog_open(k));
+        if !any_dialog_open {
+            if ui.shortcut_pressed(Shortcut::command('n')) {
+                self.prepare_add_download();
+                ui.open_dialog("add_normal_dl_modal");
+            }
+            for (ch, tab) in [
+                ('1', Tab::Resolve),
+                ('2', Tab::Drive),
+                ('3', Tab::Video),
+                ('4', Tab::Download),
+                ('5', Tab::Bookmarks),
+                ('6', Tab::Settings),
+            ] {
+                if ui.shortcut_pressed(Shortcut::command(ch)) {
+                    self.active_tab = tab;
+                    if tab == Tab::Download {
+                        self.refresh_downloads();
+                    }
+                    break;
+                }
+            }
+            if ui.shortcut_pressed(Shortcut::command('r')) {
+                self.refresh_current_tab();
+            }
         }
         if ui.shortcut_pressed(Shortcut::command('v'))
             && let Some(text) = ui.clipboard_text()
@@ -3470,16 +3594,33 @@ impl App for YunxApp {
         // - 弹窗/菜单/气泡打开时 CPUI 已把 Esc 记为 claimed（key_pressed 返回 false）；
         // - 本帧刚被 Esc 关闭的弹窗通过 dialog_dismissed 兜底，避免「关弹窗顺带藏窗口」；
         // - 文本输入聚焦时由输入框先行消费（各视图上报 text_editing）。
+        let dialog_active_or_dismissed = DIALOG_KEYS
+            .iter()
+            .any(|k| ui.is_dialog_open(k) || ui.dialog_dismissed(k));
         if ui.key_pressed(Key::Escape)
             && self.esc_hide_to_tray
             && self.tray.is_some()
             && self.core.is_some()
             && !self.text_editing
-            && !DIALOG_KEYS
-                .iter()
-                .any(|k| ui.is_dialog_open(k) || ui.dialog_dismissed(k))
+            && !dialog_active_or_dismissed
         {
             self.esc_hide_request = true;
+        }
+        if ui.key_pressed(Key::Backspace)
+            && !self.text_editing
+            && !dialog_active_or_dismissed
+        {
+            match self.active_tab {
+                Tab::Drive if !self.drive_crumbs.is_empty() => {
+                    let depth = self.drive_crumbs.len() - 1;
+                    self.navigate_drive_crumb(depth);
+                }
+                Tab::Resolve if self.share_detail.is_some() && !self.share_crumbs.is_empty() => {
+                    let depth = self.share_crumbs.len() - 1;
+                    self.navigate_share_crumb(depth);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -3649,6 +3790,27 @@ impl App for YunxApp {
         }
         true
     }
+}
+
+/// 从勾选集合拆出可下载文件与跳过的文件夹数量（忽略越界下标，保持选择顺序无关性）
+pub(crate) fn partition_downloadable_files(
+    files: &[ShareFile],
+    selected: &HashSet<usize>,
+) -> (Vec<ShareFile>, usize) {
+    let mut indices: Vec<usize> = selected.iter().copied().collect();
+    indices.sort_unstable();
+    let mut downloadable = Vec::new();
+    let mut skipped_dirs = 0usize;
+    for i in indices {
+        if let Some(f) = files.get(i) {
+            if f.isdir {
+                skipped_dirs += 1;
+            } else {
+                downloadable.push(f.clone());
+            }
+        }
+    }
+    (downloadable, skipped_dirs)
 }
 
 #[cfg(test)]
@@ -4096,5 +4258,25 @@ mod tests {
             "ffplayDetected": "/opt/homebrew/bin/ffplay",
         })));
         assert_eq!(app.ffplay_path_draft, "/custom/ffplay");
+    }
+
+    #[test]
+    fn partition_downloadable_files_splits_dirs_and_ignores_oob() {
+        let files = vec![
+            ShareFile { fid: "d1".into(), fname: "folder".into(), isdir: true, ..Default::default() },
+            ShareFile { fid: "f1".into(), fname: "a.mkv".into(), isdir: false, ..Default::default() },
+            ShareFile { fid: "f2".into(), fname: "b.mkv".into(), isdir: false, ..Default::default() },
+        ];
+        let mut selected = HashSet::new();
+        selected.insert(0);
+        selected.insert(2);
+        selected.insert(1);
+        selected.insert(99);
+        let (dl, skipped) = partition_downloadable_files(&files, &selected);
+        assert_eq!(skipped, 1);
+        assert_eq!(
+            dl.iter().map(|f| f.fid.as_str()).collect::<Vec<_>>(),
+            vec!["f1", "f2"]
+        );
     }
 }

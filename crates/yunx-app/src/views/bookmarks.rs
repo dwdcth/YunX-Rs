@@ -4,6 +4,7 @@ use cpui::{IconName, Sizing, Style, Ui};
 use yunx_core::BookmarkItem;
 
 use crate::app::{Tab, YunxApp};
+use crate::bus::ToastKind;
 use crate::theme::{
     card_style, dialog_header, empty_state, fmt_ts, page_header, platform_display,
 };
@@ -140,7 +141,20 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
         });
 
         ui.container(card_style(&t)).children(|ui| {
-            if filtered.is_empty() {
+            if filtered.is_empty() && !app.bookmarks.is_empty() {
+                ui.column().w_fill().gap(10).items_center().children(|ui| {
+                    empty_state(
+                        ui,
+                        IconName::Search,
+                        "没有匹配的收藏条目",
+                        "尝试更换分类或搜索词，或点击下方按钮清空筛选",
+                    );
+                    if ui.button("清空筛选").outline().small().clicked() {
+                        app.bm_search.clear();
+                        app.bm_filter_cat.clear();
+                    }
+                });
+            } else if filtered.is_empty() {
                 empty_state(
                     ui,
                     IconName::Bookmark,
@@ -190,6 +204,10 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                                     ui.text(fmt_ts(bm.create_time)).text_size(11).muted();
                                 });
                                 ui.row().gap(6).children(|ui| {
+                                    if ui.button("复制").ghost().small().icon(IconName::Copy).clicked() {
+                                        ui.copy_text(&bm.link);
+                                        app.push_toast("链接已复制", ToastKind::Success);
+                                    }
                                     if ui.button("去解析").primary().small().icon(IconName::ExternalLink).clicked() {
                                         app.resolve_input = bm.link.clone();
                                         app.resolve_pwd = bm.pwd.clone();
@@ -212,32 +230,38 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
 
     ui.dialog("add_bookmark_modal").children(|ui| {
         dialog_header(ui, "添加收藏", "add_bookmark_modal");
-        let r = ui.text_input(&mut app.bm_new_link)
+        let r1 = ui.text_input(&mut app.bm_new_link)
             .placeholder("分享链接（必填）")
             .w_fill().response();
-        if r.focused() {
+        if r1.focused() {
             app.text_editing = true;
         }
-        let r = ui.text_input(&mut app.bm_new_title)
+        let r2 = ui.text_input(&mut app.bm_new_title)
             .placeholder("标题（可选）")
             .w_fill().response();
-        if r.focused() {
+        if r2.focused() {
             app.text_editing = true;
         }
+        let mut r3_sub = false;
+        let mut r4_sub = false;
         ui.row().w_fill().gap(8).children(|ui| {
-            let r = ui.text_input(&mut app.bm_new_pwd)
+            let r3 = ui.text_input(&mut app.bm_new_pwd)
                 .placeholder("提取码（可选）")
                 .w_fill().response();
-            if r.focused() {
+            if r3.focused() {
                 app.text_editing = true;
             }
-            let r = ui.text_input(&mut app.bm_new_cat)
+            r3_sub = r3.submitted();
+            let r4 = ui.text_input(&mut app.bm_new_cat)
                 .placeholder("分类（如 电影 / 资料）")
                 .w_fill().response();
-            if r.focused() {
+            if r4.focused() {
                 app.text_editing = true;
             }
+            r4_sub = r4.submitted();
         });
+        let mut submit_bm = (r1.submitted() || r2.submitted() || r3_sub || r4_sub)
+            && !app.bm_new_link.trim().is_empty();
         ui.row().w_fill().justify_end().gap(8).children(|ui| {
             if ui.button("取消").outline().clicked() {
                 ui.close_dialog("add_bookmark_modal");
@@ -248,10 +272,13 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                 .disabled(app.bm_new_link.trim().is_empty())
                 .clicked()
             {
-                app.add_bookmark_from_modal();
-                ui.close_dialog("add_bookmark_modal");
+                submit_bm = true;
             }
         });
+        if submit_bm {
+            app.add_bookmark_from_modal();
+            ui.close_dialog("add_bookmark_modal");
+        }
     });
 }
 

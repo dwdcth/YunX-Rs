@@ -1,5 +1,6 @@
-use cpui::{Align, IconName, Sizing, Style, TableColumn, Tone, Ui};
+use cpui::{Align, IconName, Key, Shortcut, Sizing, Sort, SortDirection, Style, TableColumn, Tone, Ui};
 use yunx_core::ShareFile;
+use yunx_core::cloud::{FileSortDir, FileSortField, compare_file_entry, normalize_modify_time};
 use yunx_downloadd::IfExists;
 
 use crate::app::{PendingNormalSubmit, YunxApp};
@@ -7,6 +8,70 @@ use crate::bus::{AppMsg, ToastKind};
 use crate::theme::{
     card_style, dialog_header, empty_state, fmt_bytes, fmt_ts, page_header, platform_display,
 };
+use crate::views::drive::{COL_MTIME, COL_SIZE, apply_header_sort_click};
+
+fn share_sort_spec(sort: Option<Sort>) -> (FileSortField, FileSortDir) {
+    let Some(s) = sort else {
+        return (FileSortField::Name, FileSortDir::Asc);
+    };
+    let field = match s.column {
+        COL_SIZE => FileSortField::Size,
+        COL_MTIME => FileSortField::ModifyTime,
+        _ => FileSortField::Name,
+    };
+    let dir = match s.direction {
+        SortDirection::Ascending => FileSortDir::Asc,
+        SortDirection::Descending => FileSortDir::Desc,
+    };
+    (field, dir)
+}
+
+/// 分享解析结果过滤与排序缓存——键=(数据版本, 筛选词, 排序状态)，
+/// 与 DriveViewCache 对称，保留原下标 orig_i 供 share_selected 精确勾选。
+#[derive(Default)]
+pub(crate) struct ShareViewCache {
+    built: bool,
+    leased: bool,
+    key: (u64, String, Option<Sort>),
+    pub(crate) rows: Vec<(usize, ShareFile, String)>,
+    pub(crate) rebuilds: u32,
+}
+
+pub(crate) fn take_share_rows(app: &mut YunxApp) -> Vec<(usize, ShareFile, String)> {
+    let filter = app.share_filter.trim().to_ascii_lowercase();
+    let sort = app.share_sort;
+    let key = (app.share_files_version, filter.clone(), sort);
+    let cache = &app.share_view_cache;
+    if !cache.built || cache.leased || cache.key != key {
+        let (field, dir) = share_sort_spec(sort);
+        let mut keyed: Vec<(usize, ShareFile, String)> = app
+            .share_files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| filter.is_empty() || f.fname.to_ascii_lowercase().contains(&filter))
+            .map(|(i, f)| (i, f.clone(), normalize_modify_time(&f.modify_time)))
+            .collect();
+        keyed.sort_by(|a, b| {
+            compare_file_entry(
+                a.1.isdir, &a.1.fname, a.1.fsize, &a.2,
+                b.1.isdir, &b.1.fname, b.1.fsize, &b.2,
+                field, dir,
+            )
+        });
+        let c = &mut app.share_view_cache;
+        c.rows = keyed;
+        c.built = true;
+        c.rebuilds += 1;
+        app.share_view_cache.key = key;
+    }
+    app.share_view_cache.leased = true;
+    std::mem::take(&mut app.share_view_cache.rows)
+}
+
+pub(crate) fn return_share_rows(app: &mut YunxApp, rows: Vec<(usize, ShareFile, String)>) {
+    app.share_view_cache.rows = rows;
+    app.share_view_cache.leased = false;
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InputRoute {
@@ -119,6 +184,12 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
             if r.submitted() {
                 app.submit_resolve();
             }
+            if !busy
+                && !app.resolve_input.trim().is_empty()
+                && ui.shortcut_pressed(Shortcut::command(Key::Enter))
+            {
+                app.submit_resolve();
+            }
 
             ui.row().w_fill().gap(10).items_center().justify_between().children(|ui| {
                 ui.row().gap(8).items_center().children(|ui| {
@@ -132,6 +203,9 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                         if rp.focused() {
                             app.text_editing = true;
                         }
+                        if rp.submitted() {
+                            app.submit_resolve();
+                        }
                     });
                     if matches!(route, InputRoute::Plugin(_))
                         && let InputRoute::Plugin(ref pname) = route
@@ -144,6 +218,23 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                     }
                 });
                 ui.row().gap(8).items_center().children(|ui| {
+                    if ui
+                        .button("粘贴并解析")
+                        .outline()
+                        .icon(IconName::Link)
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        if let Some(text) = ui.clipboard_text()
+                            && !text.trim().is_empty()
+                        {
+                            app.resolve_input = text.trim().to_string();
+                            app.resolve_pwd.clear();
+                            app.submit_resolve();
+                        } else {
+                            app.push_toast("剪贴板为空", ToastKind::Warning);
+                        }
+                    }
                     if !app.resolve_input.is_empty()
                         && ui.button("清空").ghost().clicked()
                     {
@@ -152,6 +243,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                         app.share_detail = None;
                         app.share_crumbs.clear();
                         app.share_selected.clear();
+                        app.share_filter.clear();
                         app.github_result = None;
                         app.plugin_result = None;
                     }
@@ -196,6 +288,16 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
         // Share resolve results
         if let Some(detail) = app.share_detail.clone() {
             ui.container(card_style(&t)).children(|ui| {
+                // 提前取出本帧分享缓存行，供全选/计数/筛选与排序表复用；本分支末尾统一归还
+                let filtered = take_share_rows(app);
+                let total_count = app.share_files.len();
+                let shown_count = filtered.len();
+                let has_filter = !app.share_filter.trim().is_empty();
+                let all_visible_selected = shown_count > 0
+                    && filtered
+                        .iter()
+                        .all(|(orig_i, _, _)| app.share_selected.contains(orig_i));
+
                 ui.row().w_fill().items_center().justify_between().children(|ui| {
                     ui.row().gap(8).items_center().children(|ui| {
                         ui.badge(platform_display(&detail.platform)).primary();
@@ -214,11 +316,25 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                         if ui.button("收藏").outline().small().icon(IconName::Star).clicked() {
                             app.bookmark_current_share(&detail);
                         }
-                        if ui.button("全选").ghost().small().clicked() {
-                            if app.share_selected.len() == app.share_files.len() {
-                                app.share_selected.clear();
+                        if shown_count > 0
+                            && ui
+                                .button(if all_visible_selected {
+                                    "取消全选"
+                                } else {
+                                    "全选"
+                                })
+                                .ghost()
+                                .small()
+                                .clicked()
+                        {
+                            if all_visible_selected {
+                                for (orig_i, _, _) in &filtered {
+                                    app.share_selected.remove(orig_i);
+                                }
                             } else {
-                                app.share_selected = (0..app.share_files.len()).collect();
+                                for (orig_i, _, _) in &filtered {
+                                    app.share_selected.insert(*orig_i);
+                                }
                             }
                         }
                         let sel_count = app.share_selected.len();
@@ -246,54 +362,101 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                     });
                 });
 
-                // Breadcrumbs
-                let mut jump_to: Option<usize> = None;
-                ui.breadcrumb().children(|b| {
-                    if b.item("根目录").icon(IconName::Home).clicked() {
-                        jump_to = Some(0);
-                    }
-                    for (idx, (_, name)) in app.share_crumbs.iter().enumerate() {
-                        if idx + 1 == app.share_crumbs.len() {
-                            b.current(name);
-                        } else if b.item(name).clicked() {
-                            jump_to = Some(idx + 1);
+                // Breadcrumbs + filter + item count
+                ui.row().w_fill().items_center().justify_between().gap(10).children(|ui| {
+                    let mut jump_to: Option<usize> = None;
+                    ui.row().gap(6).items_center().children(|ui| {
+                        if !app.share_crumbs.is_empty()
+                            && ui
+                                .button("上级")
+                                .outline()
+                                .small()
+                                .icon(IconName::ArrowUp)
+                                .clicked()
+                        {
+                            jump_to = Some(app.share_crumbs.len() - 1);
                         }
+                        ui.breadcrumb().children(|b| {
+                            if b.item("根目录").icon(IconName::Home).clicked() {
+                                jump_to = Some(0);
+                            }
+                            for (idx, (_, name)) in app.share_crumbs.iter().enumerate() {
+                                if idx + 1 == app.share_crumbs.len() {
+                                    b.current(name);
+                                } else if b.item(name).clicked() {
+                                    jump_to = Some(idx + 1);
+                                }
+                            }
+                        });
+                    });
+                    if let Some(depth) = jump_to {
+                        app.navigate_share_crumb(depth);
+                    }
+                    if total_count > 0 {
+                        let summary = if has_filter {
+                            format!("命中 {shown_count} / {total_count} 项")
+                        } else {
+                            format!("共 {total_count} 项")
+                        };
+                        ui.row().gap(8).items_center().children(|ui| {
+                            ui.text(summary).text_size(12).muted();
+                            ui.container(Style::row().w(180)).children(|ui| {
+                                let rf = ui
+                                    .text_input(&mut app.share_filter)
+                                    .placeholder("筛选当前列表…")
+                                    .clearable()
+                                    .w_fill()
+                                    .response();
+                                if rf.focused() {
+                                    app.text_editing = true;
+                                }
+                            });
+                        });
                     }
                 });
-                if let Some(depth) = jump_to {
-                    app.navigate_share_crumb(depth);
-                }
 
-                if app.share_files.is_empty() {
+                if filtered.is_empty() && !app.share_files.is_empty() {
+                    ui.column().w_fill().gap(10).items_center().children(|ui| {
+                        empty_state(
+                            ui,
+                            IconName::Search,
+                            "没有匹配筛选的文件",
+                            "尝试更换关键词，或点击下方按钮清空筛选",
+                        );
+                        if ui.button("清空筛选").outline().small().clicked() {
+                            app.share_filter.clear();
+                        }
+                    });
+                } else if app.share_files.is_empty() {
                     empty_state(ui, IconName::Folder, "目录为空", "当前分享目录下没有文件");
                 } else {
-                    // #10：表格借用原列表整帧渲染（帧末归还），免每帧全量克隆 share_files；
-                    // 借出后的 files 是本地值，表格闭包内可自由 &mut app
-                    let files = std::mem::take(&mut app.share_files);
                     let cols = [
                         TableColumn::new("选").w(44),
-                        TableColumn::new("文件名").w_fill(),
-                        TableColumn::new("大小").w(104).align(Align::End),
-                        TableColumn::new("修改时间").w(140),
+                        TableColumn::new("文件名").w_fill().sortable(),
+                        TableColumn::new("大小").w(104).align(Align::End).sortable(),
+                        TableColumn::new("修改时间").w(160).sortable(),
                         TableColumn::new("操作").w(180).align(Align::End),
                     ];
-                    let table_h = ((files.len() as f32) * t.row_height + 40.0).clamp(180.0, 420.0);
+                    let table_h = ((filtered.len() as f32) * t.row_height + 40.0).clamp(180.0, 420.0);
                     let mut enter_dir: Option<ShareFile> = None;
                     let mut dl_file: Option<ShareFile> = None;
                     let mut dl_folder: Option<ShareFile> = None;
                     let mut link_file: Option<ShareFile> = None;
-                    ui.table(&cols, files.len())
+                    let prev_sort = app.share_sort;
+                    let table_resp = ui
+                        .table(&cols, filtered.len())
                         .h(table_h)
                         .row_height(t.row_height)
-                        .show(|row, i| {
-                            let f = &files[i];
-                            let mut checked = app.share_selected.contains(&i);
+                        .sort(&mut app.share_sort)
+                        .show(|row, idx| {
+                            let (orig_i, f, mtime) = &filtered[idx];
+                            let mut checked = app.share_selected.contains(orig_i);
                             row.cell(|ui| {
                                 if ui.checkbox(&mut checked, "").changed() {
                                     if checked {
-                                        app.share_selected.insert(i);
+                                        app.share_selected.insert(*orig_i);
                                     } else {
-                                        app.share_selected.remove(&i);
+                                        app.share_selected.remove(orig_i);
                                     }
                                 }
                             });
@@ -326,10 +489,10 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                                 .mono();
                             });
                             row.cell(|ui| {
-                                ui.text(if f.modify_time.is_empty() {
+                                ui.text(if mtime.is_empty() {
                                     "—".to_string()
                                 } else {
-                                    f.modify_time.clone()
+                                    mtime.clone()
                                 })
                                 .text_sm()
                                 .muted()
@@ -352,8 +515,18 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                                 });
                             });
                         });
-                    // #10：归还整帧借出的分享文件列表
-                    app.share_files = files;
+                    if table_resp.sort_changed() {
+                        app.share_sort = Some(apply_header_sort_click(prev_sort, app.share_sort));
+                    }
+                    if let Some(display_idx) = table_resp.activated()
+                        && let Some((orig_i, f, _)) = filtered.get(display_idx)
+                    {
+                        if f.isdir {
+                            enter_dir = Some(f.clone());
+                        } else if !app.share_selected.insert(*orig_i) {
+                            app.share_selected.remove(orig_i);
+                        }
+                    }
                     if let Some(dir) = enter_dir {
                         app.open_share_subdir(dir);
                     }
@@ -368,6 +541,14 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                         ui.open_dialog("direct_link_modal");
                     }
                 }
+                return_share_rows(app, filtered);
+            });
+        } else if busy && app.github_result.is_none() && app.plugin_result.is_none() {
+            ui.container(card_style(&t)).children(|ui| {
+                ui.row().w_fill().py(40).justify_center().gap(8).items_center().children(|ui| {
+                    ui.spinner();
+                    ui.text("正在解析链接…").muted();
+                });
             });
         } else if let Some(gh) = app.github_result.clone() {
             ui.container(card_style(&t)).children(|ui| {
@@ -823,5 +1004,58 @@ mod tests {
         app.plugins_version += 1;
         assert_eq!(cached_route(&mut app), InputRoute::Github);
         assert_eq!(app.resolve_route_cache.rebuilds, 3, "插件列表版本变化后应重识别");
+    }
+
+    #[test]
+    fn share_view_cache_reuses_sorts_naturally_and_preserves_orig_index() {
+        let mut app = YunxApp::base_empty();
+        app.share_files = vec![
+            ShareFile { fid: "a".into(), fname: "第10集.mp4".into(), fsize: 100, modify_time: "2025-01-01 00:00:00".into(), ..Default::default() },
+            ShareFile { fid: "b".into(), fname: "第2集.mp4".into(), fsize: 500, modify_time: "".into(), ..Default::default() },
+            ShareFile { fid: "c".into(), fname: "第9集.mp4".into(), fsize: 300, modify_time: "2026-05-01 12:00:00".into(), ..Default::default() },
+            ShareFile { fid: "d".into(), fname: "字幕包".into(), isdir: true, ..Default::default() },
+        ];
+        // 首次构建：目录置顶，自然序 2→9→10，保留原始下标
+        let r1 = take_share_rows(&mut app);
+        assert_eq!(app.share_view_cache.rebuilds, 1);
+        assert_eq!(
+            r1.iter().map(|(_, f, _)| f.fname.as_str()).collect::<Vec<_>>(),
+            vec!["字幕包", "第2集.mp4", "第9集.mp4", "第10集.mp4"]
+        );
+        assert_eq!(r1[1].0, 1);
+        return_share_rows(&mut app, r1);
+
+        // 同键复用：零重算
+        let r1b = take_share_rows(&mut app);
+        assert_eq!(app.share_view_cache.rebuilds, 1);
+        return_share_rows(&mut app, r1b);
+
+        // 切到大小降序
+        app.share_sort = Some(apply_header_sort_click(app.share_sort, Some(Sort::ascending(COL_SIZE))));
+        let r2 = take_share_rows(&mut app);
+        assert_eq!(app.share_view_cache.rebuilds, 2);
+        assert_eq!(
+            r2.iter().map(|(_, f, _)| f.fname.as_str()).collect::<Vec<_>>(),
+            vec!["字幕包", "第2集.mp4", "第9集.mp4", "第10集.mp4"]
+        );
+        return_share_rows(&mut app, r2);
+
+        // 切到修改时间降序：最新在前，空时间沉底
+        app.share_sort = Some(apply_header_sort_click(app.share_sort, Some(Sort::ascending(COL_MTIME))));
+        let r3 = take_share_rows(&mut app);
+        assert_eq!(app.share_view_cache.rebuilds, 3);
+        assert_eq!(
+            r3.iter().map(|(_, f, _)| f.fname.as_str()).collect::<Vec<_>>(),
+            vec!["字幕包", "第9集.mp4", "第10集.mp4", "第2集.mp4"]
+        );
+        return_share_rows(&mut app, r3);
+
+        // 筛选重建 + 保留原下标
+        app.share_filter = "10".into();
+        let r4 = take_share_rows(&mut app);
+        assert_eq!(app.share_view_cache.rebuilds, 4);
+        assert_eq!(r4.len(), 1);
+        assert_eq!(r4[0].0, 0);
+        return_share_rows(&mut app, r4);
     }
 }

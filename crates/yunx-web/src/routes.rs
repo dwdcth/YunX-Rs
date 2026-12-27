@@ -947,8 +947,18 @@ async fn page_drive(State(state): State<Arc<AppState>>) -> Response {
     render_html(&state, "drive.html", &ctx)
 }
 
-async fn page_video(State(state): State<Arc<AppState>>) -> Response {
-    let ctx = base_ctx(&state, "video");
+#[derive(Deserialize)]
+struct VideoPageQuery {
+    #[serde(default)]
+    url: Option<String>,
+}
+
+async fn page_video(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<VideoPageQuery>,
+) -> Response {
+    let mut ctx = base_ctx(&state, "video");
+    ctx.insert("prefill_url", &query.url.unwrap_or_default());
     render_html(&state, "video.html", &ctx)
 }
 
@@ -1346,6 +1356,9 @@ async fn api_resolve(State(state): State<Arc<AppState>>, Form(form): Form<Resolv
                 g.detail = Some(detail.clone());
                 g.files = detail.files.clone();
                 g.crumbs.clear();
+                g.raw_url = raw.clone();
+                g.pwd = form.pwd.clone();
+                g.save_dir = save_dir.clone();
             }
             ctx.insert("error", &Option::<String>::None);
             ctx.insert("kind", "share");
@@ -1731,20 +1744,31 @@ async fn api_share_open(
     let mut ctx = TeraCtx::new();
     match res {
         Ok(files) => {
-            let (detail, crumbs) = {
+            let (detail, crumbs, raw_url, pwd, cached_dir) = {
                 let mut g = state.share_cache.lock().unwrap_or_else(|e| e.into_inner());
                 g.files = files.clone();
                 g.crumbs.push((form.fid, form.name));
-                (g.detail.clone(), g.crumbs.clone())
+                (
+                    g.detail.clone(),
+                    g.crumbs.clone(),
+                    g.raw_url.clone(),
+                    g.pwd.clone(),
+                    g.save_dir.clone(),
+                )
+            };
+            let save_dir = if cached_dir.is_empty() {
+                safe_dir(&state, "").await.unwrap_or_default()
+            } else {
+                cached_dir
             };
             ctx.insert("error", &Option::<String>::None);
             ctx.insert("kind", "share");
             ctx.insert("detail", &detail);
             ctx.insert("files", &share_files_json(&files));
             ctx.insert("crumbs", &crumbs);
-            ctx.insert("save_dir", &safe_dir(&state, "").await.unwrap_or_default());
-            ctx.insert("raw_url", "");
-            ctx.insert("pwd", "");
+            ctx.insert("save_dir", &save_dir);
+            ctx.insert("raw_url", &raw_url);
+            ctx.insert("pwd", &pwd);
             render_html(&state, "partials/resolve_result.html", &ctx)
         }
         Err(e) => {
@@ -1763,7 +1787,7 @@ async fn api_share_nav(
     State(state): State<Arc<AppState>>,
     Form(form): Form<ShareNavForm>,
 ) -> Response {
-    let (target_fid, detail, crumbs) = {
+    let (target_fid, detail, crumbs, raw_url, pwd, cached_dir) = {
         let mut g = state.share_cache.lock().unwrap_or_else(|e| e.into_inner());
         if form.depth == 0 {
             g.crumbs.clear();
@@ -1772,7 +1796,14 @@ async fn api_share_nav(
                 .as_ref()
                 .map(|d| d.dir_fid.clone())
                 .unwrap_or_else(|| "0".to_string());
-            (root, g.detail.clone(), g.crumbs.clone())
+            (
+                root,
+                g.detail.clone(),
+                g.crumbs.clone(),
+                g.raw_url.clone(),
+                g.pwd.clone(),
+                g.save_dir.clone(),
+            )
         } else {
             g.crumbs.truncate(form.depth);
             let fid = g
@@ -1780,7 +1811,14 @@ async fn api_share_nav(
                 .last()
                 .map(|(id, _)| id.clone())
                 .unwrap_or_else(|| "0".to_string());
-            (fid, g.detail.clone(), g.crumbs.clone())
+            (
+                fid,
+                g.detail.clone(),
+                g.crumbs.clone(),
+                g.raw_url.clone(),
+                g.pwd.clone(),
+                g.save_dir.clone(),
+            )
         }
     };
     let core = state.runtime.core.clone();
@@ -1793,14 +1831,19 @@ async fn api_share_nav(
             if let Ok(mut g) = state.share_cache.lock() {
                 g.files = files.clone();
             }
+            let save_dir = if cached_dir.is_empty() {
+                safe_dir(&state, "").await.unwrap_or_default()
+            } else {
+                cached_dir
+            };
             ctx.insert("error", &Option::<String>::None);
             ctx.insert("kind", "share");
             ctx.insert("detail", &detail);
             ctx.insert("files", &share_files_json(&files));
             ctx.insert("crumbs", &crumbs);
-            ctx.insert("save_dir", &safe_dir(&state, "").await.unwrap_or_default());
-            ctx.insert("raw_url", "");
-            ctx.insert("pwd", "");
+            ctx.insert("save_dir", &save_dir);
+            ctx.insert("raw_url", &raw_url);
+            ctx.insert("pwd", &pwd);
             render_html(&state, "partials/resolve_result.html", &ctx)
         }
         Err(e) => {
@@ -3754,6 +3797,31 @@ mod tests {
         assert!(fhtml.contains("复制错误"), "失败任务行应提供复制错误按钮");
         assert!(fhtml.contains("yunxCopyErr"), "复制错误按钮应挂接安全复制函数");
 
+        // 已完成任务行应展示本地路径并提供「复制路径」
+        ctx.insert(
+            "rows",
+            &vec![json!({
+                "is_cloud": false,
+                "id": 10,
+                "name": "ok.iso",
+                "path": "/downloads/ok.iso",
+                "source_tag": "aria2",
+                "status_group": 3,
+                "status_label": "已完成",
+                "percent": 100,
+                "downloaded_text": "10 MB",
+                "total_text": "10 MB",
+                "speed_text": "—",
+                "error": "",
+            })],
+        );
+        let done_html = must_render("partials/downloads_panel.html", &ctx);
+        assert!(done_html.contains("复制路径"), "已完成任务行应提供复制路径按钮");
+        assert!(
+            done_html.contains("/downloads/ok.iso") || done_html.contains("&#x2F;downloads&#x2F;ok.iso"),
+            "已完成任务行应展示本地路径"
+        );
+
         // 带搜索词渲染：筛选链接与动作回包都应保留 q
         ctx.insert("q", "bad");
         let qhtml = must_render("partials/downloads_panel.html", &ctx);
@@ -3768,7 +3836,9 @@ mod tests {
             "platforms",
             &vec![json!({ "key": "quark", "name": "夸克网盘", "short": "夸克", "logged": true })],
         );
-        must_render("drive.html", &ctx);
+        let drive_page_html = must_render("drive.html", &ctx);
+        assert!(drive_page_html.contains("data-drive-plat=\"quark\""), "网盘平台按钮应携带 data-drive-plat");
+        assert!(drive_page_html.contains("yunxDriveSetActivePlatform"), "切平台按钮应同步高亮状态");
 
         // partials/drive_files.html with real share_files_json output
         let sample_files = vec![
@@ -3833,6 +3903,8 @@ mod tests {
         assert!(dhtml.contains("批量下载已选"), "应有批量下载按钮");
         assert!(dhtml.contains("/api/drive/download-batch"), "批量按钮应指向新路由");
         assert!(dhtml.contains("yunxDriveBatchVals"), "批量按钮应挂接 selection 组装函数");
+        assert!(dhtml.contains("id=\"drive-filter-input\""), "网盘列表应提供客户端筛选框");
+        assert!(dhtml.contains("id=\"drive-count-text\""), "网盘列表应展示项目计数");
 
         // partials/drive_files.html 的 share_view 分支（POST /api/drive/share 的回包卡）
         let mut sctx2 = TeraCtx::new();
@@ -3855,8 +3927,10 @@ mod tests {
         assert!(sherr.contains("缺少文件 ID"));
 
         // video.html (+ partials/video_result.html)
-        let vctx = make_base("video");
-        must_render("video.html", &vctx);
+        let mut vctx = make_base("video");
+        vctx.insert("prefill_url", "https://www.bilibili.com/video/BV1test");
+        let vhtml = must_render("video.html", &vctx);
+        assert!(vhtml.contains("BV1test"), "视频页应预填 URL 查询参数");
         let mut vrctx = TeraCtx::new();
         vrctx.insert("error", &Option::<String>::None);
         vrctx.insert("url", "https://www.bilibili.com/video/BV1xx");
@@ -4060,7 +4134,11 @@ mod tests {
             },
         );
         rctx.insert("files", &share_files_json(&sample_files));
-        must_render("partials/resolve_result.html", &rctx);
+        let share_res_html = must_render("partials/resolve_result.html", &rctx);
+        assert!(share_res_html.contains("id=\"share-sel-all\""), "分享结果表应支持全选");
+        assert!(share_res_html.contains("id=\"share-filter-input\""), "分享结果表应提供筛选框");
+        assert!(share_res_html.contains("data-sort-th=\"name\""), "分享结果表应支持表头排序");
+        assert!(share_res_html.contains("⬆ 上级"), "分享子目录应提供返回上级按钮");
 
         let mut p_res = TeraCtx::new();
         p_res.insert("error", &Option::<String>::None);
@@ -4103,6 +4181,12 @@ mod tests {
             kctx.insert("message", "已提交");
             must_render("partials/resolve_result.html", &kctx);
         }
+        let mut vr_redir = TeraCtx::new();
+        vr_redir.insert("error", &Option::<String>::None);
+        vr_redir.insert("kind", "video_redirect");
+        vr_redir.insert("raw_url", "https://www.bilibili.com/video/BV1xx?p=2");
+        let vr_redir_html = must_render("partials/resolve_result.html", &vr_redir);
+        assert!(vr_redir_html.contains("/video?url="), "视频跳转链接应携带原始 URL 参数");
         let mut ectx = TeraCtx::new();
         ectx.insert("error", "出错了");
         must_render("partials/resolve_result.html", &ectx);

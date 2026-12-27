@@ -107,6 +107,14 @@
           <span>{{ r.downloaded_text }} / {{ r.total_text }} ({{ r.percent }}%)</span>
           <span>{% if r.speed_text != '—' %}{{ r.speed_text }}{% endif %}</span>
         </div>
+        {% if r.status_group == 3 and r.path %}
+        <div class="flex items-center gap-2">
+          <div class="text-xs opacity-60 mono truncate min-w-0 flex-1" title="{{ r.path }}">{{ r.path }}</div>
+          <button type="button" class="btn btn-ghost btn-xs shrink-0"
+                  data-copy="{{ r.path }}"
+                  onclick="yunxCopy(this.dataset.copy, '文件路径')">复制路径</button>
+        </div>
+        {% endif %}
         {% if r.error %}
         <div class="flex items-start gap-2">
           <div class="text-xs text-error break-all min-w-0 flex-1">错误：{{ r.error }}</div>

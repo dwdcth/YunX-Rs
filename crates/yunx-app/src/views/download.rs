@@ -427,16 +427,27 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
         // Task cards list
         ui.container(card_style(&t)).children(|ui| {
             if filtered.is_empty() {
-                empty_state(
-                    ui,
-                    IconName::Download,
-                    if !has_search {
-                        "当前筛选下没有任务"
-                    } else {
-                        "没有匹配搜索的任务"
-                    },
-                    "可前往「解析中心」添加云盘/视频任务，或点击「新建下载」添加磁力、BT、FTP 任务",
-                );
+                ui.column().w_fill().gap(10).items_center().children(|ui| {
+                    empty_state(
+                        ui,
+                        IconName::Download,
+                        if !has_search {
+                            "当前筛选下没有任务"
+                        } else {
+                            "没有匹配搜索的任务"
+                        },
+                        "可前往「解析中心」添加云盘/视频任务，或点击「新建下载」添加磁力、BT、FTP 任务",
+                    );
+                    if has_search {
+                        if ui.button("清空搜索").outline().small().clicked() {
+                            app.download_search.clear();
+                        }
+                    } else if app.download_filter != DownloadFilter::All && cnt_all > 0 {
+                        if ui.button("查看全部任务").outline().small().clicked() {
+                            app.download_filter = DownloadFilter::All;
+                        }
+                    }
+                });
             } else {
                 for (idx, r) in filtered.iter().enumerate() {
                     let frac = if r.total > 0 {

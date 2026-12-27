@@ -20,12 +20,12 @@
       </span>
     </div>
 
-    <textarea name="input" rows="3" class="textarea textarea-bordered w-full mono text-sm"
+    <textarea id="resolve-input" name="input" rows="3" data-quick-search class="textarea textarea-bordered w-full mono text-sm"
               placeholder="粘贴夸克 / UC / 百度 / 139 / 123 / 115 / 光鸭 / 蓝奏 / 迅雷分享，或 B站/抖音/小红书、magnet:?、ftp://、ftps://、sftp://、thunder://、flashget://、qqdl://、GitHub 链接…">{{ prefill_input | default(value="") }}</textarea>
 
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="flex flex-wrap items-center gap-2">
-        <input type="text" name="pwd" class="input input-bordered input-sm w-36" placeholder="提取码（可选）" value="{{ prefill_pwd | default(value="") }}">
+        <input type="text" id="resolve-pwd" name="pwd" class="input input-bordered input-sm w-36" placeholder="提取码（可选）" value="{{ prefill_pwd | default(value="") }}">
         <div class="flex items-center gap-1.5">
           <input type="text" id="resolve-save-dir" name="save_dir"
                  value="{{ default_dir }}"
@@ -36,7 +36,14 @@
                   onclick="document.getElementById('dir-picker-dialog').showModal()">选目录</button>
         </div>
       </div>
-      <button type="submit" class="btn btn-primary btn-sm">开始解析</button>
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="text-xs opacity-50">Ctrl/Cmd+Enter 快速解析</span>
+        <button type="button" class="btn btn-outline btn-sm"
+                onclick="window.yunxPasteInto('#resolve-input', true)">粘贴并解析</button>
+        <button type="button" class="btn btn-ghost btn-sm"
+                onclick="document.getElementById('resolve-input').value=''; document.getElementById('resolve-pwd').value=''; document.getElementById('resolve-input').focus();">清空</button>
+        <button type="submit" class="btn btn-primary btn-sm">开始解析</button>
+      </div>
     </div>
 
     <div class="flex flex-wrap gap-1.5 text-xs">
@@ -84,4 +91,110 @@
     </div>
   </div>
 </div>
+
+<script>
+  (function () {
+    function visibleShareRows() {
+      var tbody = document.getElementById('share-tbody');
+      if (!tbody) return [];
+      return Array.prototype.slice.call(tbody.querySelectorAll('tr')).filter(function (tr) {
+        return !tr.classList.contains('hidden');
+      });
+    }
+    function visibleShareCheckboxes() {
+      return visibleShareRows()
+        .map(function (tr) { return tr.querySelector('.share-sel'); })
+        .filter(Boolean);
+    }
+    function updateShareCount(total, shown, query) {
+      var cnt = document.getElementById('share-count-text');
+      if (cnt) {
+        cnt.textContent = query ? ('命中 ' + shown + ' / ' + total + ' 项') : ('共 ' + total + ' 项');
+      }
+      var empty = document.getElementById('share-filter-empty');
+      if (empty) {
+        empty.classList.toggle('hidden', !(query && shown === 0 && total > 0));
+      }
+    }
+    window.yunxShareFilter = function (rawQuery) {
+      var q = String(rawQuery || '').trim().toLowerCase();
+      var tbody = document.getElementById('share-tbody');
+      if (!tbody) return;
+      var rows = Array.prototype.slice.call(tbody.querySelectorAll('tr'));
+      var shown = 0;
+      for (var i = 0; i < rows.length; i++) {
+        var name = (rows[i].dataset.name || '').toLowerCase();
+        var match = !q || name.indexOf(q) !== -1;
+        rows[i].classList.toggle('hidden', !match);
+        if (match) shown++;
+      }
+      updateShareCount(rows.length, shown, q);
+      window.yunxShareSelectionChanged();
+    };
+    window.yunxShareClearFilter = function () {
+      var inp = document.getElementById('share-filter-input');
+      if (inp) {
+        inp.value = '';
+        inp.focus();
+      }
+      window.yunxShareFilter('');
+    };
+    window.yunxShareSelectionChanged = function () {
+      var boxes = visibleShareCheckboxes();
+      var checked = boxes.filter(function (b) { return b.checked; });
+      var cnt = document.getElementById('share-sel-count');
+      if (cnt) cnt.textContent = String(checked.length);
+      var btn = document.getElementById('share-batch-btn');
+      if (btn) btn.disabled = checked.length === 0;
+      var all = document.getElementById('share-sel-all');
+      if (all) {
+        all.checked = boxes.length > 0 && checked.length === boxes.length;
+        all.indeterminate = checked.length > 0 && checked.length < boxes.length;
+      }
+    };
+    window.yunxShareSelectAll = function (el) {
+      var boxes = visibleShareCheckboxes();
+      for (var i = 0; i < boxes.length; i++) boxes[i].checked = !!el.checked;
+      window.yunxShareSelectionChanged();
+    };
+    window.yunxShareApplySort = function () {
+      window.yunxSortTable({
+        tbodyId: 'share-tbody',
+        thScopeSelector: '#resolve-result',
+        storageKey: 'yunx_share_sort'
+      });
+    };
+    window.yunxShareSort = function (col) {
+      window.yunxSortTable({
+        tbodyId: 'share-tbody',
+        thScopeSelector: '#resolve-result',
+        storageKey: 'yunx_share_sort',
+        toggleCol: col
+      });
+    };
+    window.yunxMagnetSelectionChanged = function () {
+      var boxes = Array.prototype.slice.call(document.querySelectorAll('#magnet-files-list .magnet-sel'));
+      var checked = boxes.filter(function (b) { return b.checked; });
+      var cnt = document.getElementById('magnet-sel-count');
+      if (cnt) cnt.textContent = String(checked.length);
+      var btn = document.getElementById('magnet-submit-btn');
+      if (btn) btn.disabled = checked.length === 0;
+    };
+    window.yunxMagnetSelectAll = function (checked) {
+      var boxes = document.querySelectorAll('#magnet-files-list .magnet-sel');
+      for (var i = 0; i < boxes.length; i++) boxes[i].checked = !!checked;
+      window.yunxMagnetSelectionChanged();
+    };
+    if (!window.__yunxShareSortBound) {
+      window.__yunxShareSortBound = true;
+      document.addEventListener('htmx:afterSwap', function (evt) {
+        if (evt.detail && evt.detail.target && evt.detail.target.id === 'resolve-result') {
+          window.yunxShareApplySort();
+          window.yunxShareSelectionChanged();
+          window.yunxMagnetSelectionChanged();
+        }
+      });
+    }
+  })();
+</script>
 {% endblock %}
