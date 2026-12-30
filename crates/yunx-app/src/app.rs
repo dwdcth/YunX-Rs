@@ -4448,10 +4448,17 @@ mod tests {
 
     #[test]
     fn export_offscreen_screenshots() {
-        let out_dir = PathBuf::from(
-            "/home/banshan/.gemini/antigravity-cli/brain/3679df83-4a8f-45c2-97b7-38815023a516/scratch",
-        );
-        std::fs::create_dir_all(&out_dir).unwrap();
+        let mut _tmp_guard = None;
+        let out_dir = match std::env::var_os("YUNX_SCREENSHOT_DIR") {
+            Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+            _ => {
+                let tmp = tempfile::tempdir().expect("tempdir");
+                let path = tmp.path().to_path_buf();
+                _tmp_guard = Some(tmp);
+                path
+            }
+        };
+        std::fs::create_dir_all(&out_dir).expect("create screenshot output dir");
 
         let tabs = [
             (Tab::Resolve, "resolve"),
