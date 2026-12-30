@@ -32,7 +32,6 @@ env:
   MACOS_MIN: "13.0"
   ARIA2_VER: "v3.1.5"
   LIBDMG_REV: "1cc791e4173da9cb0b0cc16c5a1aaa25d5eb5efa"
-  CROSS_CACHE_DIR: ${{ runner.temp }}/yunx-cross-cache
 
 jobs:
   plan:
@@ -44,7 +43,7 @@ jobs:
       - name: Resolve target matrix
         id: resolve
         env:
-          REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.targets || 'all' }}
+          REQUESTED: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.targets || 'all' }}
         run: |
           python3 - <<'PY'
           import json, os
@@ -111,7 +110,7 @@ jobs:
 
           is_full = len(selected) == len(all_targets)
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"matrix={json.dumps(selected, separators=(',', ':'))}\n")
+              fh.write(f"matrix={json.dumps({'include': selected}, separators=(',', ':'))}\n")
               fh.write(f"is_full_matrix={'true' if is_full else 'false'}\n")
           print("Selected targets:", ", ".join(t["label"] for t in selected))
           PY
@@ -153,9 +152,11 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      matrix:
-        include: ${{ fromJson(needs.plan.outputs.matrix) }}
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     steps:
+      - name: Set cross cache directory
+        run: echo "CROSS_CACHE_DIR=${RUNNER_TEMP}/yunx-cross-cache" >> "$GITHUB_ENV"
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
