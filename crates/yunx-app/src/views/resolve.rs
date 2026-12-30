@@ -37,6 +37,16 @@ pub(crate) struct ShareViewCache {
     pub(crate) rebuilds: u32,
 }
 
+impl ShareViewCache {
+    pub(crate) fn clear(&mut self) {
+        self.built = false;
+        self.leased = false;
+        self.key.1.clear();
+        self.rows.clear();
+        self.rows.shrink_to_fit();
+    }
+}
+
 pub(crate) fn take_share_rows(app: &mut YunxApp) -> Vec<(usize, ShareFile, String)> {
     let filter = app.share_filter.trim().to_ascii_lowercase();
     let sort = app.share_sort;
@@ -93,6 +103,15 @@ pub(crate) struct RouteCache {
     pub(crate) route: Option<InputRoute>,
     /// 测试观测：缓存重建（重识别）次数
     pub(crate) rebuilds: u32,
+}
+
+impl RouteCache {
+    pub(crate) fn clear(&mut self) {
+        self.built = false;
+        self.key.0.clear();
+        self.key.1 = 0;
+        self.route = None;
+    }
 }
 
 /// #10：取当前输入识别路由（键命中则零重算）
@@ -443,10 +462,14 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                     let mut dl_folder: Option<ShareFile> = None;
                     let mut link_file: Option<ShareFile> = None;
                     let prev_sort = app.share_sort;
+                    app.share_table_selected = app
+                        .share_table_selected
+                        .filter(|&i| i < filtered.len());
                     let table_resp = ui
                         .table(&cols, filtered.len())
                         .h(table_h)
                         .row_height(t.row_height)
+                        .selected(&mut app.share_table_selected)
                         .sort(&mut app.share_sort)
                         .show(|row, idx| {
                             let (orig_i, f, mtime) = &filtered[idx];
@@ -517,8 +540,13 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                         });
                     if table_resp.sort_changed() {
                         app.share_sort = Some(apply_header_sort_click(prev_sort, app.share_sort));
+                        app.share_table_selected = None;
                     }
-                    if let Some(display_idx) = table_resp.activated()
+                    if enter_dir.is_none()
+                        && dl_file.is_none()
+                        && dl_folder.is_none()
+                        && link_file.is_none()
+                        && let Some(display_idx) = table_resp.activated()
                         && let Some((orig_i, f, _)) = filtered.get(display_idx)
                     {
                         if f.isdir {
@@ -733,66 +761,64 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
         }
     });
 
-    // History modal
-    ui.dialog("history_modal").children(|ui| {
+    // History sheet (use ui.sheet to avoid 512px fixed ui.dialog clipping)
+    ui.sheet("history_modal").size(620.0).children(|ui| {
         dialog_header(ui, "解析历史", "history_modal");
         ui.text("点击可快速填入并重新解析").text_sm().muted();
-        ui.column().w(620).gap(10).children(|ui| {
-            ui.row().w_fill().justify_between().items_center().children(|ui| {
-                ui.text(format!("共 {} 条记录", app.history.len())).text_sm().muted();
-                if !app.history.is_empty()
-                    && ui.button("清空历史").danger().small().clicked()
-                {
-                    app.clear_history();
-                }
-            });
-            ui.scroll().w_fill().h(340).gap(6).children(|ui| {
-                if app.history.is_empty() {
-                    empty_state(ui, IconName::History, "暂无历史记录", "");
-                } else {
-                    let items = app.history.clone();
-                    for (idx, h) in items.into_iter().enumerate() {
-                        ui.key(idx, |ui| {
-                            ui.row()
-                                .w_fill()
-                                .p(10)
-                                .gap(8)
-                                .items_center()
-                                .justify_between()
-                                .bg(t.muted)
-                                .rounded(t.radius)
-                                .children(|ui| {
-                                    ui.column().gap(2).w(Sizing::FILL).children(|ui| {
-                                        ui.row().gap(6).items_center().children(|ui| {
-                                            ui.badge(platform_display(&h.platform));
-                                            ui.text(if h.title.is_empty() { &h.url } else { &h.title })
-                                                .text_sm()
-                                                .font_medium()
-                                                .truncate();
-                                        });
-                                        ui.text(&h.url).text_size(11).muted().mono().truncate();
+        ui.row().w_fill().justify_between().items_center().children(|ui| {
+            ui.text(format!("共 {} 条记录", app.history.len())).text_sm().muted();
+            if !app.history.is_empty()
+                && ui.button("清空历史").danger().small().clicked()
+            {
+                app.clear_history();
+            }
+        });
+        ui.scroll().w_fill().h_fill().gap(6).children(|ui| {
+            if app.history.is_empty() {
+                empty_state(ui, IconName::History, "暂无历史记录", "");
+            } else {
+                let items = app.history.clone();
+                for (idx, h) in items.into_iter().enumerate() {
+                    ui.key(idx, |ui| {
+                        ui.row()
+                            .w_fill()
+                            .p(10)
+                            .gap(8)
+                            .items_center()
+                            .justify_between()
+                            .bg(t.muted)
+                            .rounded(t.radius)
+                            .children(|ui| {
+                                ui.column().gap(2).w(Sizing::FILL).children(|ui| {
+                                    ui.row().gap(6).items_center().children(|ui| {
+                                        ui.badge(platform_display(&h.platform));
+                                        ui.text(if h.title.is_empty() { &h.url } else { &h.title })
+                                            .text_sm()
+                                            .font_medium()
+                                            .truncate();
                                     });
-                                    ui.row().gap(4).children(|ui| {
-                                        if ui.button("解析").primary().small().clicked() {
-                                            app.resolve_input = h.url.clone();
-                                            app.resolve_pwd = h.pwd.clone();
-                                            ui.close_dialog("history_modal");
-                                            app.submit_resolve();
-                                        }
-                                        if ui.button("删除").ghost().small().clicked() {
-                                            app.delete_history(h.id);
-                                        }
-                                    });
+                                    ui.text(&h.url).text_size(11).muted().mono().truncate();
                                 });
-                        });
-                    }
+                                ui.row().gap(4).children(|ui| {
+                                    if ui.button("解析").primary().small().clicked() {
+                                        app.resolve_input = h.url.clone();
+                                        app.resolve_pwd = h.pwd.clone();
+                                        ui.close_dialog("history_modal");
+                                        app.submit_resolve();
+                                    }
+                                    if ui.button("删除").ghost().small().clicked() {
+                                        app.delete_history(h.id);
+                                    }
+                                });
+                            });
+                    });
                 }
-            });
-            ui.row().w_fill().justify_end().gap(8).children(|ui| {
-                if ui.button("关闭").outline().clicked() {
-                    ui.close_dialog("history_modal");
-                }
-            });
+            }
+        });
+        ui.row().w_fill().justify_end().gap(8).children(|ui| {
+            if ui.button("关闭").outline().clicked() {
+                ui.close_dialog("history_modal");
+            }
         });
     });
 
@@ -802,7 +828,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
             app.direct_link_result = None;
         }
         ui.text("可复制直链地址或使用系统浏览器打开").text_sm().muted();
-        ui.column().w(540).gap(10).children(|ui| {
+        ui.column().w_fill().gap(10).children(|ui| {
             if let Some(res) = app.direct_link_result.clone() {
                 let mut url_val = res.url.clone();
                 ui.text(format!("文件名：{}", res.filename)).font_medium();

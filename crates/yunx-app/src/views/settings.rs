@@ -2,6 +2,7 @@ use cpui::{Color, FileDialog, IconName, Key, Shortcut, Sizing, Style, Tone, Ui};
 
 use crate::app::{SettingsTab, YunxApp};
 use crate::bus::ToastKind;
+use crate::platform;
 use crate::theme::{
     ACCENT_PRESETS, CLOUD_PLATFORMS, card_style, empty_state, fmt_ts, page_header,
     platform_display,
@@ -175,7 +176,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                     ui.row().w_fill().justify_between().items_center().children(|ui| {
                         ui.column().gap(2).children(|ui| {
                             ui.text("关闭主窗口行为").font_medium();
-                            ui.text("最小化到托盘后可在系统托盘点击恢复（Wayland 安全关闭重开）")
+                            ui.text("最小化到托盘后销毁窗口并释放渲染内存，点击托盘可即时恢复")
                                 .text_sm()
                                 .muted();
                         });
@@ -189,6 +190,52 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                             app.update_setting("closeBehavior", &cb);
                         }
                     });
+
+                    // 渲染期首帧同步外部自启/桌面快捷方式状态（收口在 YunxApp，Windows 禁调 reg.exe/powershell）
+                    app.sync_platform_toggles_once();
+
+                    let mut autostart = app.launch_at_login;
+                    ui.row().w_fill().justify_between().items_center().children(|ui| {
+                        ui.column().gap(2).w(Sizing::FILL).children(|ui| {
+                            ui.text("开机自启动").font_medium();
+                            ui.text("登录系统时自动启动云析").text_sm().muted();
+                        });
+                        if ui.switch(&mut autostart, "").changed() {
+                            app.set_launch_at_login(autostart);
+                        }
+                    });
+
+                    let mut launch_min = app.launch_minimized;
+                    ui.row().w_fill().justify_between().items_center().children(|ui| {
+                        ui.column().gap(2).w(Sizing::FILL).children(|ui| {
+                            ui.text("静默启动").font_medium();
+                            ui.text("启动时隐藏到托盘不弹主窗（首次运行除外；可用 --show 强制显窗）")
+                                .text_sm()
+                                .muted();
+                        });
+                        if ui.switch(&mut launch_min, "").changed() {
+                            app.set_launch_minimized(launch_min);
+                        }
+                    });
+
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let mut shortcut = app.desktop_shortcut_enabled;
+                        ui.row().w_fill().justify_between().items_center().children(|ui| {
+                            ui.column().gap(2).w(Sizing::FILL).children(|ui| {
+                                ui.text("创建桌面快捷方式").font_medium();
+                                #[cfg(target_os = "linux")]
+                                let shortcut_desc =
+                                    "在桌面生成中文快捷方式（同时保留应用菜单入口以支持热键）";
+                                #[cfg(not(target_os = "linux"))]
+                                let shortcut_desc = "在桌面生成中文快捷方式（云析）";
+                                ui.text(shortcut_desc).text_sm().muted();
+                            });
+                            if ui.switch(&mut shortcut, "").changed() {
+                                app.set_desktop_shortcut(shortcut);
+                            }
+                        });
+                    }
 
                     // #16：按 Esc 隐藏到托盘（无弹窗且无输入聚焦时触发）
                     let mut esc_hide = app.esc_hide_to_tray;
@@ -233,6 +280,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                         (format!("{}", Shortcut::command('n')), "打开「新建下载」弹窗"),
                         (format!("{}", Shortcut::command('r')), "刷新当前页面数据"),
                         (format!("{}", Shortcut::command(Key::Enter)), "多行输入框快捷提交（解析 / 下载 / 凭证）"),
+                        (platform::close_window_key_hint().to_string(), "关闭窗口（按关闭行为最小化到托盘并释放内存）"),
                         ("Backspace".to_string(), "网盘 / 分享列表返回上级目录（非输入状态）"),
                         ("Esc".to_string(), "关闭弹窗，或快速隐藏到托盘"),
                     ];
@@ -1187,7 +1235,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                 ui.container(card_style(&t)).children(|ui| {
                     ui.row().w_fill().justify_between().items_center().children(|ui| {
                         ui.column().gap(4).children(|ui| {
-                            ui.text(format!("云析 YunX  v{}", app.version)).text_size(18).font_bold();
+                            ui.text(format!("{}  v{}", platform::app_display_name(), app.version)).text_size(18).font_bold();
                             ui.text("Rust + CPUI 0.4.3 纯原生桌面客户端 · 零 WebView · 系统 Chromium CDP")
                                 .text_sm()
                                 .muted();

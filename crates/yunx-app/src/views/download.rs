@@ -65,6 +65,17 @@ impl Default for DownloadViewCache {
     }
 }
 
+impl DownloadViewCache {
+    pub(crate) fn clear(&mut self) {
+        self.built = false;
+        self.leased = false;
+        self.key.2.clear();
+        self.rows.clear();
+        self.rows.shrink_to_fit();
+        self.cnt = [0; 4];
+    }
+}
+
 /// #10：键未命中（数据版本 / 筛选 / 搜索词任一变化）时重建合并行缓存。
 /// 构建逻辑与旧「每帧现算」完全一致：合并云盘 + 普通任务 → 智能排序 →
 /// 角标计数 → 筛选 + 任务名模糊搜索。
@@ -707,11 +718,11 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
         });
     });
 
-    // Debug modal
-    ui.dialog("debug_modal").children(|ui| {
+    // Debug sheet (use ui.sheet to avoid 512px fixed ui.dialog clipping)
+    ui.sheet("debug_modal").size(680.0).children(|ui| {
         dialog_header(ui, "下载任务调试", "debug_modal");
         ui.text("查看分块状态、连接池资源与诊断日志").text_sm().muted();
-        ui.column().w(660).gap(10).children(|ui| {
+        ui.column().w_fill().h_fill().gap(10).children(|ui| {
             if let Some(info) = app.debug_info.clone() {
                 ui.row().w_fill().justify_between().items_center().children(|ui| {
                     ui.text(format!(
@@ -740,7 +751,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                         .mono();
                     });
                 });
-                ui.scroll().w_fill().h(170).gap(4).children(|ui| {
+                ui.scroll().w_fill().h(190).gap(4).children(|ui| {
                     for (i, ch) in info.chunks.iter().enumerate() {
                         let key = ch.key.clone();
                         let tid = info.task.id;
@@ -773,7 +784,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                     }
                 });
                 ui.text(format!("最近日志（共 {} 条）", info.log_total)).text_sm().font_semibold();
-                ui.scroll().w_fill().h(150).p(8).bg(t.muted).rounded(8).gap(2).children(|ui| {
+                ui.scroll().w_fill().h_fill().p(8).bg(t.muted).rounded(8).gap(2).children(|ui| {
                     for line in info.logs.iter().rev().take(60) {
                         ui.text(line).text_size(11).mono();
                     }
@@ -783,6 +794,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                     ui.spinner();
                     ui.text("正在加载调试信息…").muted();
                 });
+                ui.spacer();
             }
             ui.row().w_fill().justify_between().items_center().gap(8).children(|ui| {
                 if !app.debug_export_path.is_empty() {

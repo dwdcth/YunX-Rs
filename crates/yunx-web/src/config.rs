@@ -122,7 +122,7 @@ impl WebConfig {
     pub fn print_usage(bin: &str) {
         println!(
             "\
-云析 YunX 远程 WebUI 服务
+云析远程 WebUI 服务
 
 用法:
   {bin} [选项]

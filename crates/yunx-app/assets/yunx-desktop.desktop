@@ -1,8 +1,12 @@
 [Desktop Entry]
 Type=Application
-Name=云析 YunX
+Name=YunX
+Name[zh_CN]=云析
+Name[zh]=云析
 GenericName=Cloud Drive & Video Downloader
-Comment=云析原生桌面版（CPUI + Rust + 系统浏览器 CDP）
+GenericName[zh_CN]=网盘与视频下载器
+Comment=Native Rust desktop client for cloud drives & video downloads
+Comment[zh_CN]=云析原生桌面版（CPUI + Rust + 系统浏览器 CDP）
 Exec=yunx
 Icon=yunx-desktop
 Terminal=false

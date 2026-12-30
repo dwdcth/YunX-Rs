@@ -90,7 +90,7 @@ fn main() {
 fn print_usage() {
     println!(
         "\
-云析 YunX 命令行工具 (yunx-cli)
+云析命令行工具 (yunx-cli)
 
 用法:
   yunx-cli platforms

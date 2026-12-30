@@ -25,6 +25,19 @@ pub(crate) struct BmViewCache {
     pub(crate) rebuilds: u32,
 }
 
+impl BmViewCache {
+    pub(crate) fn clear(&mut self) {
+        self.built = false;
+        self.leased = false;
+        self.key.1.clear();
+        self.key.2.clear();
+        self.cats.clear();
+        self.cats.shrink_to_fit();
+        self.rows.clear();
+        self.rows.shrink_to_fit();
+    }
+}
+
 /// #10：取本帧收藏渲染行（含分类按钮集合的轻量克隆）。
 /// 键命中则零重建直接复用；帧末须 [`return_rows`] 归还。
 pub(crate) fn take_rows(app: &mut YunxApp) -> (Vec<BookmarkItem>, Vec<String>) {
@@ -232,6 +245,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
         dialog_header(ui, "添加收藏", "add_bookmark_modal");
         let r1 = ui.text_input(&mut app.bm_new_link)
             .placeholder("分享链接（必填）")
+            .autofocus()
             .w_fill().response();
         if r1.focused() {
             app.text_editing = true;

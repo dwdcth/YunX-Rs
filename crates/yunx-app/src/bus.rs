@@ -139,8 +139,25 @@ pub enum AppMsg {
     LegacyDecided(ImportResult),
     VersionLoaded(String),
     SettingsLoaded(AppSettings),
-    /// KV 持久化的 UI 偏好（紧凑密度 / Esc 隐藏到托盘），随 load_settings 一并读回
-    UiPrefsLoaded { compact: bool, esc_hide: bool },
+    /// KV 持久化的 UI 偏好（紧凑密度 / Esc 隐藏到托盘 / 自启动 / 静默启动 / 桌面快捷方式），随 load_settings 一并读回
+    UiPrefsLoaded {
+        compact: bool,
+        esc_hide: bool,
+        launch_at_login: bool,
+        launch_minimized: bool,
+        desktop_shortcut: bool,
+    },
+    AutostartSetDone {
+        seq: u64,
+        enabled: bool,
+        result: Result<(), String>,
+    },
+    #[cfg(not(target_os = "macos"))]
+    DesktopShortcutSetDone {
+        seq: u64,
+        enabled: bool,
+        result: Result<(), String>,
+    },
     DownloadsLoaded {
         cloud: Vec<DownloadTask>,
         normal: Vec<NormalTask>,

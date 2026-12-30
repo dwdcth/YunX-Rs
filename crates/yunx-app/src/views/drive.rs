@@ -67,6 +67,16 @@ pub(crate) struct DriveViewCache {
     pub(crate) rebuilds: u32,
 }
 
+impl DriveViewCache {
+    pub(crate) fn clear(&mut self) {
+        self.built = false;
+        self.leased = false;
+        self.key.1.clear();
+        self.rows.clear();
+        self.rows.shrink_to_fit();
+    }
+}
+
 /// #10：取本帧目录渲染行。键命中则零重建直接复用；帧末须 [`return_rows`] 归还。
 pub(crate) fn take_rows(app: &mut YunxApp) -> Vec<(usize, ShareFile)> {
     let filter = app.drive_filter.trim().to_ascii_lowercase();
@@ -205,6 +215,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                         app.drive_dir_fid = "0".to_string();
                         app.drive_selected.clear();
                         app.drive_filter.clear();
+                        app.drive_table_selected = None;
                         app.load_cloud_list(p.key, "0", None);
                     }
                 });
@@ -450,6 +461,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                     );
                     if ui.button("清空筛选").outline().small().clicked() {
                         app.drive_filter.clear();
+                        app.drive_table_selected = None;
                     }
                 });
             } else if filtered.is_empty() {
@@ -481,10 +493,14 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                 let mut preview_file: Option<ShareFile> = None;
                 let mut rename_file: Option<ShareFile> = None;
                 let prev_sort = app.drive_sort;
+                app.drive_table_selected = app
+                    .drive_table_selected
+                    .filter(|&i| i < filtered.len());
                 let table_resp = ui
                     .table(&cols, filtered.len())
                     .h(table_h)
                     .row_height(t.row_height)
+                    .selected(&mut app.drive_table_selected)
                     .sort(&mut app.drive_sort)
                     .show(|row, idx| {
                         let (orig_i, f) = &filtered[idx];
@@ -557,8 +573,13 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
 
                 if table_resp.sort_changed() {
                     app.drive_sort = Some(apply_header_sort_click(prev_sort, app.drive_sort));
+                    app.drive_table_selected = None;
                 }
-                if let Some(display_idx) = table_resp.activated()
+                if enter_dir.is_none()
+                    && dl_file.is_none()
+                    && preview_file.is_none()
+                    && rename_file.is_none()
+                    && let Some(display_idx) = table_resp.activated()
                     && let Some((orig_i, f)) = filtered.get(display_idx)
                 {
                     if f.isdir {
@@ -573,6 +594,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
                     let name = dir.fname.clone();
                     app.drive_selected.clear();
                     app.drive_filter.clear();
+                    app.drive_table_selected = None;
                     app.load_cloud_list(&cur_plat, &fid, Some((fid.clone(), name)));
                 }
                 if let Some(f) = dl_file {
@@ -598,6 +620,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
         dialog_header(ui, "新建文件夹", "drive_mkdir_modal");
         let r = ui.text_input(&mut app.mkdir_name)
             .placeholder("请输入文件夹名称")
+            .autofocus()
             .w_fill().response();
         if r.focused() {
             app.text_editing = true;
@@ -630,6 +653,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
         }
         let r = ui.text_input(&mut app.rename_new_name)
             .placeholder("新名称")
+            .autofocus()
             .w_fill().response();
         if r.focused() {
             app.text_editing = true;

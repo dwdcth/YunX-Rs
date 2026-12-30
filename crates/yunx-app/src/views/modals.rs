@@ -313,7 +313,10 @@ fn render_bridge_hook_modal(app: &mut YunxApp, ui: &mut Ui<'_>) {
             if dialog_header(ui, "浏览器扩展捕获到下载", "bridge_hook_modal") {
                 return_now = true;
             }
-            ui.text("是否由云析 YunX 接管该下载任务？")
+            ui.text(format!(
+                "是否由{}接管该下载任务？",
+                crate::platform::app_display_name()
+            ))
                 .text_sm()
                 .muted();
             ui.text(&req.file_name).font_semibold();

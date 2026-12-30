@@ -1,5 +1,9 @@
 mod app;
+mod autostart;
 mod bus;
+#[cfg(not(target_os = "macos"))]
+mod desktop_shortcut;
+mod platform;
 mod theme;
 mod views;
 
@@ -14,7 +18,8 @@ use yunx_host::{
 use yunx_host::legacy_import::arm_import_gate_if_needed;
 use yunx_pluginsys::Manager as PluginManager;
 
-use crate::app::{APP_ID, YunxApp};
+use crate::app::YunxApp;
+use crate::platform::APP_ID;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -38,6 +43,7 @@ fn main() {
     };
 
     let data_dir = default_data_dir();
+    let first_run = !data_dir.join("yunx.db").exists();
     let browser_path_shared: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
 
     // Wire the pure-Rust core's headless browser callback to system Chromium CDP (--headless=new).
@@ -73,9 +79,25 @@ fn main() {
 
     let plugins = Arc::new(Mutex::new(PluginManager::new(data_dir)));
 
-    let yunx_app = YunxApp::new(core, normal_dl, plugins, browser_path_shared, single);
+    let launch_args: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
+    // 仅在导入门闩未阻塞时预读静默启动开关；默认 false，首启绝不隐身
+    let launch_minimized = if !first_run && !core.gate().is_armed() {
+        core.kv_get("ui.launchMinimized").as_deref() == Some("true")
+    } else {
+        false
+    };
+    let start_silent = platform::should_start_silent(&launch_args, launch_minimized, first_run);
+
+    let mut yunx_app = YunxApp::new(core, normal_dl, plugins, browser_path_shared, single);
     let options = YunxApp::main_window_options();
-    if let Err(e) = cpui::run(options, yunx_app) {
+    let res = if start_silent {
+        yunx_app.background_hold = true;
+        yunx_app.set_closed_to_tray(true);
+        cpui::run_in_background(options, yunx_app)
+    } else {
+        cpui::run(options, yunx_app)
+    };
+    if let Err(e) = res {
         eprintln!("[yunx] fatal error: {e}");
         std::process::exit(1);
     }

@@ -254,7 +254,7 @@ pub fn render(app: &mut YunxApp, ui: &mut Ui<'_>) {
         ui.text("支持系统浏览器一键登录 (CDP) 或手动粘贴 Cookie")
             .text_sm()
             .muted();
-        ui.column().gap(8).w_fill().children(|ui| {
+        ui.scroll().w_fill().max_h(360.0).gap(8).children(|ui| {
             for (code, name, needs_login, hint) in VIDEO_PLATFORMS {
                 if !needs_login {
                     continue;

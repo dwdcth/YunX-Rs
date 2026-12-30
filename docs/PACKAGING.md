@@ -307,7 +307,15 @@ cat > "$STAGE/Info.plist" <<EOF
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
     <key>CFBundleDisplayName</key>
-    <string>云析 YunX</string>
+    <string>云析</string>
+    <key>LSHasLocalizedDisplayName</key>
+    <true/>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>zh_CN</string>
+        <string>zh-Hans</string>
+        <string>en</string>
+    </array>
     <key>CFBundleExecutable</key>
     <string>yunx</string>
     <key>CFBundleIconFile</key>
@@ -399,18 +407,35 @@ pack_macos_dmg() {
   local app="$src/YunX.app"
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 
+  # 原子换新 inode：若原地更新 SMB 挂载的 .app，禁止 cp -f 覆盖旧可执行文件
   install -m 0755 "$TARGET_DIR/$triple/release/yunx"     "$app/Contents/MacOS/yunx"
   install -m 0755 "$TARGET_DIR/$triple/release/yunx-web" "$app/Contents/MacOS/yunx-web"
   install -m 0755 "$TARGET_DIR/$triple/release/yunx-cli" "$app/Contents/MacOS/yunx-cli"
   install -m 0755 "$aria_bin"                            "$app/Contents/MacOS/aria2-next"
   install -m 0644 "$STAGE/Info.plist"                    "$app/Contents/Info.plist"
   install -m 0644 "$STAGE/AppIcon.icns"                  "$app/Contents/Resources/AppIcon.icns"
+  # macOS 本地化中文显示名（保持 YunX.app 目录名与 com.yunx.desktop 不变）
+  for lproj in zh-Hans zh_CN; do
+    mkdir -p "$app/Contents/Resources/${lproj}.lproj"
+    cat > "$app/Contents/Resources/${lproj}.lproj/InfoPlist.strings" <<'STR'
+"CFBundleDisplayName" = "云析";
+"CFBundleName" = "云析";
+STR
+  done
+  mkdir -p "$app/Contents/Resources/en.lproj"
+  cat > "$app/Contents/Resources/en.lproj/InfoPlist.strings" <<'STR'
+"CFBundleDisplayName" = "YunX";
+"CFBundleName" = "YunX";
+STR
   chmod 0755 "$app" "$app/Contents" "$app/Contents/MacOS" "$app/Contents/Resources"
+  touch "$app" "$app/Contents" "$app/Contents/MacOS" "$app/Contents/Resources"
 
   ln -s /Applications "$src/Applications"
   install -m 0644 "$STAGE/README.txt" LICENSE "$src/"
 
   # 先生成 HFS+ 原始镜像，再用 libdmg-hfsplus 压缩为标准 UDIF .dmg
+  # 注：若使用 Linux fsck.hfsplus -y 修复镜像，须按主卷头 block_size * total_blocks truncate 回精确卷大小
+  # （避免 32 KiB 缓存块填充导致 EOF - 1024 偏离 Alternate VHB）
   "$DMG_TOOLS/xorriso" -as mkisofs \
     -V "YunX" \
     -hfsplus \
@@ -476,6 +501,7 @@ gh release upload "$TAG" dist/* --clobber
 | 宿主 proc-macro / `build.rs` 报不支持 `-F` 或未知链接参数 | 误导出了全局 `RUSTFLAGS` | 取消 `RUSTFLAGS`，改用目标作用域 `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` |
 | macOS 启动立即崩溃报 `dyld: duplicate linked dylib` | Zig 0.17 链接多 crate 共享的 `-framework` 时会输出重复 `LC_LOAD_DYLIB` | 在 `CARGO_TARGET_{AARCH64,X86_64}_APPLE_DARWIN_RUSTFLAGS` 中必须加上 `-C link-arg=-Wl,-dead_strip_dylibs`，并用新版 `audit_binary.py macos` 复检 |
 | Apple Silicon 双击 `YunX.app` 闪退或报「已损坏」 | 缺少 `LC_CODE_SIGNATURE` 或浏览器下载带隔离属性 | 确认 `audit_binary.py macos --arch arm64` 显示 `LC_CODE_SIGNATURE=yes`；对下载包执行 `xattr -dr com.apple.quarantine /Applications/YunX.app` |
+| Linux 原地更新 SMB 挂载的 `YunX.app` 后 Mac 直开 `Killed: 9` | `cp -f` 原地覆写保留旧 inode（SMB FileID），XNU AMFI 命中旧签名页缓存 | 同目录写临时文件再 `chmod 755` + `mv -f` 原子替换换新 inode，收尾 `touch` 刷新 `.app`/`Contents`/`MacOS`/`Resources` 时间戳 |
 | Linux ARM64 / LoongArch64 交叉编译报找不到 C 头文件或系统库 | 未传对应 `--sysroot` | 通过 `cross_build_rust.sh --sysroot <dir>` 指定解包好的 sysroot |
 | `/` 根分区编译中途报 `No space left on device` | 6 平台 `target/` 与 SDK 放在默认分区 | 设置 `export CARGO_TARGET_DIR=/mnt/s790/cache/yunx-cross-target` |
 | Windows 下为何不用 `cargo-xwin`（`windows-msvc`） | YunX-Rs 全链路纯 Rust + 源码编译 C 依赖，无预编译 MSVC `.lib` | 遵循 Zig-First 默认走 `x86_64-pc-windows-gnu`，零 SDK、零外部 MinGW DLL |

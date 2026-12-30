@@ -28,3 +28,9 @@ yunx-web = { path = "../yunx-web" }
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"

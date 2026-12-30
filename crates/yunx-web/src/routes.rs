@@ -3640,7 +3640,8 @@ mod tests {
         let mut ctx = make_base("login");
         ctx.insert("error", &Option::<String>::None);
         let html = must_render("login.html", &ctx);
-        assert!(html.contains("云析 YunX"));
+        assert!(html.contains("云析"));
+        assert!(!html.contains("云析 YunX"));
         assert!(html.contains("/assets/daisyui.min.css"));
 
         // resolve.html

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>{% block title %}云析 YunX 远程 WebUI{% endblock %}</title>
+  <title>{% block title %}云析远程 WebUI{% endblock %}</title>
   <link rel="stylesheet" href="/assets/daisyui.min.css">
   <link rel="stylesheet" href="/assets/app.css">
   <script src="/assets/htmx.min.js" defer></script>
@@ -18,7 +18,7 @@
       <div class="yunx-brand">
         <div class="yunx-logo">云</div>
         <div class="min-w-0">
-          <div class="font-bold text-base truncate">云析 YunX</div>
+          <div class="font-bold text-base truncate">云析</div>
           <div class="text-xs opacity-60">v{{ version }} · WebUI</div>
         </div>
       </div>
@@ -71,7 +71,7 @@
         <div class="flex items-center gap-3 min-w-0">
           <button type="button" class="btn btn-ghost btn-sm lg:hidden" @click="menuOpen = !menuOpen">☰</button>
           <div class="min-w-0">
-            <h1 class="text-xl font-bold m-0 truncate">{% block page_title %}云析 YunX{% endblock %}</h1>
+            <h1 class="text-xl font-bold m-0 truncate">{% block page_title %}云析{% endblock %}</h1>
             <p class="text-xs opacity-60 m-0 truncate">{% block page_subtitle %}{% endblock %}</p>
           </div>
         </div>

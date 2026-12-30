@@ -21,12 +21,12 @@ use yunx_host::{BrowserBridge, HookRequest, ImportStatus};
 use yunx_pluginsys::{Manager as PluginManager, ParseResult as PluginParseResult, Plugin};
 
 use crate::bus::{AppMsg, ToastKind, UiBus};
+use crate::platform;
+pub use crate::platform::APP_ID;
 use crate::theme::{
     brand_logo, build_theme, fallback_tray_icon, fmt_speed, load_app_icon,
 };
 use crate::views;
-
-pub const APP_ID: &str = "yunx-desktop";
 
 /// 全应用所有对话框 key（#16 Esc 隐藏判定：任一打开或本帧刚被 Esc 关闭时绝不隐藏主窗口）
 const DIALOG_KEYS: &[&str] = &[
@@ -172,13 +172,14 @@ fn downloads_digest(
 /// 只读内存统计拼串（速度复用 [`fmt_speed`] 的 1024 进制格式），无任何 I/O。
 /// update() 每轮调用，仅当返回值与上次不同才真正下发 `set_tooltip`。
 fn format_tray_tooltip(active: usize, speed_bps: i64, shutdown_left_secs: Option<i64>) -> String {
+    let app_name = platform::app_display_name();
     let mut tip = if active == 0 {
-        "云析 YunX · 空闲".to_string()
+        format!("{app_name} · 空闲")
     } else if speed_bps > 0 {
-        format!("云析 YunX · {active} 个进行中 · {}", fmt_speed(speed_bps))
+        format!("{app_name} · {active} 个进行中 · {}", fmt_speed(speed_bps))
     } else {
         // 有进行中任务但暂无速度（等待/排队中）：省略速度段，避免「· —」噪音
-        format!("云析 YunX · {active} 个进行中")
+        format!("{app_name} · {active} 个进行中")
     };
     if let Some(left) = shutdown_left_secs
         && left > 0
@@ -206,6 +207,7 @@ pub struct YunxApp {
     pub web_server: Option<yunx_web::WebServerHandle>,
     single_instance: Option<SingleInstance>,
     tray: Option<Tray>,
+    tray_tried: bool,
     /// #5：最近一次下发到托盘的 Tooltip 文本——update() 每轮重算，
     /// 仅当新串与上次不同才真正调用 `tray.set_tooltip`（静止状态零系统调用）
     last_tray_tooltip: String,
@@ -215,7 +217,13 @@ pub struct YunxApp {
     rx: Option<mpsc::Receiver<AppMsg>>,
     bg_started: bool,
     main_closed_to_tray: bool,
+    pub background_hold: bool,
+    should_quit: bool,
+    trim_heap_pending: bool,
+    esc_hide_pending: bool,
     reopen_main: bool,
+    reopen_main_token: Option<String>,
+    last_theme_key: Option<(bool, u32, bool)>,
     last_refresh: Instant,
     last_countdown_tick: Instant,
     was_downloading: bool,
@@ -234,8 +242,27 @@ pub struct YunxApp {
     pub esc_hide_to_tray: bool,
     /// #16：本帧是否有文本输入聚焦（各视图上报，Esc 判定用；每帧开头清零）
     pub text_editing: bool,
-    /// #16：渲染期捕获的 Esc 隐藏请求，由 update() 执行关窗
-    pub esc_hide_request: bool,
+    pub launch_at_login: bool,
+    pub launch_minimized: bool,
+    ui_prefs_loaded: bool,
+    autostart_seq: u64,
+    autostart_committed: bool,
+    autostart_pending_toggle: bool,
+    autostart_desired: Arc<std::sync::Mutex<(u64, bool, bool)>>,
+    #[cfg(not(target_os = "macos"))]
+    pub desktop_shortcut_enabled: bool,
+    #[cfg(not(target_os = "macos"))]
+    pub desktop_shortcut_synced: bool,
+    #[cfg(not(target_os = "macos"))]
+    desktop_shortcut_seq: u64,
+    #[cfg(not(target_os = "macos"))]
+    desktop_shortcut_committed: bool,
+    #[cfg(not(target_os = "macos"))]
+    desktop_shortcut_desired: Arc<std::sync::Mutex<(u64, bool)>>,
+    #[cfg(unix)]
+    pub autostart_synced: bool,
+    pub drive_table_selected: Option<usize>,
+    pub share_table_selected: Option<usize>,
     pub version: String,
     pub busy: bool,
     pub pending_toasts: Vec<(String, ToastKind)>,
@@ -430,6 +457,7 @@ impl YunxApp {
             web_server: None,
             single_instance: None,
             tray: None,
+            tray_tried: false,
             last_tray_tooltip: String::new(),
             notifications: None,
             bridge: None,
@@ -437,7 +465,13 @@ impl YunxApp {
             rx: None,
             bg_started: false,
             main_closed_to_tray: false,
+            background_hold: false,
+            should_quit: false,
+            trim_heap_pending: false,
+            esc_hide_pending: false,
             reopen_main: false,
+            reopen_main_token: None,
+            last_theme_key: None,
             last_refresh: Instant::now() - Duration::from_secs(10),
             last_countdown_tick: Instant::now(),
             was_downloading: false,
@@ -449,7 +483,27 @@ impl YunxApp {
             compact_mode: false,
             esc_hide_to_tray: true,
             text_editing: false,
-            esc_hide_request: false,
+            launch_at_login: false,
+            launch_minimized: false,
+            ui_prefs_loaded: false,
+            autostart_seq: 0,
+            autostart_committed: false,
+            autostart_pending_toggle: false,
+            autostart_desired: Arc::new(std::sync::Mutex::new((0, false, false))),
+            #[cfg(not(target_os = "macos"))]
+            desktop_shortcut_enabled: false,
+            #[cfg(not(target_os = "macos"))]
+            desktop_shortcut_synced: false,
+            #[cfg(not(target_os = "macos"))]
+            desktop_shortcut_seq: 0,
+            #[cfg(not(target_os = "macos"))]
+            desktop_shortcut_committed: false,
+            #[cfg(not(target_os = "macos"))]
+            desktop_shortcut_desired: Arc::new(std::sync::Mutex::new((0, false))),
+            #[cfg(unix)]
+            autostart_synced: false,
+            drive_table_selected: None,
+            share_table_selected: None,
             version: env!("CARGO_PKG_VERSION").to_string(),
             busy: false,
             pending_toasts: Vec::new(),
@@ -583,7 +637,7 @@ impl YunxApp {
     }
 
     pub fn main_window_options() -> Options {
-        let mut opts = Options::new("云析 YunX")
+        let mut opts = Options::new(platform::app_display_name())
             .app_id(APP_ID)
             .size(1240, 800)
             .min_size(960, 620)
@@ -592,6 +646,59 @@ impl YunxApp {
             opts = opts.icon(icon);
         }
         opts
+    }
+
+    pub fn set_closed_to_tray(&mut self, closed: bool) {
+        self.main_closed_to_tray = closed;
+    }
+
+    /// 关窗驻留时无条件释放纯 UI 派生缓存与瞬态大对象，下次唤窗自动按源数据重建。
+    pub fn clear_ui_caches(&mut self) {
+        self.drive_view_cache.clear();
+        self.dl_view_cache.clear();
+        self.bm_view_cache.clear();
+        self.share_view_cache.clear();
+        self.resolve_route_cache.clear();
+        self.debug_info = None;
+        self.announcement_detail = None;
+        self.direct_link_result = None;
+        self.github_result = None;
+        self.plugin_result = None;
+        self.magnet_info = None;
+        self.magnet_selected.clear();
+        self.magnet_selected.shrink_to_fit();
+        self.show_magnet_modal = false;
+        self.video_result = None;
+        self.clipboard_suggestion = None;
+        self.announcements.clear();
+        self.announcements.shrink_to_fit();
+        self.drive_table_selected = None;
+        self.share_table_selected = None;
+    }
+
+    fn request_open_main(&mut self, token: Option<String>) {
+        self.reopen_main = true;
+        self.background_hold = false;
+        if token.is_some() {
+            self.reopen_main_token = token;
+        }
+    }
+
+    fn sync_tray_residence(&mut self, windows_empty: bool, quit_now: bool) {
+        if !windows_empty {
+            self.trim_heap_pending = false;
+            platform::set_dock_visible(true);
+        } else if !quit_now {
+            platform::set_dock_visible(false);
+            if !self.pending_toasts.is_empty() {
+                self.pending_toasts.clear();
+                self.pending_toasts.shrink_to_fit();
+            }
+            if self.trim_heap_pending {
+                self.trim_heap_pending = false;
+                platform::trim_heap();
+            }
+        }
     }
 
     pub fn push_toast(&mut self, text: impl Into<String>, kind: ToastKind) {
@@ -680,6 +787,7 @@ impl YunxApp {
         self.rx = Some(rx);
 
         // System tray
+        self.tray_tried = true;
         let tray_icon = load_app_icon().unwrap_or_else(fallback_tray_icon);
         if let Ok(tray) = Tray::new(APP_ID, &tray_icon) {
             // #5：初始即用统一格式的空闲态；后续 update() 只在内容变化时刷新
@@ -701,7 +809,7 @@ impl YunxApp {
         }
 
         // Desktop notifications
-        if let Ok(n) = Notifications::new("云析 YunX", waker) {
+        if let Ok(n) = Notifications::new(platform::app_display_name(), waker) {
             self.notifications = Some(n);
         }
 
@@ -753,10 +861,27 @@ impl YunxApp {
         let Some(rx) = self.rx.take() else {
             return;
         };
-        while let Ok(msg) = rx.try_recv() {
-            self.handle_msg(msg);
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(msg) => self.handle_msg(msg),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
         }
-        self.rx = Some(rx);
+        if disconnected {
+            // 通道断连后丢弃接收端并复位全部进行中标记，防止 spinner 永久卡死
+            self.busy = false;
+            self.drive_loading = false;
+            self.video_busy = false;
+            self.magnet_resolving = false;
+            self.login_in_progress = false;
+        } else {
+            self.rx = Some(rx);
+        }
     }
 
     fn handle_msg(&mut self, msg: AppMsg) {
@@ -821,9 +946,101 @@ impl YunxApp {
                     self.speed_limit_synced = true;
                 }
             }
-            AppMsg::UiPrefsLoaded { compact, esc_hide } => {
+            AppMsg::UiPrefsLoaded {
+                compact,
+                esc_hide,
+                launch_at_login,
+                launch_minimized,
+                desktop_shortcut,
+            } => {
+                self.ui_prefs_loaded = true;
                 self.compact_mode = compact;
                 self.esc_hide_to_tray = esc_hide;
+                if self.autostart_seq == 0 {
+                    self.launch_at_login = launch_at_login;
+                    self.autostart_committed = launch_at_login;
+                }
+                self.launch_minimized = launch_minimized;
+                #[cfg(not(target_os = "macos"))]
+                if self.desktop_shortcut_seq == 0 {
+                    self.desktop_shortcut_enabled = desktop_shortcut;
+                    self.desktop_shortcut_committed = desktop_shortcut;
+                }
+                #[cfg(target_os = "macos")]
+                let _ = desktop_shortcut;
+            }
+            AppMsg::AutostartSetDone {
+                seq,
+                enabled,
+                result,
+            } => {
+                if seq != self.autostart_seq {
+                    return;
+                }
+                let was_toggle = std::mem::take(&mut self.autostart_pending_toggle);
+                match result {
+                    Ok(()) => {
+                        self.launch_at_login = enabled;
+                        self.autostart_committed = enabled;
+                        self.put_kv_quiet(
+                            "ui.launchAtLogin",
+                            if enabled { "true" } else { "false" },
+                        );
+                        if was_toggle {
+                            self.push_toast(
+                                if enabled {
+                                    "已开启开机自启动"
+                                } else {
+                                    "已关闭开机自启动"
+                                },
+                                ToastKind::Success,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        if was_toggle {
+                            self.launch_at_login = self.autostart_committed;
+                            self.push_toast(format!("设置开机自启动失败：{e}"), ToastKind::Error);
+                        } else {
+                            self.push_toast(
+                                format!("更新自启动参数失败：{e}"),
+                                ToastKind::Warning,
+                            );
+                        }
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            AppMsg::DesktopShortcutSetDone {
+                seq,
+                enabled,
+                result,
+            } => {
+                if seq != self.desktop_shortcut_seq {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        self.desktop_shortcut_enabled = enabled;
+                        self.desktop_shortcut_committed = enabled;
+                        self.put_kv_quiet(
+                            "ui.desktopShortcut",
+                            if enabled { "true" } else { "false" },
+                        );
+                        self.push_toast(
+                            if enabled {
+                                "已创建桌面快捷方式"
+                            } else {
+                                "已移除桌面快捷方式"
+                            },
+                            ToastKind::Success,
+                        );
+                    }
+                    Err(e) => {
+                        self.desktop_shortcut_enabled = self.desktop_shortcut_committed;
+                        self.push_toast(format!("更新桌面快捷方式失败：{e}"), ToastKind::Error);
+                    }
+                }
             }
             AppMsg::HostStatusLoaded(v) => {
                 self.host_status = v;
@@ -946,6 +1163,7 @@ impl YunxApp {
                         self.share_filter.clear();
                         self.share_crumbs.clear();
                         self.share_selected.clear();
+                        self.share_table_selected = None;
                         self.github_result = None;
                         self.plugin_result = None;
                         self.share_detail = Some(detail);
@@ -970,6 +1188,7 @@ impl YunxApp {
                     self.share_files_version += 1;
                     self.share_filter.clear();
                     self.share_selected.clear();
+                    self.share_table_selected = None;
                     if !name.is_empty() {
                         self.share_crumbs.push((dir_fid, name));
                     }
@@ -1066,6 +1285,7 @@ impl YunxApp {
                         self.drive_files = r.files;
                         // #10：目录数据版本递增，视图过滤缓存失效
                         self.drive_files_version += 1;
+                        self.drive_table_selected = None;
                         self.drive_dir_fid = r.dir_fid;
                         if let Some(c) = push_crumb {
                             self.drive_filter.clear();
@@ -1243,7 +1463,8 @@ impl YunxApp {
                 if let Some(ref n) = self.notifications {
                     let _ = n.send(
                         "dl-done",
-                        Notification::new("云析 YunX · 下载完成").body(name),
+                        Notification::new(format!("{} · 下载完成", platform::app_display_name()))
+                            .body(name),
                     );
                 }
             }
@@ -1283,7 +1504,16 @@ impl YunxApp {
                         .kv_get("ui.escHideToTray")
                         .map(|v| v != "false")
                         .unwrap_or(true);
-                    b.send(AppMsg::UiPrefsLoaded { compact, esc_hide });
+                    let launch_at_login = c.kv_get("ui.launchAtLogin").as_deref() == Some("true");
+                    let launch_minimized = c.kv_get("ui.launchMinimized").as_deref() == Some("true");
+                    let desktop_shortcut = c.kv_get("ui.desktopShortcut").as_deref() == Some("true");
+                    b.send(AppMsg::UiPrefsLoaded {
+                        compact,
+                        esc_hide,
+                        launch_at_login,
+                        launch_minimized,
+                        desktop_shortcut,
+                    });
                     b.send(AppMsg::SettingsLoaded(s));
                 }
             });
@@ -1546,6 +1776,128 @@ impl YunxApp {
     pub fn set_esc_hide(&mut self, on: bool) {
         self.esc_hide_to_tray = on;
         self.put_kv_quiet("ui.escHideToTray", if on { "true" } else { "false" });
+    }
+
+    pub fn sync_platform_toggles_once(&mut self) {
+        if self.core.is_none() || !self.ui_prefs_loaded {
+            return;
+        }
+        #[cfg(unix)]
+        if !self.autostart_synced {
+            self.autostart_synced = true;
+            let actual = crate::autostart::is_enabled();
+            if self.autostart_seq == 0 {
+                if actual != self.launch_at_login {
+                    self.launch_at_login = actual;
+                    self.put_kv_quiet("ui.launchAtLogin", if actual { "true" } else { "false" });
+                }
+                self.autostart_committed = actual;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        if !self.desktop_shortcut_synced {
+            self.desktop_shortcut_synced = true;
+            let actual = crate::desktop_shortcut::is_enabled();
+            if self.desktop_shortcut_seq == 0 {
+                if actual != self.desktop_shortcut_enabled {
+                    self.desktop_shortcut_enabled = actual;
+                    self.put_kv_quiet(
+                        "ui.desktopShortcut",
+                        if actual { "true" } else { "false" },
+                    );
+                }
+                self.desktop_shortcut_committed = actual;
+            }
+        }
+    }
+
+    fn dispatch_autostart_apply(&mut self, is_toggle: bool) {
+        if is_toggle {
+            self.autostart_pending_toggle = true;
+        }
+        let mut seq = self.autostart_seq.wrapping_add(1);
+        if seq == 0 {
+            seq = 1;
+        }
+        self.autostart_seq = seq;
+        let enabled = self.launch_at_login;
+        let minimized = self.launch_minimized;
+        *self
+            .autostart_desired
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = (seq, enabled, minimized);
+        if let Some(bus) = self.bus.clone() {
+            let desired = self.autostart_desired.clone();
+            bus.spawn(move |b| {
+                crate::autostart::with_lock(|| {
+                    let (cur_seq, cur_enabled, cur_minimized) =
+                        *desired.lock().unwrap_or_else(|e| e.into_inner());
+                    if cur_seq != seq {
+                        return;
+                    }
+                    let result = crate::autostart::set_enabled(cur_enabled, cur_minimized);
+                    b.send(AppMsg::AutostartSetDone {
+                        seq: cur_seq,
+                        enabled: cur_enabled,
+                        result,
+                    });
+                });
+            });
+        } else {
+            self.autostart_committed = enabled;
+            self.autostart_pending_toggle = false;
+            if is_toggle {
+                self.put_kv_quiet("ui.launchAtLogin", if enabled { "true" } else { "false" });
+            }
+        }
+    }
+
+    pub fn set_launch_at_login(&mut self, on: bool) {
+        self.launch_at_login = on;
+        self.dispatch_autostart_apply(true);
+    }
+
+    pub fn set_launch_minimized(&mut self, on: bool) {
+        self.launch_minimized = on;
+        self.put_kv_quiet("ui.launchMinimized", if on { "true" } else { "false" });
+        if self.launch_at_login {
+            self.dispatch_autostart_apply(false);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn set_desktop_shortcut(&mut self, on: bool) {
+        self.desktop_shortcut_enabled = on;
+        let mut seq = self.desktop_shortcut_seq.wrapping_add(1);
+        if seq == 0 {
+            seq = 1;
+        }
+        self.desktop_shortcut_seq = seq;
+        *self
+            .desktop_shortcut_desired
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = (seq, on);
+        if let Some(bus) = self.bus.clone() {
+            let desired = self.desktop_shortcut_desired.clone();
+            bus.spawn(move |b| {
+                crate::desktop_shortcut::with_lock(|| {
+                    let (cur_seq, cur_enabled) =
+                        *desired.lock().unwrap_or_else(|e| e.into_inner());
+                    if cur_seq != seq {
+                        return;
+                    }
+                    let result = crate::desktop_shortcut::set_enabled(cur_enabled);
+                    b.send(AppMsg::DesktopShortcutSetDone {
+                        seq: cur_seq,
+                        enabled: cur_enabled,
+                        result,
+                    });
+                });
+            });
+        } else {
+            self.desktop_shortcut_committed = on;
+            self.put_kv_quiet("ui.desktopShortcut", if on { "true" } else { "false" });
+        }
     }
 
     /// #6/#13：预置「新建下载」弹窗状态（调用方负责 ui.open_dialog）
@@ -3263,7 +3615,7 @@ impl YunxApp {
                 ui.row().w_fill().px(6).py(4).gap(10).items_center().children(|ui| {
                     brand_logo(ui, 32.0);
                     ui.column().gap(1).children(|ui| {
-                        ui.text("云析 YunX").text_size(16).font_bold();
+                        ui.text(platform::app_display_name()).text_size(16).font_bold();
                         ui.text(format!("v{} · 原生版", self.version))
                             .text_size(11)
                             .muted();
@@ -3462,15 +3814,23 @@ impl YunxApp {
 
 impl App for YunxApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        // Apply user theme every frame
+        // 仅在主题参数变化时重建并下发 Theme（避免每帧无效克隆）
         let dark = self.is_dark(ui);
         let seed = if self.settings.theme_seed_color > 0 {
             self.settings.theme_seed_color as u32
         } else {
             0x3B63D6
         };
-        ui.set_theme(build_theme(dark, seed, self.compact_mode));
+        let theme_key = (dark, seed, self.compact_mode);
+        if self.last_theme_key != Some(theme_key) {
+            self.last_theme_key = Some(theme_key);
+            ui.set_theme(build_theme(dark, seed, self.compact_mode));
+        }
         ui.set_toast_position(ToastPosition::BottomRight);
+
+        // 跨平台关窗快捷键（macOS ⌘W / Windows & Linux Alt+F4）：必须在所有分支前拦截，
+        // 统一走 ui.request_close() 触发 close_requested（严禁 ui.close_window()）。
+        platform::handle_close_window_shortcut(ui);
 
         // #16：每帧开头清零文本输入聚焦上报，随后各视图渲染时置位
         self.text_editing = false;
@@ -3604,7 +3964,9 @@ impl App for YunxApp {
             && !self.text_editing
             && !dialog_active_or_dismissed
         {
-            self.esc_hide_request = true;
+            // 统一走 ui.request_close() → close_requested，确保清理缓存、隐藏 Dock 与堆回收
+            self.esc_hide_pending = true;
+            ui.request_close();
         }
         if ui.key_pressed(Key::Backspace)
             && !self.text_editing
@@ -3628,83 +3990,79 @@ impl App for YunxApp {
         self.init_runtime_once(app);
         self.drain_messages();
 
-        // #16：渲染期捕获的 Esc 隐藏请求——走与点 X 相同的 close_window 路径
-        //（Wayland 安全，不用 hide_window；托盘左键/菜单可重开）
-        if self.esc_hide_request {
-            self.esc_hide_request = false;
-            if self.esc_hide_to_tray && self.tray.is_some() {
-                self.main_closed_to_tray = true;
-                app.close_window(Window::MAIN);
-            }
-        }
-
         // Single-instance activations (second launch focuses existing window)
-        if let Some(ref inst) = self.single_instance {
-            for act in inst.activations() {
-                self.main_closed_to_tray = false;
-                if app.windows().is_empty() {
-                    app.open_window(Window::MAIN, Self::main_window_options());
-                }
-                app.focus_window_with_token(Window::MAIN, act.activation_token());
-                // #9：托盘期轮询暂停后，二次启动唤起主窗立即刷一轮最新状态
-                self.refresh_downloads();
-            }
+        let tokens: Vec<Option<String>> = self
+            .single_instance
+            .iter()
+            .flat_map(SingleInstance::activations)
+            .map(|act| act.activation_token().map(ToOwned::to_owned))
+            .collect();
+        for tok in tokens {
+            self.request_open_main(tok);
         }
 
         // Tray events
-        if let Some(tray) = self.tray.as_ref() {
-            let events: Vec<_> = tray.events().collect();
-            for ev in events {
-                match ev {
-                    TrayEvent::Clicked => {
-                        self.reopen_main = true;
-                    }
-                    TrayEvent::Menu(id) => match id.as_str() {
-                        "open" => self.reopen_main = true,
-                        "downloads" => {
-                            self.active_tab = Tab::Download;
-                            self.reopen_main = true;
-                        }
-                        // #5：托盘快捷全部暂停/继续——复用桌面端既有函数，
-                        // 并立即刷一轮让任务列表与托盘 Tooltip 马上跟上
-                        "pause_all" => {
-                            self.pause_all_downloads();
-                            self.refresh_downloads();
-                        }
-                        "resume_all" => {
-                            self.resume_all_downloads();
-                            self.refresh_downloads();
-                        }
-                        "quit" => {
-                            if let Some(mut ws) = self.web_server.take() {
-                                ws.stop();
-                            }
-                            if let Some(nd) = self.normal_dl.as_ref() {
-                                nd.close();
-                            }
-                            app.quit();
-                        }
-                        _ => {}
-                    },
-                    _ => {}
+        let tray_events: Vec<_> = self.tray.iter().flat_map(Tray::events).collect();
+        for ev in tray_events {
+            match ev {
+                TrayEvent::Clicked => {
+                    self.request_open_main(None);
                 }
+                TrayEvent::Menu(id) => match id.as_str() {
+                    "open" => self.request_open_main(None),
+                    "downloads" => {
+                        self.active_tab = Tab::Download;
+                        self.request_open_main(None);
+                    }
+                    // #5：托盘快捷全部暂停/继续——复用桌面端既有函数，
+                    // 并立即刷一轮让任务列表与托盘 Tooltip 马上跟上
+                    "pause_all" => {
+                        self.pause_all_downloads();
+                        self.refresh_downloads();
+                    }
+                    "resume_all" => {
+                        self.resume_all_downloads();
+                        self.refresh_downloads();
+                    }
+                    "quit" => {
+                        self.should_quit = true;
+                    }
+                    _ => {}
+                },
+                _ => {}
             }
         }
 
         // Notification clicks
-        if let Some(noti) = self.notifications.as_ref() {
-            for _ in noti.clicked() {
-                self.active_tab = Tab::Download;
+        if self.notifications.as_ref().is_some_and(|n| !n.clicked().is_empty()) {
+            self.active_tab = Tab::Download;
+            self.request_open_main(None);
+        }
+
+        // 零窗口静默启动兜底：无托盘服务时回退弹出主窗，避免应用隐身无入口
+        if self.background_hold {
+            if !app.windows().is_empty() {
+                self.background_hold = false;
+            } else if self.tray_tried && self.tray.is_none() {
+                self.background_hold = false;
+                self.main_closed_to_tray = false;
                 self.reopen_main = true;
             }
         }
 
         // Re-open main window cleanly (Wayland close_to_tray without hide_window freeze)
-        if self.reopen_main || app.reopened() {
+        let mut opened_this_tick = false;
+        if (self.reopen_main || app.reopened()) && !self.should_quit {
             self.reopen_main = false;
+            self.background_hold = false;
             self.main_closed_to_tray = false;
+            self.esc_hide_pending = false;
+            opened_this_tick = true;
+            let token = self.reopen_main_token.take();
+            platform::set_dock_visible(true);
             app.open_window(Window::MAIN, Self::main_window_options());
-            app.focus_window(Window::MAIN);
+            app.focus_window_with_token(Window::MAIN, token.as_deref());
+            platform::activate_app_foreground();
             // #9：托盘期轮询暂停后，重开主窗立即刷一轮最新状态
             self.refresh_downloads();
         }
@@ -3715,19 +4073,15 @@ impl App for YunxApp {
         // KPI 快照一次取用：轮询节流（#9）与托盘 Tooltip（#5）共用，均为纯内存读
         let (active_count, _, _, total_speed) = self.download_kpis();
         if self.core.is_some() {
-            let tray_idle = self.main_closed_to_tray
+            let tray_idle = (self.main_closed_to_tray || self.background_hold)
                 && active_count == 0
                 && self.shutdown_countdown.is_none();
-            if !tray_idle {
-                let interval = if active_count > 0 {
-                    Duration::from_secs(1)
-                } else {
-                    Duration::from_secs(4)
-                };
-                if self.last_refresh.elapsed() >= interval {
-                    self.last_refresh = Instant::now();
-                    self.refresh_downloads();
-                }
+            if let Some(interval) =
+                download_poll_interval(tray_idle, active_count, self.web_server.is_some())
+                && self.last_refresh.elapsed() >= interval
+            {
+                self.last_refresh = Instant::now();
+                self.refresh_downloads();
             }
         }
 
@@ -3761,8 +4115,14 @@ impl App for YunxApp {
             }
         }
 
-        // Quit if no windows open and not minimized to tray
-        if self.core.is_some() && app.windows().is_empty() && !self.main_closed_to_tray {
+        // 注意：AppControl::open_window 入队延迟生效，同 tick 内 app.windows() 仍为空。
+        let windows_empty = app.windows().is_empty() && !opened_this_tick;
+        let quit_now = self.should_quit
+            || (self.core.is_some()
+                && windows_empty
+                && ((!self.main_closed_to_tray && !self.background_hold) || self.tray.is_none()));
+        self.sync_tray_residence(windows_empty, quit_now);
+        if quit_now {
             if let Some(mut ws) = self.web_server.take() {
                 ws.stop();
             }
@@ -3774,21 +4134,45 @@ impl App for YunxApp {
     }
 
     fn close_requested(&mut self, window: Window) -> bool {
-        if window == Window::MAIN
-            && self.tray.is_some()
-            // minimize 行为照旧进托盘；Esc 隐藏路径已提前置 main_closed_to_tray，同样放行
-            && (self.settings.close_behavior == "minimize" || self.main_closed_to_tray)
-        {
-            self.main_closed_to_tray = true;
-            return true;
-        }
-        if let Some(mut ws) = self.web_server.take() {
-            ws.stop();
-        }
-        if let Some(nd) = self.normal_dl.as_ref() {
-            nd.close();
+        if window == Window::MAIN {
+            self.clear_ui_caches();
+            let hide_to_tray = self.tray.is_some()
+                && (self.settings.close_behavior == "minimize" || self.esc_hide_pending);
+            self.esc_hide_pending = false;
+            if hide_to_tray {
+                self.main_closed_to_tray = true;
+                // 延迟到 Runner::remove 销毁 View/Renderer/FontSystem 后的 update() 回收
+                self.trim_heap_pending = true;
+                return true;
+            }
+            self.should_quit = true;
+            self.trim_heap_pending = false;
+            if let Some(mut ws) = self.web_server.take() {
+                ws.stop();
+            }
+            if let Some(nd) = self.normal_dl.as_ref() {
+                nd.close();
+            }
         }
         true
+    }
+}
+
+pub(crate) fn download_poll_interval(
+    tray_idle: bool,
+    active_count: usize,
+    web_server_running: bool,
+) -> Option<Duration> {
+    if !tray_idle {
+        Some(if active_count > 0 {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(4)
+        })
+    } else if web_server_running {
+        Some(Duration::from_secs(30))
+    } else {
+        None
     }
 }
 
@@ -4156,45 +4540,45 @@ mod tests {
     #[test]
     fn tray_tooltip_formats() {
         // 空闲：无视传入速度（无任务时总速度无意义）
-        assert_eq!(format_tray_tooltip(0, 0, None), "云析 YunX · 空闲");
-        assert_eq!(format_tray_tooltip(0, 9_000_000, None), "云析 YunX · 空闲");
+        assert_eq!(format_tray_tooltip(0, 0, None), "云析 · 空闲");
+        assert_eq!(format_tray_tooltip(0, 9_000_000, None), "云析 · 空闲");
         // 单任务但暂无速度（等待/排队）：省略速度段，不出「· —」噪音
-        assert_eq!(format_tray_tooltip(1, 0, None), "云析 YunX · 1 个进行中");
+        assert_eq!(format_tray_tooltip(1, 0, None), "云析 · 1 个进行中");
         // 多任务 + 速度：复用 fmt_speed 的 1024 进制格式
         assert_eq!(
             format_tray_tooltip(3, 19_335_000, None),
-            "云析 YunX · 3 个进行中 · 18.4 MB/s"
+            "云析 · 3 个进行中 · 18.4 MB/s"
         );
         assert_eq!(
             format_tray_tooltip(1, 5_242_880, None),
-            "云析 YunX · 1 个进行中 · 5.0 MB/s"
+            "云析 · 1 个进行中 · 5.0 MB/s"
         );
         // 关机倒计时：秒级（<60s）逐秒诚实展示
         assert_eq!(
             format_tray_tooltip(1, 1_000, Some(45)),
-            "云析 YunX · 1 个进行中 · 1000 B/s · 将在 45 秒后关机"
+            "云析 · 1 个进行中 · 1000 B/s · 将在 45 秒后关机"
         );
         // 分钟级向上取整（60s→1 分、61s/90s→2 分）；空闲态也可叠加倒计时
         assert_eq!(
             format_tray_tooltip(0, 0, Some(60)),
-            "云析 YunX · 空闲 · 将在 1 分后关机"
+            "云析 · 空闲 · 将在 1 分后关机"
         );
         assert_eq!(
             format_tray_tooltip(0, 0, Some(61)),
-            "云析 YunX · 空闲 · 将在 2 分后关机"
+            "云析 · 空闲 · 将在 2 分后关机"
         );
         assert_eq!(
             format_tray_tooltip(0, 0, Some(90)),
-            "云析 YunX · 空闲 · 将在 2 分后关机"
+            "云析 · 空闲 · 将在 2 分后关机"
         );
         // 更长倒计时升为「H 时 M 分」
         assert_eq!(
             format_tray_tooltip(0, 0, Some(7_200)),
-            "云析 YunX · 空闲 · 将在 2 时 0 分后关机"
+            "云析 · 空闲 · 将在 2 时 0 分后关机"
         );
         // 无倒计时 / 已到期（0 或负）不拼尾缀
-        assert_eq!(format_tray_tooltip(0, 0, Some(0)), "云析 YunX · 空闲");
-        assert_eq!(format_tray_tooltip(2, 512, None), "云析 YunX · 2 个进行中 · 512 B/s");
+        assert_eq!(format_tray_tooltip(0, 0, Some(0)), "云析 · 空闲");
+        assert_eq!(format_tray_tooltip(2, 512, None), "云析 · 2 个进行中 · 512 B/s");
     }
 
     /// #5：Tooltip 仅在内容变化时更新——同输入重复计算结果稳定（update() 的
@@ -4258,6 +4642,178 @@ mod tests {
             "ffplayDetected": "/opt/homebrew/bin/ffplay",
         })));
         assert_eq!(app.ffplay_path_draft, "/custom/ffplay");
+    }
+
+    #[test]
+    fn clear_ui_caches_releases_view_caches_and_transients() {
+        let mut app = make_demo_app(Tab::Drive, false, false);
+        let rows = views::drive::take_rows(&mut app);
+        views::drive::return_rows(&mut app, rows);
+        let srows = views::resolve::take_share_rows(&mut app);
+        views::resolve::return_share_rows(&mut app, srows);
+        app.drive_table_selected = Some(0);
+        app.share_table_selected = Some(1);
+        app.announcements.push(AnnouncementItem {
+            id: "1".into(),
+            title: "t".into(),
+            summary: "s".into(),
+            publish_at: None,
+            is_pinned: false,
+            read: false,
+        });
+        app.direct_link_result = Some(DirectLinkResult {
+            ok: true,
+            error: None,
+            url: "https://example.com".into(),
+            filename: "f".into(),
+            size: 1,
+            is_hls: false,
+            headers: HashMap::new(),
+        });
+        app.github_result = Some(GithubResolveResult {
+            ok: true,
+            repo: "a/b".into(),
+            ..Default::default()
+        });
+        app.plugin_result = Some((
+            "demo".into(),
+            PluginParseResult {
+                ok: true,
+                title: "t".into(),
+                links: Vec::new(),
+                error: String::new(),
+            },
+        ));
+        app.magnet_info = Some(MagnetInfo {
+            resolve_id: "r1".into(),
+            name: "m".into(),
+            files: Vec::new(),
+            total_length: 0,
+            single_file: true,
+        });
+        app.magnet_selected.insert(0);
+        app.show_magnet_modal = true;
+        app.video_result = Some(VideoParseResult {
+            ok: true,
+            title: "v".into(),
+            ..Default::default()
+        });
+        app.clipboard_suggestion = Some("https://pan.quark.cn/s/abc".into());
+
+        app.clear_ui_caches();
+        assert!(app.drive_view_cache.rows.is_empty());
+        assert!(app.share_view_cache.rows.is_empty());
+        assert!(app.announcements.is_empty());
+        assert!(app.direct_link_result.is_none());
+        assert!(app.github_result.is_none());
+        assert!(app.plugin_result.is_none());
+        assert!(app.magnet_info.is_none());
+        assert!(app.magnet_selected.is_empty());
+        assert!(!app.show_magnet_modal);
+        assert!(app.video_result.is_none());
+        assert!(app.clipboard_suggestion.is_none());
+        assert_eq!(app.drive_table_selected, None);
+        assert_eq!(app.share_table_selected, None);
+    }
+
+    #[test]
+    fn autostart_stale_completion_is_ignored_and_error_rolls_back_to_committed() {
+        let mut app = YunxApp::base_empty();
+        app.autostart_seq = 2;
+        app.launch_at_login = false;
+        app.autostart_committed = false;
+        app.autostart_pending_toggle = true;
+
+        app.handle_msg(AppMsg::AutostartSetDone {
+            seq: 1,
+            enabled: true,
+            result: Ok(()),
+        });
+        assert!(!app.launch_at_login);
+        assert!(app.pending_toasts.is_empty());
+        assert!(app.autostart_pending_toggle);
+
+        app.handle_msg(AppMsg::AutostartSetDone {
+            seq: 2,
+            enabled: false,
+            result: Ok(()),
+        });
+        assert!(!app.launch_at_login);
+        assert!(!app.autostart_committed);
+        assert!(!app.autostart_pending_toggle);
+        assert_eq!(app.pending_toasts.len(), 1);
+
+        app.autostart_seq = 3;
+        app.launch_at_login = true;
+        app.autostart_pending_toggle = true;
+        app.handle_msg(AppMsg::AutostartSetDone {
+            seq: 3,
+            enabled: true,
+            result: Err("denied".into()),
+        });
+        assert!(!app.launch_at_login);
+        assert!(!app.autostart_committed);
+        assert!(!app.autostart_pending_toggle);
+    }
+
+    #[test]
+    fn sync_tray_residence_drains_pending_toasts_when_windowless() {
+        let mut app = YunxApp::base_empty();
+        app.push_toast("t1", ToastKind::Info);
+        app.push_toast("t2", ToastKind::Success);
+        app.sync_tray_residence(false, false);
+        assert_eq!(app.pending_toasts.len(), 2);
+        app.sync_tray_residence(true, false);
+        assert!(app.pending_toasts.is_empty());
+    }
+
+    #[test]
+    fn download_poll_interval_covers_active_fg_and_tray_webui_heartbeat() {
+        assert_eq!(
+            download_poll_interval(false, 2, false),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            download_poll_interval(false, 0, false),
+            Some(Duration::from_secs(4))
+        );
+        assert_eq!(
+            download_poll_interval(true, 0, true),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(download_poll_interval(true, 0, false), None);
+    }
+
+    #[test]
+    fn list_reload_messages_clear_table_selection() {
+        let mut app = YunxApp::base_empty();
+        app.drive_platform = "quark".into();
+        app.drive_table_selected = Some(0);
+        app.share_table_selected = Some(1);
+
+        app.handle_msg(AppMsg::CloudListLoaded {
+            platform: "quark".into(),
+            push_crumb: None,
+            result: Ok(yunx_core::CloudListResult {
+                ok: true,
+                ..Default::default()
+            }),
+        });
+        assert_eq!(app.drive_table_selected, None);
+
+        app.handle_msg(AppMsg::ShareResolved(Ok(ShareDetail {
+            ok: true,
+            ..Default::default()
+        })));
+        assert_eq!(app.share_table_selected, None);
+
+        app.share_table_selected = Some(2);
+        app.handle_msg(AppMsg::ShareSubdirLoaded {
+            dir_fid: "d1".into(),
+            name: "sub".into(),
+            files: Ok(Vec::new()),
+        });
+        assert_eq!(app.share_table_selected, None);
     }
 
     #[test]

@@ -5675,6 +5675,8 @@ dependencies = [
  "cpui-desktop",
  "cpui-notify",
  "dirs",
+ "libc",
+ "objc2 0.6.5",
  "open",
  "png",
  "serde",
