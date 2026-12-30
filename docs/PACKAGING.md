@@ -15,9 +15,9 @@
 
 | 平台标签 | Rust Target Triple | 编译工具链 | ABI / 版本下限 | 安装包格式 | 内置 `aria2-next v3.1.5` 来源 |
 | --- | --- | --- | --- | --- | --- |
-| `linux-x86_64` | `x86_64-unknown-linux-gnu.2.35` | `cargo-zigbuild` + Zig | `GLIBC ≤ 2.35` | `.tar.gz` | 官方 Release |
-| `linux-arm64` | `aarch64-unknown-linux-gnu` | `clang` + `lld` + ARM64 sysroot | `GLIBC ≤ 2.36` | `.tar.gz` | 官方 Release |
-| `linux-loongarch64` | `loongarch64-unknown-linux-gnu` | Zig 0.17 + Loong64 sysroot | `GLIBC ≤ 2.38`（新世界 LP64D） | `.tar.gz` | 本地 Zig 编译（[脚本](../scripts/build-aria2-next-loong64.sh)） |
+| `linux-x86_64` | `x86_64-unknown-linux-gnu.2.35` | `cargo-zigbuild` + Zig | `GLIBC ≤ 2.35`（零 sysroot） | `.tar.gz` | 官方 Release |
+| `linux-arm64` | `aarch64-unknown-linux-gnu.2.35` | `cargo-zigbuild` + Zig | `GLIBC ≤ 2.35`（零 sysroot） | `.tar.gz` | 官方 Release |
+| `linux-loongarch64` | `loongarch64-unknown-linux-gnu.2.38` | `cargo-zigbuild` + Zig | `GLIBC ≤ 2.38`（新世界 LP64D，零 sysroot） | `.tar.gz` | 本地 Zig 编译（[脚本](../scripts/build-aria2-next-loong64.sh)） |
 | `windows-x86_64` | `x86_64-pc-windows-gnu` | `cargo-zigbuild` + Zig | 零 MinGW 外部运行时 DLL | `.zip` | 官方 Release |
 | `macos-arm64` | `aarch64-apple-darwin` | `cargo-zigbuild` + `MacOSX14.5.sdk` | macOS ≥ 13.0，带 `LC_CODE_SIGNATURE` | `.dmg`（HFS+ UDIF） | 官方 Release |
 | `macos-x86_64` | `x86_64-apple-darwin` | `cargo-zigbuild` + `MacOSX14.5.sdk` | macOS ≥ 13.0 | `.dmg`（HFS+ UDIF） | 官方 Release |
@@ -473,10 +473,34 @@ rm -rf "$VERIFY"
 
 ---
 
-## 七、本地发包 vs 上传 GitHub Release
+## 七、Tag 触发 6 平台 GitHub Actions CI 与本地回退
 
-- **日常开发 / 单端自测**：只打包到 `dist/`（已被 `.gitignore` 忽略，不提交到 Git），**不要**触发 GitHub Actions，也**不要**在未经确认的情况下推送 Release。
-- **正式发布 / 替换已有 Release 资产**（仅在明确要求发版时执行）：
+仓库已内置 [`.github/workflows/release-cross.yml`](../.github/workflows/release-cross.yml)，全部 6 个目标均在单倍计费的 `ubuntu-24.04` runner 上通过 `cargo-zigbuild`（零 sysroot）交叉编译并打包：
+
+- **严格仅 Tag 触发（零日常 CI 额度消耗）**：仅在推送 `v*` tag 或手动 `workflow_dispatch` 时运行；普通分支推送与 PR **不会**触发编译。
+- **4 层缓存**：macOS SDK（Layer 1）、`aria2-next` 预下载/龙芯编译产物与 `libdmg-hfsplus` `dmg` 工具（Layer 2）、`Swatinem/rust-cache@v2`（Layer 3）以及 `~/.cache/zig` + `~/.cache/cargo-zigbuild`（Layer 4）。
+- **并发与校验闭环**：`preflight`（`cargo test --workspace` + `yunx-cli smoke` + 依赖红线 + 子仓库干净度）与 6 路矩阵 `build` 并行执行；无 checkout 的 `release` job 汇总生成并自检 `SHA256SUMS.txt`、校验 13 个产物齐全后，仅在 `v*` tag 下自动发布 GitHub Release（含 `-alpha`/`-beta`/`-rc` 自动标为 `--prerelease`）。
+- **与本地共用同一构建脚本**：CI 与本地回退统一调用 [scripts/cross/build-target.sh](../scripts/cross/build-target.sh) 与 [scripts/cross/audit_binary.py](../scripts/cross/audit_binary.py)。
+
+```bash
+# 本地单目标回退（与 CI 行为完全一致；本地自动限核 nice/ionice）
+bash scripts/cross/build-target.sh \
+  --target linux-x86_64 \
+  --version v1.3.4-rust.2 \
+  --aria2-bin "$ARIA_DIR/aria2-next-3.1.5-linux-x86_64" \
+  --audit
+
+# 手动触发 CI 编译全部或部分目标（不发布 Release）
+gh workflow run release-cross.yml -R dwdcth/YunX-Rs -f targets=linux-x86_64,windows-x86_64
+
+# 推送 v* Tag 触发全量 6 平台编译并自动发布 GitHub Release
+git tag v1.3.4-rust.2 && git push origin v1.3.4-rust.2
+```
+
+### 本地发包 vs 上传 GitHub Release
+
+- **日常开发 / 单端自测**：只打包到 `dist/`（已被 `.gitignore` 忽略，不提交到 Git），**不要**推送 `v*` tag，也**不要**在未经确认的情况下推送 Release。
+- **手动上传/替换 Release 资产**（仅在明确要求本地发版时执行）：
 
 ```bash
 TAG="v1.3.4-rust.1"

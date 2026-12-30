@@ -63,8 +63,19 @@ done
 
 HALF="$(( NPROC / 2 ))"
 [ "$HALF" -lt 1 ] && HALF=1
-[ -z "$JOBS" ] && JOBS="$HALF"
-[ -z "$CPUS" ] && CPUS="$JOBS"
+
+IS_CI=0
+if [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ] || [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+  IS_CI=1
+fi
+
+if [ "$IS_CI" -eq 1 ] && [ -z "$JOBS" ] && [ -z "$CPUS" ]; then
+  JOBS="$NPROC"
+  CPUS=0
+else
+  [ -z "$JOBS" ] && JOBS="$HALF"
+  [ -z "$CPUS" ] && CPUS="$JOBS"
+fi
 [ "$CPUS" -gt "$NPROC" ] && CPUS="$NPROC"
 
 VER_NO_V="${VERSION#v}"
@@ -75,11 +86,13 @@ BUILD_DIR="${WORK_DIR}/build-loong64"
 TOOLS_DIR="${WORK_DIR}/tools-loong64"
 
 PREFIX=()
-if command -v ionice >/dev/null 2>&1; then
-  PREFIX+=(ionice -c 3)
-fi
-if command -v nice >/dev/null 2>&1; then
-  PREFIX+=(nice -n 10)
+if [ "$IS_CI" -eq 0 ]; then
+  if command -v ionice >/dev/null 2>&1; then
+    PREFIX+=(ionice -c 3)
+  fi
+  if command -v nice >/dev/null 2>&1; then
+    PREFIX+=(nice -n 10)
+  fi
 fi
 if [ "$CPUS" -gt 0 ] && [ "$CPUS" -lt "$NPROC" ] && command -v taskset >/dev/null 2>&1; then
   PREFIX+=(taskset -c "0-$((CPUS - 1))")
@@ -88,6 +101,7 @@ fi
 echo "=== aria2-next LoongArch64 Cross-Build (Zig) ==="
 echo "  repo      : ${ARIA2_REPO} (${VERSION})"
 echo "  target    : loongarch64-linux-gnu.${GLIBC_VER}"
+echo "  mode      : $([ "$IS_CI" -eq 1 ] && echo CI || echo local)"
 echo "  work_dir  : ${WORK_DIR}"
 echo "  out_path  : ${OUT_PATH}"
 echo "  parallel  : jobs=${JOBS}, cpus=$([ "$CPUS" -gt 0 ] && echo "$CPUS" || echo unlimited)"

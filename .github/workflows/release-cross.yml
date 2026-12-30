@@ -1,0 +1,407 @@
+# Tag-only 6-platform Zig-First cross-compilation & release workflow.
+# Builds all 6 targets on single-multiplier ubuntu-24.04 runners using cargo-zigbuild:
+#   windows-x86_64 | linux-x86_64 | linux-arm64 | linux-loongarch64 | macos-arm64 | macos-x86_64
+#
+# Strict trigger policy: runs ONLY on `v*` tag pushes or manual `workflow_dispatch`.
+# Branch pushes and pull requests never trigger builds.
+name: Cross-Compile Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "Targets to build (all, or comma-separated: linux-x86_64,linux-arm64,linux-loongarch64,windows-x86_64,macos-arm64,macos-x86_64)"
+        required: false
+        default: "all"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  RUST_VER: "1.101.0"
+  ZIG_VER: "0.17.0"
+  ZIGBUILD_VER: "0.25.1"
+  MACOSX_SDK_VER: "14.5"
+  MACOS_MIN: "13.0"
+  ARIA2_VER: "v3.1.5"
+  LIBDMG_REV: "1cc791e4173da9cb0b0cc16c5a1aaa25d5eb5efa"
+  CROSS_CACHE_DIR: ${{ runner.temp }}/yunx-cross-cache
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.resolve.outputs.matrix }}
+      is_full_matrix: ${{ steps.resolve.outputs.is_full_matrix }}
+    steps:
+      - name: Resolve target matrix
+        id: resolve
+        env:
+          REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.targets || 'all' }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          all_targets = [
+              {
+                  "label": "linux-x86_64",
+                  "rust_target": "x86_64-unknown-linux-gnu",
+                  "os_kind": "linux",
+                  "aria2_asset": "aria2-next-3.1.5-linux-x86_64",
+              },
+              {
+                  "label": "linux-arm64",
+                  "rust_target": "aarch64-unknown-linux-gnu",
+                  "os_kind": "linux",
+                  "aria2_asset": "aria2-next-3.1.5-linux-aarch64",
+              },
+              {
+                  "label": "linux-loongarch64",
+                  "rust_target": "loongarch64-unknown-linux-gnu",
+                  "os_kind": "linux",
+                  "aria2_asset": "build-loong64",
+              },
+              {
+                  "label": "windows-x86_64",
+                  "rust_target": "x86_64-pc-windows-gnu",
+                  "os_kind": "windows",
+                  "aria2_asset": "aria2-next-3.1.5-windows-x86_64.exe",
+              },
+              {
+                  "label": "macos-arm64",
+                  "rust_target": "aarch64-apple-darwin",
+                  "os_kind": "macos",
+                  "aria2_asset": "aria2-next-3.1.5-macos-arm64",
+              },
+              {
+                  "label": "macos-x86_64",
+                  "rust_target": "x86_64-apple-darwin",
+                  "os_kind": "macos",
+                  "aria2_asset": "aria2-next-3.1.5-macos-x86_64",
+              },
+          ]
+
+          req = (os.environ.get("REQUESTED") or "all").strip()
+          if req == "all":
+              selected = all_targets
+          else:
+              by_label = {t["label"]: t for t in all_targets}
+              selected = []
+              seen = set()
+              for part in req.split(","):
+                  label = part.strip()
+                  if not label:
+                      continue
+                  if label not in by_label:
+                      raise SystemExit(
+                          f"Unknown target '{label}'. Expected one of: {', '.join(by_label)}"
+                      )
+                  if label not in seen:
+                      seen.add(label)
+                      selected.append(by_label[label])
+              if not selected:
+                  raise SystemExit("No targets selected.")
+
+          is_full = len(selected) == len(all_targets)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={json.dumps(selected, separators=(',', ':'))}\n")
+              fh.write(f"is_full_matrix={'true' if is_full else 'false'}\n")
+          print("Selected targets:", ", ".join(t["label"] for t in selected))
+          PY
+
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VER }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: preflight-${{ env.RUST_VER }}
+
+      - name: Run tests, smoke check, and redline audits
+        run: |
+          set -euo pipefail
+          cargo test --workspace
+          cargo run -p yunx-cli -- smoke
+          ! cargo tree --workspace | grep -E "openssl-sys|native-tls"
+          test "$(cargo tree --workspace -i libsqlite3-sys 2>/dev/null | grep -c '^libsqlite3-sys')" -eq 1
+          ! cargo tree -p yunx-web | grep -E "cpui|libloading"
+          ! cargo tree -p yunx-cli | grep -E "axum|cpui|libloading"
+          test -z "$(git -C upstream/YunX-Desktop status --porcelain)"
+          test -z "$(git -C vendor/BaiduPCS-Rust status --porcelain)"
+
+  build:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Install Rust toolchain & target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VER }}
+          targets: ${{ matrix.rust_target }}
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VER }}
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild@${{ env.ZIGBUILD_VER }}
+
+      - name: Log toolchain versions
+        run: |
+          rustc -vV
+          zig version
+          cargo-zigbuild --version
+
+      # Layer 1: MacOSX14.5.sdk (macOS targets only)
+      - name: Cache MacOSX SDK
+        if: matrix.os_kind == 'macos'
+        id: macos-sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CROSS_CACHE_DIR }}/MacOSX${{ env.MACOSX_SDK_VER }}.sdk
+          key: macos-sdk-${{ env.MACOSX_SDK_VER }}
+
+      - name: Download & verify MacOSX SDK on cache miss
+        if: matrix.os_kind == 'macos' && steps.macos-sdk-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${CROSS_CACHE_DIR}"
+          tmp_dl="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dl"' EXIT
+          gh release download "${MACOSX_SDK_VER}" --repo joseluisq/macosx-sdks -D "$tmp_dl" --clobber
+          (cd "$tmp_dl" && grep "MacOSX${MACOSX_SDK_VER}.sdk.tar.xz" sha256sum.txt | sha256sum -c -)
+          tar -xf "$tmp_dl/MacOSX${MACOSX_SDK_VER}.sdk.tar.xz" -C "${CROSS_CACHE_DIR}"
+
+      # Layer 2a: Bundled aria2-next binary (official download for 5 targets, Zig build for loongarch64)
+      - name: Cache official aria2-next
+        if: matrix.aria2_asset != 'build-loong64'
+        id: aria2-dl-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CROSS_CACHE_DIR }}/aria2-next
+          key: aria2-next-${{ env.ARIA2_VER }}-${{ matrix.label }}
+
+      - name: Download & verify official aria2-next on cache miss
+        if: matrix.aria2_asset != 'build-loong64' && steps.aria2-dl-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARIA2_ASSET: ${{ matrix.aria2_asset }}
+        run: |
+          set -euo pipefail
+          ver_no_v="${ARIA2_VER#v}"
+          mkdir -p "${CROSS_CACHE_DIR}/aria2-next"
+          tmp_dl="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dl"' EXIT
+          gh release download "${ARIA2_VER}" --repo AnInsomniacy/aria2-next \
+            -p "${ARIA2_ASSET}" \
+            -p "aria2-next-${ver_no_v}-checksums.sha256" \
+            -D "$tmp_dl" --clobber
+          (
+            cd "$tmp_dl"
+            grep -E "(^|[[:space:]])(\./)?${ARIA2_ASSET}$" "aria2-next-${ver_no_v}-checksums.sha256" > "${ARIA2_ASSET}.sha256"
+            test -s "${ARIA2_ASSET}.sha256"
+            sha256sum -c "${ARIA2_ASSET}.sha256"
+          )
+          cp "$tmp_dl/${ARIA2_ASSET}" "${CROSS_CACHE_DIR}/aria2-next/${ARIA2_ASSET}"
+          if [ "${{ matrix.os_kind }}" != "windows" ]; then
+            chmod 0755 "${CROSS_CACHE_DIR}/aria2-next/${ARIA2_ASSET}"
+          fi
+
+      - name: Cache LoongArch64 aria2-next
+        if: matrix.aria2_asset == 'build-loong64'
+        id: aria2-loong-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CROSS_CACHE_DIR }}/aria2-next
+          key: aria2-next-${{ env.ARIA2_VER }}-loongarch64-glibc2.38-zig${{ env.ZIG_VER }}-${{ hashFiles('scripts/build-aria2-next-loong64.sh') }}
+
+      - name: Build LoongArch64 aria2-next on cache miss
+        if: matrix.aria2_asset == 'build-loong64' && steps.aria2-loong-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build pkg-config
+          ver_no_v="${ARIA2_VER#v}"
+          mkdir -p "${CROSS_CACHE_DIR}/aria2-next"
+          bash scripts/build-aria2-next-loong64.sh \
+            --version "${ARIA2_VER}" \
+            --glibc 2.38 \
+            --work-dir "${RUNNER_TEMP}/aria2-loong64-work" \
+            --out "${CROSS_CACHE_DIR}/aria2-next/aria2-next-${ver_no_v}-linux-loongarch64"
+
+      # Layer 2b: macOS DMG packaging tools (macOS targets only)
+      - name: Cache libdmg-hfsplus dmg binary
+        if: matrix.os_kind == 'macos'
+        id: dmg-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CROSS_CACHE_DIR }}/dmg-tools
+          key: libdmg-hfsplus-${{ env.LIBDMG_REV }}-${{ runner.os }}
+
+      - name: Install macOS DMG packaging dependencies
+        if: matrix.os_kind == 'macos'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          pkgs=(xorriso p7zip-full python3-pil)
+          if [ "${{ steps.dmg-cache.outputs.cache-hit }}" != "true" ]; then
+            pkgs+=(zlib1g-dev)
+          fi
+          sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+
+      - name: Build libdmg-hfsplus dmg on cache miss
+        if: matrix.os_kind == 'macos' && steps.dmg-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          tmp_src="$(mktemp -d)"
+          trap 'rm -rf "$tmp_src"' EXIT
+          git clone https://github.com/fanquake/libdmg-hfsplus.git "$tmp_src/src"
+          git -C "$tmp_src/src" checkout "${LIBDMG_REV}"
+          cmake -S "$tmp_src/src" -B "$tmp_src/build" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$tmp_src/build" --parallel
+          mkdir -p "${CROSS_CACHE_DIR}/dmg-tools/bin"
+          install -m 0755 "$tmp_src/build/dmg/dmg" "${CROSS_CACHE_DIR}/dmg-tools/bin/dmg"
+
+      # Layer 3: Rust Cargo registry & target artifacts
+      - name: Cache Cargo & target artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.label }}-${{ env.RUST_VER }}
+          cache-targets: true
+
+      # Layer 4: Zig & cargo-zigbuild shim caches
+      - name: Cache Zig & cargo-zigbuild
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/zig
+            ~/.cache/cargo-zigbuild
+          key: zig-cache-${{ runner.os }}-${{ matrix.label }}-${{ env.ZIG_VER }}-zb-${{ env.ZIGBUILD_VER }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            zig-cache-${{ runner.os }}-${{ matrix.label }}-${{ env.ZIG_VER }}-zb-${{ env.ZIGBUILD_VER }}-
+
+      - name: Build, audit & package ${{ matrix.label }}
+        env:
+          TARGET_LABEL: ${{ matrix.label }}
+          OS_KIND: ${{ matrix.os_kind }}
+          ARIA2_ASSET: ${{ matrix.aria2_asset }}
+        run: |
+          set -euo pipefail
+          ver="${GITHUB_REF_NAME//\//-}"
+          ver_no_v="${ARIA2_VER#v}"
+          if [ "${ARIA2_ASSET}" = "build-loong64" ]; then
+            aria2_bin="${CROSS_CACHE_DIR}/aria2-next/aria2-next-${ver_no_v}-linux-loongarch64"
+          else
+            aria2_bin="${CROSS_CACHE_DIR}/aria2-next/${ARIA2_ASSET}"
+          fi
+          extra_args=()
+          if [ "${OS_KIND}" = "macos" ]; then
+            extra_args+=(
+              --sdk "${CROSS_CACHE_DIR}/MacOSX${MACOSX_SDK_VER}.sdk"
+              --macos-min "${MACOS_MIN}"
+              --dmg-bin "${CROSS_CACHE_DIR}/dmg-tools/bin/dmg"
+            )
+          fi
+          rm -rf dist
+          bash scripts/cross/build-target.sh \
+            --target "${TARGET_LABEL}" \
+            --version "${ver}" \
+            --aria2-bin "${aria2_bin}" \
+            --out-dir dist \
+            --audit \
+            "${extra_args[@]}"
+
+      - name: Upload per-target artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.label }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: [plan, preflight, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate & verify SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum yunx-* | sort -k2 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            count="$(find . -maxdepth 1 -type f | wc -l)"
+            echo "Total release files: ${count}"
+            test "$count" -eq 13
+          fi
+
+      - name: Upload combined dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yunx-dist-${{ github.ref_name }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          extra_flags=()
+          if [[ "$tag" =~ -(alpha|beta|rc) ]]; then
+            extra_flags+=(--prerelease)
+          fi
+          if gh release view "$tag" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* -R "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "$tag" dist/* \
+              -R "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "YunX-Rs ${tag}" \
+              --generate-notes \
+              "${extra_flags[@]}"
+          fi
