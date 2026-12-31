@@ -897,16 +897,24 @@ fn redact_preview_log(line: &str) -> String {
     }
     out.push_str(rest);
 
-    // 对可能出现的敏感头/键值对做掩码
+    // 对可能出现的敏感头/键值对做掩码（连同 Bearer/Basic/token 认证方案与凭证一起遮蔽 #331）
     let lower = out.to_ascii_lowercase();
     for secret in [
         "cookie:",
+        "cookie=",
         "authorization:",
+        "authorization=",
         "bduss=",
         "__puus=",
         "__pus=",
         "stoken=",
         "access_token=",
+        "refresh_token=",
+        "captcha_token=",
+        "rmkey=",
+        "signature=",
+        "sign=",
+        "token=",
     ] {
         if let Some(pos) = lower.find(secret) {
             let prefix = &out[..pos + secret.len()];
@@ -973,6 +981,20 @@ mod tests {
         let cookie_line = "Header Cookie: BDUSS=supersecret; __puus=abc";
         let masked = redact_preview_log(cookie_line);
         assert!(!masked.contains("supersecret"), "不应泄露 Cookie: {masked}");
+
+        let bearer_line = "Authorization: Bearer secret123";
+        let masked_b = redact_preview_log(bearer_line);
+        assert!(!masked_b.contains("secret123") && !masked_b.contains("Bearer"));
+
+        let basic_line = "authorization=Basic dXNlcjpwYXNz refresh_token=tok9";
+        let masked_basic = redact_preview_log(basic_line);
+        assert!(!masked_basic.contains("dXNlcjpwYXNz") && !masked_basic.contains("Basic"));
+
+        let refresh_line = "payload refresh_token=tok999";
+        assert!(!redact_preview_log(refresh_line).contains("tok999"));
+
+        let tok_line = "param token=abc123";
+        assert!(!redact_preview_log(tok_line).contains("abc123"));
     }
 
     #[test]

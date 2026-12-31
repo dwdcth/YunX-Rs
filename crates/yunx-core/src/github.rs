@@ -28,17 +28,20 @@ pub mod github_token_store {
         (!plain.trim().is_empty()).then(|| plain)
     }
 
-    /// 设置/更新 Token；传 None 或空串则清除。返回是否确实写入成功。
+    /// 设置/更新 Token；传 None 或空串则清除。无论增删改均清空缓存防跨账号串号。
+    /// 返回是否确实写入成功。
     pub fn set_token(token: Option<&str>) -> bool {
         let prefs = crate::kv::named("misc");
         let trimmed = token.unwrap_or("").trim().to_string();
         if trimmed.is_empty() {
             prefs.remove(KEY_TOKEN);
+            super::response_cache::clear();
             return true;
         }
         match crate::security::FileCredentialCipher::new().encrypt(&trimmed, PURPOSE) {
             Ok(enc) => {
                 prefs.put(KEY_TOKEN, &enc);
+                super::response_cache::clear();
                 true
             }
             // 加密失败（密钥暂时不可用）：保留原值，不要覆盖成空
@@ -153,6 +156,8 @@ pub struct GitHubAsset {
     pub name: String,
     pub size: i64,
     pub download_url: String,
+    /// GitHub API 资产端点（私有仓库直连下载用，不走镜像）。
+    pub api_url: String,
 }
 
 /// 一个 Release。
@@ -184,6 +189,7 @@ fn parse_release(o: &Value) -> GitHubRelease {
                     name: jstr(a, "name"),
                     size: a.get("size").and_then(Value::as_i64).unwrap_or(0),
                     download_url: jstr(a, "browser_download_url"),
+                    api_url: jstr(a, "url"),
                 })
                 .collect()
         })
@@ -197,11 +203,86 @@ fn parse_release(o: &Value) -> GitHubRelease {
     }
 }
 
+/// Token SHA-256 指纹：拼入缓存 key，换/清 Token 后旧缓存绝不串号。
+pub fn token_fingerprint() -> String {
+    match github_token_store::get_token() {
+        Some(token) if !token.trim().is_empty() => {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(token.as_bytes()))
+        }
+        _ => "anon".to_string(),
+    }
+}
+
+/// 仅对 `https://api.github.com/repos/...`（443 端口）的下载请求返回运行时鉴权头。
+/// 凭证在请求期注入，不落盘到数据库或 URL；其余域（包括镜像站/CDN）一律返回空列表。
+pub fn github_download_auth_headers(url: &str, token: Option<&str>) -> Vec<(&'static str, String)> {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return Vec::new();
+    };
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some("api.github.com")
+        || parsed.port_or_known_default() != Some(443)
+        || !parsed.path().starts_with("/repos/")
+    {
+        return Vec::new();
+    }
+    let seg4 = parsed.path_segments().and_then(|mut s| s.nth(3));
+    let accept = match seg4 {
+        Some("contents") => "application/vnd.github.raw+json",
+        Some("releases") => "application/octet-stream",
+        _ => "application/vnd.github+json",
+    };
+    let mut headers = vec![
+        ("Accept", accept.to_string()),
+        ("User-Agent", "YunX".to_string()),
+    ];
+    if let Some(t) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        headers.push(("Authorization", format!("Bearer {t}")));
+    }
+    headers
+}
+
+/// 判断仓库是否为私有（无 Token 时直接返回 false 避免无谓请求；结果按 Token 指纹隔离缓存）。
+pub async fn is_private_repo(owner: &str, repo: &str) -> bool {
+    let Some(token) = github_token_store::get_token().filter(|s| !s.trim().is_empty()) else {
+        return false;
+    };
+    let fp = token_fingerprint();
+    let url = format!("https://api.github.com/repos/{owner}/{repo}");
+    let key = format!("repo:{owner}/{repo}:{fp}");
+    let raw = response_cache::get_or_fetch(&key, async {
+        let client = crate::http::api_client().await;
+        let resp = client
+            .get(&url)
+            .header("User-Agent", "YunX")
+            .header("Accept", "application/vnd.github+json")
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .ok()?;
+        match resp.status().as_u16() {
+            401 => {
+                // 不静默抹掉用户 Token（P2-4）：仅清缓存，保留 Token 供 UI 提示与手动重登
+                response_cache::clear();
+                None
+            }
+            code if !(200..300).contains(&code) => None,
+            _ => resp.text().await.ok(),
+        }
+    })
+    .await;
+    raw.and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|v| v.get("private").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
 /// 取仓库 Release 列表（带 Token 时限流 5000/h；镜像前缀只作用于下载直链，API 始终直连）。
 /// 网络失败 / HTTP 非 2xx / 仓库无 Release 均返回 Ok(None)（对齐 Kotlin 的 null 语义）。
 pub async fn get_releases(owner: &str, repo: &str) -> crate::ApiResult<Option<Vec<GitHubRelease>>> {
     let url = format!("https://api.github.com/repos/{owner}/{repo}/releases?per_page=100&page=1");
-    let key = format!("releases:{owner}/{repo}:1");
+    let key = format!("releases:{owner}/{repo}:1:{}", token_fingerprint());
+    let unauthorized = std::sync::atomic::AtomicBool::new(false);
     let raw = response_cache::get_or_fetch(&key, async {
         let client = crate::http::api_client().await;
         let mut req = client
@@ -216,10 +297,10 @@ pub async fn get_releases(owner: &str, repo: &str) -> crate::ApiResult<Option<Ve
         match resp.status().as_u16() {
             // 404 = 仓库无 Release（非错误）
             404 => None,
-            // 携带的 Token 被拒（连公开仓库的解析也会全量失败）：清掉 Token 恢复匿名访问
+            // 401 = Token 失效：仅清缓存并标记错误，不静默抹掉用户已保存的 Token（P2-4）
             401 => {
                 response_cache::clear();
-                github_token_store::set_token(None);
+                unauthorized.store(true, std::sync::atomic::Ordering::Relaxed);
                 None
             }
             // 限流（403）/ 5xx 等其余非 2xx：按失败缓存（短 TTL）
@@ -228,6 +309,9 @@ pub async fn get_releases(owner: &str, repo: &str) -> crate::ApiResult<Option<Ve
         }
     })
     .await;
+    if unauthorized.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("GitHub Token 已失效（HTTP 401），请重新配置或清除后重试".into());
+    }
     let Some(raw) = raw else {
         return Ok(None);
     };
@@ -365,8 +449,11 @@ pub mod github_mirror {
     }
 }
 
-/// 把 GitHub 直链按当前镜像前缀改写（无镜像时原样返回）。
+/// 把 GitHub 直链按当前镜像前缀改写（`api.github.com` 私有/API 端点始终直连不走镜像）。
 pub async fn apply_mirror_prefix(url: &str) -> String {
+    if url.starts_with("https://api.github.com/") {
+        return url.to_string();
+    }
     match github_mirror::current_prefix().await {
         Some(prefix) => format!("{prefix}{url}"),
         None => url.to_string(),
@@ -415,7 +502,7 @@ mod tests {
                 "prerelease": false,
                 "draft": false,
                 "assets": [
-                    { "name": "app.zip", "size": 12345, "browser_download_url": "https://github.com/a/b/releases/download/v1.2.0/app.zip" },
+                    { "name": "app.zip", "size": 12345, "browser_download_url": "https://github.com/a/b/releases/download/v1.2.0/app.zip", "url": "https://api.github.com/repos/a/b/releases/assets/42" },
                     { "name": "app.exe", "size": 99, "browser_download_url": "https://github.com/a/b/releases/download/v1.2.0/app.exe" }
                 ]
             }"#,
@@ -428,7 +515,9 @@ mod tests {
         assert_eq!(release.assets.len(), 2);
         assert_eq!(release.assets[0].name, "app.zip");
         assert_eq!(release.assets[0].size, 12345);
+        assert_eq!(release.assets[0].api_url, "https://api.github.com/repos/a/b/releases/assets/42");
         assert!(release.assets[1].download_url.ends_with("app.exe"));
+        assert_eq!(release.assets[1].api_url, "");
         // 空对象兜底
         let release = parse_release(&serde_json::json!({}));
         assert!(release.assets.is_empty());
@@ -444,5 +533,40 @@ mod tests {
             assert!(p.ends_with('/'), "prefix={p}");
         }
         assert_eq!(github_mirror::PRESETS[0], "https://v4.gh-proxy.org/");
+    }
+
+    #[test]
+    fn download_auth_headers_strictly_scoped_to_github_api_repos() {
+        let h_rel = github_download_auth_headers(
+            "https://api.github.com/repos/o/r/releases/assets/1",
+            Some("ghp_secret"),
+        );
+        assert!(h_rel.contains(&("Accept", "application/octet-stream".to_string())));
+        assert!(h_rel.contains(&("Authorization", "Bearer ghp_secret".to_string())));
+
+        let h_contents = github_download_auth_headers(
+            "https://api.github.com/repos/o/r/contents/a/b.txt",
+            Some("ghp_secret"),
+        );
+        assert!(h_contents.contains(&("Accept", "application/vnd.github.raw+json".to_string())));
+
+        let h_zip = github_download_auth_headers(
+            "https://api.github.com/repos/o/r/zipball/main",
+            Some("ghp_secret"),
+        );
+        assert!(h_zip.contains(&("Accept", "application/vnd.github+json".to_string())));
+
+        // 无 Token 时不附加 Authorization
+        let h_anon = github_download_auth_headers(
+            "https://api.github.com/repos/o/r/releases/assets/1",
+            None,
+        );
+        assert!(!h_anon.iter().any(|(k, _)| *k == "Authorization"));
+
+        // 拒绝 http、非 443 端口、非 /repos/、镜像域名
+        assert!(github_download_auth_headers("http://api.github.com/repos/o/r/zipball/main", Some("t")).is_empty());
+        assert!(github_download_auth_headers("https://api.github.com:8443/repos/o/r/zipball/main", Some("t")).is_empty());
+        assert!(github_download_auth_headers("https://api.github.com/user/repos", Some("t")).is_empty());
+        assert!(github_download_auth_headers("https://gh-proxy.org/https://api.github.com/repos/o/r/zipball/main", Some("t")).is_empty());
     }
 }

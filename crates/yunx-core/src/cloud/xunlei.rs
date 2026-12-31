@@ -861,6 +861,7 @@ fn parse_file_array(array: Option<&Value>) -> Vec<CloudFile> {
             pdir_fid: j_str(item, "parent_id"),
             fid_token: String::new(),
             modify_time: j_str(item, "modified_time"),
+            source_fid: String::new(),
         })
         .collect()
 }
@@ -1416,6 +1417,14 @@ pub fn share_url_from_location(location: &str) -> Option<String> {
     }
 }
 
+fn describe_kouling_http_error(code: u16) -> String {
+    if (500..=599).contains(&code) {
+        "口令解析服务暂时不可用，请稍后重试".to_string()
+    } else {
+        format!("口令解析失败（HTTP {code}）")
+    }
+}
+
 /// 迅雷中文口令（如「张三丰资源」）→ 带提取码的分享链接（免登录）。
 /// `ext.kouling_type == "share_page"` 时 `location` 就是带 `pwd` 的分享页地址（明文）；
 /// 没有对应资源时只返回 search_url，按「口令无效」抛出。
@@ -1434,7 +1443,7 @@ pub async fn parse_kouling(keyword: &str) -> crate::ApiResult<String> {
     let code = resp.status().as_u16();
     let body = resp.text().await.map_err(|e| e.to_string())?;
     if !(200..300).contains(&code) {
-        return Err(format!("口令解析失败（HTTP {code}）"));
+        return Err(describe_kouling_http_error(code));
     }
     let json: Value = serde_json::from_str(&body).map_err(|_| "口令解析失败：响应格式异常".to_string())?;
     let kouling_type = json.pointer("/ext/kouling_type").and_then(Value::as_str).unwrap_or_default();
@@ -1860,6 +1869,7 @@ mod tests {
                     pdir_fid: "0".to_string(),
                     fid_token: String::new(),
                     modify_time: "2026-01-01T00:00:00Z".to_string(),
+                    source_fid: String::new(),
                 })
                 .collect(),
             next_page_token: next.to_string(),
@@ -2163,5 +2173,12 @@ mod tests {
         assert!(files[1].isdir);
         assert_eq!(files[0].fsize, 100);
         assert!(parse_file_array(None).is_empty());
+    }
+
+    #[test]
+    fn kouling_http_5xx_returns_friendly_message() {
+        assert_eq!(describe_kouling_http_error(500), "口令解析服务暂时不可用，请稍后重试");
+        assert_eq!(describe_kouling_http_error(502), "口令解析服务暂时不可用，请稍后重试");
+        assert_eq!(describe_kouling_http_error(404), "口令解析失败（HTTP 404）");
     }
 }

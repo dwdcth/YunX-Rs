@@ -180,8 +180,15 @@ fn run_import(source_dir: &Path, target_dir: &Path) -> ImportResult {
         return res;
     }
 
-    let src_prefs = prefs_user_root().join("yunx");
     let node = prefs_node_name();
+    // 优先尝试原版 v1.3.5+ 的本地 FilePreferences（<source_dir>/prefs/yunx%2F*.properties，只读、绝不覆盖）
+    if let PlistImport::Imported(files) = import_file_preferences(source_dir, target_dir, &node) {
+        res.copied.extend(files);
+        res.prefs_copied = true;
+        return res;
+    }
+
+    let src_prefs = prefs_user_root().join("yunx");
     let dst_prefs = prefs_user_root().join(&node);
     if !src_prefs.is_dir() {
         // ~/.java/.userPrefs/yunx 不存在：回退尝试 macOS Java prefs plist（只读、绝不覆盖）
@@ -273,6 +280,180 @@ fn write_decision(target: &Path, note: &str) -> std::io::Result<()> {
         target.join(DECISION_MARKER),
         format!("decidedAt={ts}\nnote={note}\n"),
     )
+}
+
+// ---------------------------------------------------------------------------
+// 原版 v1.3.5+ FilePreferences (.properties) 只读导入
+// ---------------------------------------------------------------------------
+
+/// 解析 Java `.properties` 文本（支持 `#`/`!` 注释、行尾 `\` 续行、`=`/`:`/空白分隔与常见反转义）。
+fn parse_java_properties(text: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let mut lines = text.lines().peekable();
+    while let Some(first) = lines.next() {
+        let mut logical = String::from(first.trim_start());
+        if logical.is_empty() || logical.starts_with('#') || logical.starts_with('!') {
+            continue;
+        }
+        // 处理行尾奇数个 `\` 的续行
+        while logical.chars().rev().take_while(|&c| c == '\\').count() % 2 == 1 {
+            logical.pop();
+            if let Some(next) = lines.next() {
+                logical.push_str(next.trim_start());
+            } else {
+                break;
+            }
+        }
+        // 分离 key 与 value（忽略被 `\` 转义的分隔符）
+        let chars: Vec<char> = logical.chars().collect();
+        let mut sep = None;
+        let mut escaped = false;
+        for (i, &ch) in chars.iter().enumerate() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if matches!(ch, '=' | ':' | ' ' | '\t') {
+                sep = Some(i);
+                break;
+            }
+        }
+        let (raw_k, raw_v) = match sep {
+            Some(i) => {
+                let k: String = chars[..i].iter().collect();
+                let mut v_start = i;
+                while v_start < chars.len() && matches!(chars[v_start], ' ' | '\t') {
+                    v_start += 1;
+                }
+                if v_start < chars.len() && matches!(chars[v_start], '=' | ':') {
+                    v_start += 1;
+                }
+                while v_start < chars.len() && matches!(chars[v_start], ' ' | '\t') {
+                    v_start += 1;
+                }
+                let v: String = chars[v_start..].iter().collect();
+                (k, v)
+            }
+            None => (logical, String::new()),
+        };
+        let key = unescape_java_property(&raw_k);
+        if !key.is_empty() {
+            map.insert(key, unescape_java_property(&raw_v));
+        }
+    }
+    map
+}
+
+fn unescape_java_property(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('n') => out.push('\n'),
+            Some('f') => out.push('\u{000c}'),
+            Some('\\') => out.push('\\'),
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                if hex.len() == 4
+                    && let Ok(code) = u16::from_str_radix(&hex, 16)
+                {
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        // UTF-16 高代理：尝试向前合并紧随的 \uDC00..=\uDFFF 低代理（P2-5）
+                        let mut lookahead = chars.clone();
+                        if lookahead.next() == Some('\\')
+                            && lookahead.next() == Some('u')
+                        {
+                            let lo_hex: String = lookahead.by_ref().take(4).collect();
+                            if lo_hex.len() == 4
+                                && let Ok(lo) = u16::from_str_radix(&lo_hex, 16)
+                                && (0xDC00..=0xDFFF).contains(&lo)
+                                && let Some(decoded) = char::from_u32(
+                                    0x10000
+                                        + ((((code as u32) - 0xD800) << 10)
+                                            | ((lo as u32) - 0xDC00)),
+                                )
+                            {
+                                chars = lookahead;
+                                out.push(decoded);
+                                continue;
+                            }
+                        }
+                        out.push_str("\\u");
+                        out.push_str(&hex);
+                    } else if let Some(decoded) = char::from_u32(code as u32) {
+                        out.push(decoded);
+                    } else {
+                        out.push_str("\\u");
+                        out.push_str(&hex);
+                    }
+                } else {
+                    out.push_str("\\u");
+                    out.push_str(&hex);
+                }
+            }
+            Some(other) => out.push(other),
+            None => {}
+        }
+    }
+    out
+}
+
+/// 从 `<source_dir>/prefs/yunx%2F{settings,misc,xunlei_fp}.properties`（兼容未编码子目录）
+/// 只读导入到 `<dst_dir>/{name}.json`；绝不覆盖已有目标文件。
+fn import_file_preferences(source_dir: &Path, target_dir: &Path, node_prefix: &str) -> PlistImport {
+    let src_prefs_dir = source_dir.join("prefs");
+    if !src_prefs_dir.is_dir() {
+        return PlistImport::Skipped("source prefs directory absent".into());
+    }
+    let dst_dir = match std::env::var("YUNX_PREFS_USER_ROOT") {
+        Ok(root) if !root.trim().is_empty() => PathBuf::from(root).join(node_prefix),
+        _ => target_dir.join("prefs").join(node_prefix),
+    };
+    let mut written = Vec::new();
+    for name in PLIST_NODES {
+        let encoded = src_prefs_dir.join(format!("yunx%2F{name}.properties"));
+        let plain = src_prefs_dir.join("yunx").join(format!("{name}.properties"));
+        let src = if encoded.is_file() {
+            encoded
+        } else if plain.is_file() {
+            plain
+        } else {
+            continue;
+        };
+        let dst = dst_dir.join(format!("{name}.json"));
+        if dst.exists() {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&src) else {
+            continue;
+        };
+        let map = parse_java_properties(&text);
+        if map.is_empty() {
+            continue;
+        }
+        if let Some(parent) = dst.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            return plist_import_outcome(written, format!("创建 prefs 目录失败: {e}"));
+        }
+        let json_text = serde_json::to_string_pretty(&map).unwrap_or_else(|_| "{}".to_string());
+        let tmp = dst.with_extension("json.tmp");
+        if let Err(e) = std::fs::write(&tmp, json_text).and_then(|_| std::fs::rename(&tmp, &dst)) {
+            return plist_import_outcome(written, format!("写入 {name}.json 失败: {e}"));
+        }
+        written.push(format!("prefs/{node_prefix}/{name}.json"));
+    }
+    plist_import_outcome(written, "no FilePreferences nodes imported".into())
 }
 
 // ---------------------------------------------------------------------------
@@ -807,5 +988,75 @@ mod tests {
             "设置了独立 prefs 根时不应再写 <target>/prefs"
         );
         assert!(res.prefs_skip_reason.is_empty());
+    }
+
+    #[test]
+    fn java_properties_parsing_handles_escapes_unicode_and_continuations() {
+        let text = "\
+# comment
+! another comment
+dark_mode=2
+download_dir=C\\:\\\\Users\\\\demo\\\\Downloads
+unicode_name=\\u4e91\\u6790
+emoji=\\uD83D\\uDE00
+lone=\\uD83D
+multi_line=hello \\
+  world
+key\\=with\\:sep:val\\=ue
+";
+        let map = parse_java_properties(text);
+        assert_eq!(map.get("dark_mode").map(String::as_str), Some("2"));
+        assert_eq!(
+            map.get("download_dir").map(String::as_str),
+            Some("C:\\Users\\demo\\Downloads")
+        );
+        assert_eq!(map.get("unicode_name").map(String::as_str), Some("云析"));
+        assert_eq!(map.get("emoji").map(String::as_str), Some("😀"));
+        assert_eq!(map.get("lone").map(String::as_str), Some("\\uD83D"));
+        assert_eq!(map.get("multi_line").map(String::as_str), Some("hello world"));
+        assert_eq!(map.get("key=with:sep").map(String::as_str), Some("val=ue"));
+    }
+
+    #[test]
+    fn run_import_prefers_v135_file_preferences_without_overwriting() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        let fake_user_prefs = root.path().join("fake-user-prefs");
+        std::fs::create_dir_all(&fake_user_prefs).unwrap();
+        let src = root.path().join(".yunx-desktop");
+        let dst = root.path().join(".yunx-wails");
+        std::fs::create_dir_all(src.join("prefs")).unwrap();
+        std::fs::write(src.join("yunx.db"), b"sqlite-data").unwrap();
+        std::fs::write(
+            src.join("prefs").join("yunx%2Fsettings.properties"),
+            "# YunX portable preferences\ndark_mode=1\ndownload_threads=16\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("prefs").join("yunx%2Fmisc.properties"),
+            "onboarding_shown=true\n",
+        )
+        .unwrap();
+        // 预先写入 misc.json 验证绝不覆盖
+        let dst_node = fake_user_prefs.join("yunx-wails");
+        std::fs::create_dir_all(&dst_node).unwrap();
+        std::fs::write(dst_node.join("misc.json"), r#"{"onboarding_shown":"keep"}"#).unwrap();
+
+        unsafe {
+            std::env::set_var("YUNX_PREFS_USER_ROOT", &fake_user_prefs);
+        }
+        let res = run_import(&src, &dst);
+        unsafe {
+            std::env::remove_var("YUNX_PREFS_USER_ROOT");
+        }
+        assert!(res.ok, "import failed: {:?}", res.error);
+        assert!(res.prefs_copied);
+        let settings_text = std::fs::read_to_string(dst_node.join("settings.json")).unwrap();
+        let settings_map: BTreeMap<String, String> = serde_json::from_str(&settings_text).unwrap();
+        assert_eq!(settings_map.get("dark_mode").map(String::as_str), Some("1"));
+        assert_eq!(settings_map.get("download_threads").map(String::as_str), Some("16"));
+        // 原有 misc.json 未被覆盖
+        let misc_text = std::fs::read_to_string(dst_node.join("misc.json")).unwrap();
+        assert!(misc_text.contains("keep"));
     }
 }

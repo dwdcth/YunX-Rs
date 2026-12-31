@@ -129,6 +129,7 @@ fn files_from_req(req: &Value) -> Vec<CloudFile> {
             pdir_fid: o.get("pdirFid").and_then(Value::as_str).unwrap_or("").to_string(),
             fid_token: o.get("fidToken").and_then(Value::as_str).unwrap_or("").to_string(),
             modify_time: String::new(),
+            source_fid: o.get("sourceFid").and_then(Value::as_str).unwrap_or("").to_string(),
         })
         .collect()
 }
@@ -143,6 +144,7 @@ fn file_from_req(req: &Value, default_size: i64) -> CloudFile {
         pdir_fid: String::new(),
         fid_token: req_str(req, "fidToken"),
         modify_time: String::new(),
+        source_fid: req_str(req, "sourceFid"),
     }
 }
 
@@ -989,15 +991,23 @@ async fn dispatch(cmd: &str, req: &Value) -> CmdResult {
             } else {
                 want_name
             };
+            // 私有仓库 Release 附件走 api.github.com 资产端点直连下载（不走镜像，Authorization 仅在请求期注入）
+            let download_url = if crate::github::is_private_repo(&owner, &repo).await
+                && !asset.api_url.is_empty()
+            {
+                asset.api_url.clone()
+            } else {
+                asset.download_url.clone()
+            };
             let task_id = crate::download::enqueue(crate::download::EnqueueArgs {
-                url: asset.download_url.clone(),
+                url: download_url.clone(),
                 file_name,
                 platform: "github".to_string(),
                 save_dir: req_str(req, "saveDir"),
                 ..Default::default()
             })
             .await?;
-            Ok(json!({"taskId": task_id, "url": asset.download_url}))
+            Ok(json!({"taskId": task_id, "url": download_url}))
         }
 
         // ---- 视频账号与解析 ----

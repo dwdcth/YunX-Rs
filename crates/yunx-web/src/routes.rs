@@ -1736,6 +1736,45 @@ async fn api_share_open(
     State(state): State<Arc<AppState>>,
     Form(form): Form<ShareOpenForm>,
 ) -> Response {
+    // 防目录自引用无限循环（#115）：点击当前目录自身直接返回缓存视图不压栈
+    let self_ref = {
+        let g = state.share_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let current_dir_fid = g
+            .crumbs
+            .last()
+            .map(|(fid, _)| fid.as_str())
+            .or_else(|| g.detail.as_ref().map(|d| d.dir_fid.as_str()))
+            .unwrap_or("0");
+        if form.fid == current_dir_fid {
+            Some((
+                g.detail.clone(),
+                g.files.clone(),
+                g.crumbs.clone(),
+                g.raw_url.clone(),
+                g.pwd.clone(),
+                g.save_dir.clone(),
+            ))
+        } else {
+            None
+        }
+    };
+    if let Some((detail, files, crumbs, raw_url, pwd, cached_dir)) = self_ref {
+        let save_dir = if cached_dir.is_empty() {
+            safe_dir(&state, "").await.unwrap_or_default()
+        } else {
+            cached_dir
+        };
+        let mut ctx = TeraCtx::new();
+        ctx.insert("error", &Option::<String>::None);
+        ctx.insert("kind", "share");
+        ctx.insert("detail", &detail);
+        ctx.insert("files", &share_files_json(&files));
+        ctx.insert("crumbs", &crumbs);
+        ctx.insert("save_dir", &save_dir);
+        ctx.insert("raw_url", &raw_url);
+        ctx.insert("pwd", &pwd);
+        return render_html(&state, "partials/resolve_result.html", &ctx);
+    }
     let core = state.runtime.core.clone();
     let fid = form.fid.clone();
     let res = tokio::task::spawn_blocking(move || core.share_list(&fid).map_err(|e| e.to_string()))
@@ -3850,6 +3889,7 @@ mod tests {
                 isdir: true,
                 fid_token: "".into(),
                 modify_time: "".into(),
+                source_fid: "".into(),
             },
             yunx_core::ShareFile {
                 fid: "f1".into(),
@@ -3858,6 +3898,7 @@ mod tests {
                 isdir: false,
                 fid_token: "tok123".into(),
                 modify_time: "1786063494742".into(),
+                source_fid: "".into(),
             },
         ];
         let mut dctx = TeraCtx::new();

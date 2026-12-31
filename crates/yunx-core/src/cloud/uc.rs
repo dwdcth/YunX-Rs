@@ -404,6 +404,7 @@ fn parse_transfer_share_files(data: &Value) -> Vec<CloudFile> {
             pdir_fid: j_str(item, "pdir_fid"),
             fid_token: j_str(item, "share_fid_token"),
             modify_time: j_str(item, "updated_at"),
+            source_fid: String::new(),
         })
         .collect()
 }
@@ -434,6 +435,7 @@ fn parse_personal_files(data: &Value) -> Vec<CloudFile> {
                 pdir_fid: j_str(item, "pdir_fid"),
                 fid_token: j_str(item, "fid_token"),
                 modify_time: j_str(item, "modify_time"),
+                source_fid: String::new(),
             }
         })
         .collect()
@@ -747,6 +749,7 @@ fn parse_cloud_sort_files(data: &Value) -> Vec<CloudFile> {
                 pdir_fid: j_str(item, "pdir_fid"),
                 fid_token: String::new(),
                 modify_time: j_str(item, "updated_at"),
+                source_fid: String::new(),
             }
         })
         .collect()

@@ -466,6 +466,7 @@ impl CoreClient {
             "fsize": f.fsize,
             "fidToken": f.fid_token,
             "isdir": f.isdir,
+            "sourceFid": f.source_fid,
         }))?;
         serde_json::from_value(v).map_err(|e| CoreError::Json(e.to_string()))
     }
@@ -477,6 +478,7 @@ impl CoreClient {
             "fname": f.fname,
             "fsize": f.fsize,
             "fidToken": f.fid_token,
+            "sourceFid": f.source_fid,
             "saveDir": save_dir,
         }))
     }
@@ -509,6 +511,7 @@ impl CoreClient {
                     "fsize": f.fsize,
                     "fidToken": f.fid_token,
                     "isdir": f.isdir,
+                    "sourceFid": f.source_fid,
                 })
             })
             .collect();

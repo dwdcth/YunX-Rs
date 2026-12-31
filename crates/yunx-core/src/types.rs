@@ -378,6 +378,8 @@ pub struct ShareFile {
     pub fid_token: String,
     #[serde(default)]
     pub modify_time: String,
+    #[serde(default)]
+    pub source_fid: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]

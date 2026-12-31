@@ -71,7 +71,7 @@ fn tokio_nested_spawn_blocking_never_deadlocks() {
         .collect();
     for h in handles {
         let (version, ping) = rt.block_on(h).expect("join");
-        assert_eq!(version, "1.3.4");
+        assert_eq!(version, yunx_core::APP_VERSION);
         assert_eq!(ping, 42);
     }
 }
@@ -87,7 +87,7 @@ fn basics_version_kv_keyroundtrip_and_host_injection() {
     let core = client();
     assert_eq!(core.ping().unwrap(), 42);
     let ver = core.version().unwrap();
-    assert_eq!(ver.version, "1.3.4");
+    assert_eq!(ver.version, yunx_core::APP_VERSION);
 
     // kv 往返（dll 命名存储）
     core.kv_put("it.key", "value-1").unwrap();

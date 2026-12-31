@@ -130,9 +130,80 @@ fn now_secs() -> i64 {
 // 账号（BaiduAccountRepository 对应物）
 // ---------------------------------------------------------------------------
 
-/// 关键 Cookie 字段，缺失 BDUSS 则视为未登录（对齐 BaiduConstants.isValidCookie）。
+fn valid_cookie_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
+                        | b'_' | b'`' | b'|' | b'~'
+                )
+        })
+}
+
+fn valid_cookie_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case("null")
+        && !trimmed.eq_ignore_ascii_case("undefined")
+        && trimmed.bytes().all(|b| b >= 0x20 && b != 0x7f)
+}
+
+/// 清洗百度 Cookie 字符串：过滤空值、`null`/`undefined`、控制字符并去重（保留首次出现）。
+pub fn sanitize_cookie(raw: &str) -> String {
+    let mut entries = std::collections::BTreeMap::<String, String>::new();
+    for part in raw.split(';') {
+        let part = part.trim();
+        let part = if part.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("cookie:")) {
+            part[7..].trim()
+        } else {
+            part
+        };
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        let name = k.trim();
+        let value = v.trim();
+        if !valid_cookie_name(name) || !valid_cookie_value(value) {
+            continue;
+        }
+        entries.entry(name.to_string()).or_insert_with(|| value.to_string());
+    }
+    entries
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn cookie_value<'a>(cookie: &'a str, name: &str) -> Option<&'a str> {
+    cookie.split(';').find_map(|part| {
+        let (k, v) = part.trim().split_once('=')?;
+        if k.trim() == name {
+            let val = v.trim();
+            valid_cookie_value(val).then_some(val)
+        } else {
+            None
+        }
+    })
+}
+
+/// 「有凭证」的最小判定：只要含有效 `BDUSS` 即视为已登录（兼容旧版已存账号）。
+pub fn has_login_cookie(cookie: &str) -> bool {
+    let cleaned = sanitize_cookie(cookie);
+    cookie_value(&cleaned, "BDUSS").is_some()
+}
+
+/// 「登录完成」的判定：同时具备有效 `BDUSS` + `STOKEN`（个人盘 API 必需，防保存扫码中间态 #317）。
+pub fn is_complete_login_cookie(cookie: &str) -> bool {
+    let cleaned = sanitize_cookie(cookie);
+    cookie_value(&cleaned, "BDUSS").is_some() && cookie_value(&cleaned, "STOKEN").is_some()
+}
+
+/// 关键 Cookie 字段：保存新登录时要求 `BDUSS` + `STOKEN` 齐全（对齐 BaiduConstants.isValidCookie / #317）。
 pub fn is_valid_cookie(cookie: &str) -> bool {
-    cookie.contains("BDUSS=")
+    is_complete_login_cookie(cookie)
 }
 
 /// 登录态 Cookie；空串 = 游客。
@@ -148,11 +219,13 @@ pub(super) async fn require_cred(cred: &str) -> crate::ApiResult<String> {
     }
 }
 
-/// 获取昵称（gettemplatevariable 的 username 字段）；失败返回 None。
+/// 获取昵称（gettemplatevariable 的 username 字段）。
+/// - 返回 `None` = 请求失败或登录态无效（`errno != 0`）；
+/// - 返回 `Some("")` = 接口成功但服务端未返回昵称或返回 `"null"`（#317）。
 async fn fetch_nickname(cookie: &str) -> Option<String> {
     let result = template_variable(cookie, r#"["username"]"#).await?;
-    let name = j_str(&result, "username");
-    (!name.trim().is_empty()).then_some(name)
+    let name = j_str(&result, "username").trim().to_string();
+    Some(if name == "null" { String::new() } else { name })
 }
 
 /// gettemplatevariable：fields URL 编码后 GET；errno!=0 返回 None。
@@ -291,14 +364,17 @@ fn parse_share_list(json: &Value) -> BaiduShareList {
         for item in arr {
             let isdir = j_str(item, "isdir") == "1";
             let path = j_str(item, "path");
+            let raw_fs_id = j_str(item, "fs_id");
             files.push(CloudFile {
-                fid: if isdir { path.clone() } else { j_str(item, "fs_id") },
+                // 目录用 path 作 fid（导航传参），文件用 fs_id；原始 fs_id 另存 source_fid 供目录转存（#104）
+                fid: if isdir { path.clone() } else { raw_fs_id.clone() },
                 fname: j_str(item, "server_filename"),
                 fsize: j_long(item, "size"),
                 isdir,
                 pdir_fid: path,
                 fid_token: String::new(),
                 modify_time: j_str(item, "server_mtime"),
+                source_fid: raw_fs_id,
             });
         }
     }
@@ -506,6 +582,8 @@ async fn delete_file(path: &str, cookie: &str) -> crate::ApiResult<bool> {
         ))
         .header("Cookie", cookie)
         .header("User-Agent", UA_WEB)
+        // 纯 Cookie 会话下缺站内 Referer 会静默删除失败（#315）
+        .header("Referer", "https://pan.baidu.com/disk/main")
         .header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
         .body(body.clone())
     })
@@ -541,6 +619,7 @@ async fn list_cloud_files(dir: &str, cookie: &str) -> crate::ApiResult<Vec<Cloud
             pdir_fid: dir.to_string(),
             fid_token: j_str(item, "path"),
             modify_time: j_str(item, "server_mtime"),
+            source_fid: String::new(),
         })
         .collect())
 }
@@ -918,11 +997,20 @@ async fn get_share_download_link_inner(
     }
     let (share_id, uk) = require_share_info(session, &cookie).await?;
     let dir_path = ensure_temp_dir(&cookie).await?;
-    let transferred = transfer(&share_id, &uk, &session.stoken, &file.fid, &dir_path, &cookie).await?;
+    let transferred = transfer(
+        &share_id,
+        &uk,
+        &session.stoken,
+        file.effective_source_fid(),
+        &dir_path,
+        &cookie,
+    )
+    .await?;
     // locatedownload 按转存后的完整路径取链（appall CDN 直链自带 sign/expires）
-    let dlink = locate_download(&transferred.path, &cookie).await?;
-    // appall 直链不依赖转存文件存活：取链成功后立即删除临时转存，网盘不留残留
+    let locate_res = locate_download(&transferred.path, &cookie).await;
+    // 无论取链成功或失败都清理临时转存，防止重试在网盘堆满副本（#315）
     delete_transferred(&transferred.path, &cookie).await;
+    let dlink = locate_res?;
     Ok(DownloadLink {
         fid: transferred.fs_id,
         filename: file.fname.clone(),
@@ -932,9 +1020,17 @@ async fn get_share_download_link_inner(
     })
 }
 
-/// 删除转存文件（失败不阻断）；转存在临时目录时，删完文件后尝试删空目录。
+/// 删除转存文件（失败不阻断，但记脱敏告警）；转存在临时目录时，删完文件后尝试删空目录。
 async fn delete_transferred(path: &str, cookie: &str) {
-    let _ = delete_file(path, cookie).await;
+    match delete_file(path, cookie).await {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!("[yunx-core] baidu_temp_cleanup_failed: delete returned false");
+        }
+        Err(_) => {
+            eprintln!("[yunx-core] baidu_temp_cleanup_failed: delete request error");
+        }
+    }
     let temp_dir = format!("/{TEMP_DIR_NAME}");
     if path.starts_with(&format!("{temp_dir}/")) {
         let _ = delete_file(&temp_dir, cookie).await;
@@ -956,7 +1052,15 @@ pub async fn transfer_file(
         check_space(file, &cookie).await?;
     }
     let (share_id, uk) = require_share_info(session, &cookie).await?;
-    let result = transfer(&share_id, &uk, &session.stoken, &file.fid, to_dir_fid, &cookie).await?;
+    let result = transfer(
+        &share_id,
+        &uk,
+        &session.stoken,
+        file.effective_source_fid(),
+        to_dir_fid,
+        &cookie,
+    )
+    .await?;
     Ok(Some(result.fs_id))
 }
 
@@ -1095,28 +1199,45 @@ pub async fn credential() -> String {
     crate::db::global().baidu_primary().map(|a| a.cookie).unwrap_or_default()
 }
 
-/// 校验 Cookie 有效性（需含 BDUSS）；有效则拉取昵称并落库，返回 true。
+/// 校验 Cookie 有效性，**服务端校验通过才落库**（绝不用默认昵称掩盖校验失败 #317）。
 pub async fn login_cookie(credential: &str, new_account: bool) -> crate::ApiResult<bool> {
-    if !is_valid_cookie(credential) {
-        return Ok(false);
-    }
-    // 校验通过后清空 bdstoken 与 BaiduPCS 客户端缓存，避免跨账号复用导致 errno=-6
-    clear_session_cache();
+    let cleaned = sanitize_cookie(credential);
     let nickname = if use_baidupcs_engine() {
-        match super::baidu_pcs::fetch_nickname_and_warm(credential).await {
-            Some(n) => n,
-            None => fetch_nickname(credential).await.unwrap_or_else(|| "百度用户".into()),
+        if !has_login_cookie(&cleaned) {
+            return Ok(false);
+        }
+        // 校验前清空 bdstoken 与 BaiduPCS 客户端缓存，避免跨账号复用导致 errno=-6
+        clear_session_cache();
+        match super::baidu_pcs::fetch_nickname_and_warm(&cleaned).await {
+            Some(name) => name,
+            None if is_complete_login_cookie(&cleaned) => match fetch_nickname(&cleaned).await {
+                Some(name) => name,
+                None => return Ok(false),
+            },
+            None => return Ok(false),
         }
     } else {
-        fetch_nickname(credential).await.unwrap_or_else(|| "百度用户".into())
+        if !is_complete_login_cookie(&cleaned) {
+            return Ok(false);
+        }
+        clear_session_cache();
+        match fetch_nickname(&cleaned).await {
+            Some(name) => name,
+            None => return Ok(false),
+        }
+    };
+    let final_nickname = if nickname.trim().is_empty() {
+        "百度用户".to_string()
+    } else {
+        nickname
     };
     let db = crate::db::global();
     let existing = db.baidu_primary();
     let (id, is_primary, remark) = resolve_account_slot(existing.as_ref(), new_account, "baidu");
     let _ = db.baidu_upsert(&QuarkAccount {
         id,
-        cookie: credential.to_string(),
-        nickname,
+        cookie: cleaned,
+        nickname: final_nickname,
         updated_at: crate::db::now_millis(),
         is_primary,
         remark,
@@ -1176,8 +1297,12 @@ mod tests {
         assert!(parsed.files[0].isdir);
         assert_eq!(parsed.files[0].fid, "/folder1"); // 目录用 path 作 fid
         assert_eq!(parsed.files[0].pdir_fid, "/folder1");
+        assert_eq!(parsed.files[0].source_fid, "111"); // 目录保留原始 fs_id 供转存
+        assert_eq!(parsed.files[0].effective_source_fid(), "111");
         assert!(!parsed.files[1].isdir);
         assert_eq!(parsed.files[1].fid, "222"); // 文件用 fs_id
+        assert_eq!(parsed.files[1].source_fid, "222");
+        assert_eq!(parsed.files[1].effective_source_fid(), "222");
         assert_eq!(parsed.files[1].fsize, 1024);
         assert_eq!(parsed.files[1].fname, "file.zip");
         // 空列表
@@ -1266,8 +1391,22 @@ mod tests {
     #[test]
     fn cookie有效性判定() {
         assert!(is_valid_cookie("BDUSS=abc; STOKEN=xyz"));
+        assert!(!is_valid_cookie("BDUSS=abc"));
         assert!(!is_valid_cookie("STOKEN=xyz"));
+        assert!(!is_valid_cookie("BDUSS=null; STOKEN=xyz"));
         assert!(!is_valid_cookie(""));
+        assert!(has_login_cookie("BDUSS=abc"));
+        assert!(!has_login_cookie("BDUSS=undefined"));
+        assert!(!has_login_cookie("STOKEN=xyz"));
+        assert_eq!(
+            sanitize_cookie("Cookie: BDUSS=abc; STOKEN=xyz; BAD=null; DROP=a\rb"),
+            "BDUSS=abc; STOKEN=xyz"
+        );
+        // 含多字节 CJK 字符不得在字节切片处 panic（P1-1）
+        assert_eq!(
+            sanitize_cookie("BDUSS=中文字; STOKEN=xyz"),
+            "BDUSS=中文字; STOKEN=xyz"
+        );
     }
 
     #[test]

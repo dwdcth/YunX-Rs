@@ -948,7 +948,12 @@ pub fn normalize_modify_time(raw: &str) -> String {
         return String::new();
     }
     let fmt = |dt: chrono::DateTime<chrono::Local>| dt.format("%Y-%m-%d %H:%M:%S").to_string();
-    // 纯数字：13 位毫秒 / 10 位秒级 Unix 时间戳
+    // 纯数字：14 位 yyyyMMddHHmmss（139 云盘等）/ 13 位毫秒 / 10 位秒级 Unix 时间戳
+    if s.len() == 14 && s.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y%m%d%H%M%S") {
+            return dt.format("%Y-%m-%d %H:%M:%S").to_string();
+        }
+    }
     if s.len() == 13 && s.bytes().all(|b| b.is_ascii_digit()) {
         if let Some(dt) = chrono::DateTime::from_timestamp_millis(s.parse::<i64>().unwrap_or(0)) {
             return fmt(dt.with_timezone(&chrono::Local));
@@ -1112,6 +1117,7 @@ pub fn files_json(files: &[CloudFile]) -> Value {
                 "isdir": f.isdir,
                 "fidToken": f.fid_token,
                 "modifyTime": normalize_modify_time(&f.modify_time),
+                "sourceFid": f.source_fid,
             })
         })
         .collect();
@@ -1167,6 +1173,8 @@ mod tests {
         assert_eq!(normalize_modify_time("2026-08-06T12:00:01"), "2026-08-06 12:00:01");
         // 既有文本 / 前后空白：透传 + 去空白
         assert_eq!(normalize_modify_time("2026-01-01 00:00:00"), "2026-01-01 00:00:00");
+        assert_eq!(normalize_modify_time("20260405123456"), "2026-04-05 12:34:56");
+        assert_eq!(normalize_modify_time("20261399123456"), "20261399123456");
         assert_eq!(normalize_modify_time(" 2025-05-05 08:30 "), "2025-05-05 08:30");
         assert_eq!(normalize_modify_time("昨天"), "昨天");
     }
@@ -1181,6 +1189,7 @@ mod tests {
             fid_token: String::new(),
             modify_time: "1786063494742".into(),
             pdir_fid: String::new(),
+            source_fid: String::new(),
         }];
         let arr = files_json(&files);
         let expect = chrono::DateTime::from_timestamp_millis(1_786_063_494_742)
@@ -1301,6 +1310,7 @@ mod tests {
             fid_token: String::new(),
             modify_time: String::new(),
             pdir_fid: String::new(),
+            source_fid: String::new(),
         };
         let arr = files_json(&[mk("10.mp4", false), mk("2.mp4", false), mk("9.mp4", false), mk("1.mp4", false), mk("dir10", true), mk("dir2", true)]);
         let got: Vec<&str> = arr.as_array().unwrap().iter().map(|v| v["fname"].as_str().unwrap()).collect();

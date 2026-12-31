@@ -176,17 +176,22 @@ async fn client_for_cookie(cookie: &str) -> crate::ApiResult<Arc<NetdiskClient>>
     Ok(arc)
 }
 
-/// 登录时最佳努力通过 `BaiduPCS-Rust` 拉取真实昵称并预填充客户端缓存。
+/// 登录时通过 `BaiduPCS-Rust` 校验 Cookie 并预填充客户端缓存。
+/// - 校验/登录失败返回 `None`；
+/// - 校验成功但昵称/用户名为空时返回 `Some("")`，避免把空昵称误判为登录失败（#317）。
 pub(crate) async fn fetch_nickname_and_warm(cookie: &str) -> Option<String> {
     let client = client_for_cookie(cookie).await.ok()?;
     let auth = client.user_auth();
-    auth.nickname
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            let u = auth.username.trim();
-            (!u.is_empty()).then(|| u.to_string())
-        })
+    Some(
+        auth.nickname
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let u = auth.username.trim();
+                (!u.is_empty()).then(|| u.to_string())
+            })
+            .unwrap_or_default(),
+    )
 }
 
 async fn get_quota_opt(client: &NetdiskClient) -> Option<QuotaInfo> {
@@ -199,11 +204,12 @@ async fn get_quota_opt(client: &NetdiskClient) -> Option<QuotaInfo> {
 }
 
 fn shared_file_to_cloud_file(f: SharedFileInfo, parent_dir: &str) -> CloudFile {
+    let raw_fs_id = f.fs_id.to_string();
     CloudFile {
         fid: if f.is_dir {
             f.path.clone()
         } else {
-            f.fs_id.to_string()
+            raw_fs_id.clone()
         },
         fname: f.name,
         fsize: f.size as i64,
@@ -215,6 +221,7 @@ fn shared_file_to_cloud_file(f: SharedFileInfo, parent_dir: &str) -> CloudFile {
         },
         fid_token: f.path,
         modify_time: String::new(),
+        source_fid: raw_fs_id,
     }
 }
 
@@ -382,11 +389,10 @@ pub(crate) async fn get_share_download_link(
         crate::share_link::ensure_enough_space(required, "百度", get_quota_opt(&client).await)?;
     }
 
-    let fs_id: u64 = file
-        .fid
-        .trim()
+    let raw_fid = file.effective_source_fid();
+    let fs_id: u64 = raw_fid
         .parse()
-        .map_err(|_| format!("无效的百度文件 ID：{}", file.fid))?;
+        .map_err(|_| format!("无效的百度文件 ID：{raw_fid}"))?;
     let dir_path = ensure_temp_dir(&client).await;
 
     let tr = client
@@ -413,16 +419,20 @@ pub(crate) async fn get_share_download_link(
         .transferred_fs_ids
         .first()
         .map(|id| id.to_string())
-        .unwrap_or_else(|| file.fid.clone());
+        .unwrap_or_else(|| raw_fid.to_string());
 
     // ★ 取全部 CDN 镜像：首条为主链、其余去重后至多 6 条入 mirror_urls，
     //   供下载引擎做多 CDN 分片轮询与慢节点自动切换
-    let all = client
-        .get_locate_download_url(&transferred_path)
-        .await
-        .map_err(|e| format!("获取百度 LocateSign 高速直链失败：{e:#}"))?;
+    let all = match client.get_locate_download_url(&transferred_path).await {
+        Ok(urls) => urls,
+        Err(e) => {
+            let _ = client.delete_files_chunked(&[transferred_path]).await;
+            return Err(format!("获取百度 LocateSign 高速直链失败：{e:#}"));
+        }
+    };
     let (dlink, mirror_urls) = pick_locate_urls(&all);
     if dlink.is_empty() {
+        let _ = client.delete_files_chunked(&[transferred_path]).await;
         return Err("未返回可用的下载链接".into());
     }
 
@@ -460,11 +470,10 @@ pub(crate) async fn transfer_file(
         crate::share_link::ensure_enough_space(required, "百度", get_quota_opt(&client).await)?;
     }
 
-    let fs_id: u64 = file
-        .fid
-        .trim()
+    let raw_fid = file.effective_source_fid();
+    let fs_id: u64 = raw_fid
         .parse()
-        .map_err(|_| format!("无效的百度文件 ID：{}", file.fid))?;
+        .map_err(|_| format!("无效的百度文件 ID：{raw_fid}"))?;
     let target = map_dir(to_dir_fid);
     let tr = client
         .transfer_share_files_for(&ctx.info, &[fs_id], &target, None, ctx.token.as_deref())
@@ -529,6 +538,7 @@ pub(crate) async fn cloud_list(dir_fid: &str, cookie: &str) -> crate::ApiResult<
                 pdir_fid: dir.clone(),
                 fid_token: item.path,
                 modify_time: item.server_mtime.to_string(),
+                source_fid: String::new(),
             });
         }
         page += 1;
@@ -814,6 +824,33 @@ mod tests {
         let (p, m) = pick_locate_urls(&[]);
         assert!(p.is_empty());
         assert!(m.is_empty());
+    }
+
+    #[test]
+    fn shared_file_dir_preserves_numeric_source_fid() {
+        let dir = SharedFileInfo {
+            fs_id: 9876543210,
+            is_dir: true,
+            path: "/folder/sub".to_string(),
+            size: 0,
+            name: "sub".to_string(),
+        };
+        let cf = shared_file_to_cloud_file(dir, "/folder");
+        assert_eq!(cf.fid, "/folder/sub");
+        assert_eq!(cf.source_fid, "9876543210");
+        assert_eq!(cf.effective_source_fid(), "9876543210");
+
+        let file = SharedFileInfo {
+            fs_id: 12345,
+            is_dir: false,
+            path: "/folder/a.zip".to_string(),
+            size: 10,
+            name: "a.zip".to_string(),
+        };
+        let cf2 = shared_file_to_cloud_file(file, "/folder");
+        assert_eq!(cf2.fid, "12345");
+        assert_eq!(cf2.source_fid, "12345");
+        assert_eq!(cf2.effective_source_fid(), "12345");
     }
 
     #[test]

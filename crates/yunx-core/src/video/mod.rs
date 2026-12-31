@@ -80,7 +80,7 @@ impl VideoPlatform {
         match self {
             Self::Xhs => "https://www.xiaohongshu.com/login",
             Self::Bilibili => "https://passport.bilibili.com/login",
-            Self::Pixiv => "https://accounts.pixiv.net/login.php",
+            Self::Pixiv => "https://accounts.pixiv.net/login",
             _ => "",
         }
     }
@@ -460,7 +460,8 @@ fn link_rules() -> &'static LinkRules {
                 // ---------- 哔哩哔哩 ----------
                 mk(VideoPlatform::Bilibili, "short", r"b23\.tv/[A-Za-z\d]+"),
                 mk(VideoPlatform::Bilibili, "short", r"bili2233\.cn/[A-Za-z\d]+"),
-                mk(VideoPlatform::Bilibili, "video", r"bilibili\.com/video/(BV[0-9a-zA-Z]{10}|av\d+)"),
+                // 国际版分享会在 video 前插入 zh-Hant 等语言路径（#288 / #335）
+                mk(VideoPlatform::Bilibili, "video", r"bilibili\.com/(?:[a-z]{2}(?:-[a-z]{2,4})?/)?video/(BV[0-9a-zA-Z]{10}|av\d+)"),
                 // ---------- Pixiv ----------
                 mk(VideoPlatform::Pixiv, "artwork", r"pixiv\.net/(?:[a-z]{2}/)?artworks/(\d+)"),
                 mk(VideoPlatform::Pixiv, "artwork", r"pixiv\.net/member_illust\.php\?[^\s]*illust_id=(\d+)"),
@@ -618,6 +619,8 @@ mod tests {
             ("https://www.acfun.cn/v/ac123456", VideoPlatform::Acfun, false),
             ("https://b23.tv/AbCd123", VideoPlatform::Bilibili, true),
             ("https://www.bilibili.com/video/BV1Ab2Cd3Ef4", VideoPlatform::Bilibili, false),
+            ("https://www.bilibili.com/zh-Hant/video/BV1Ab2Cd3Ef4", VideoPlatform::Bilibili, false),
+            ("https://www.bilibili.com/en/video/av12345", VideoPlatform::Bilibili, false),
             ("https://www.pixiv.net/artworks/123456789", VideoPlatform::Pixiv, false),
         ];
         for (text, platform, is_short) in cases {
@@ -626,6 +629,7 @@ mod tests {
             assert_eq!(detected.is_short_link, is_short, "短链判定不符: {text}");
         }
         assert!(detect_video_link("https://example.com/watch?v=1").is_none());
+        assert_eq!(VideoPlatform::Pixiv.login_url(), "https://accounts.pixiv.net/login");
     }
 
     #[test]

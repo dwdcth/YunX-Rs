@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use crate::browser::{CdpBrowser, LaunchOptions};
 use crate::cdp::CdpClient;
-use crate::cookies::{filter_cookies_for_domains, format_cookie_header, merge_cookies_by_name};
+use crate::cookies::{
+    filter_baidu_pan_cookies, filter_cookies_for_domains, format_cookie_header, merge_cookies_by_name,
+};
 
 /// 百度登录宽限等待：捕获到 BDUSS 后等浏览器完成回调跳转（落盘 STOKEN/PTOKEN/PANPSC）的最长时间。
 /// 老账号可能始终没有 STOKEN，到期后凭 BDUSS 即算成功，不拖慢不卡死。
@@ -167,7 +169,7 @@ pub const VIDEO_LOGIN_SPECS: &[LoginSpec] = &[
     LoginSpec {
         platform: "PIXIV",
         display_name: "Pixiv",
-        url: "https://accounts.pixiv.net/login.php",
+        url: "https://accounts.pixiv.net/login",
         domains: &[".pixiv.net", "pixiv.net"],
         required_keys: &["PHPSESSID"],
         any_of_keys: &[],
@@ -230,8 +232,12 @@ pub fn web_login(
         match spec.mode {
             AuthMode::Cookie => {
                 if let Ok(cookies) = client.get_all_cookies() {
-                    let matched = filter_cookies_for_domains(&cookies, spec.domains);
-                    let mut deduped = merge_cookies_by_name(&matched);
+                    let mut deduped = if spec.platform == "baidu" {
+                        filter_baidu_pan_cookies(&cookies)
+                    } else {
+                        let matched = filter_cookies_for_domains(&cookies, spec.domains);
+                        merge_cookies_by_name(&matched)
+                    };
                     let names: std::collections::HashSet<&str> =
                         deduped.iter().map(|(k, _)| k.as_str()).collect();
                     let req_ok = !spec.required_keys.is_empty()
@@ -314,8 +320,12 @@ fn baidu_grace_wait(
         }
         std::thread::sleep(BAIDU_GRACE_POLL_INTERVAL);
         if let Ok(cookies) = client.get_all_cookies() {
-            let matched = filter_cookies_for_domains(&cookies, spec.domains);
-            let deduped = merge_cookies_by_name(&matched);
+            let deduped = if spec.platform == "baidu" {
+                filter_baidu_pan_cookies(&cookies)
+            } else {
+                let matched = filter_cookies_for_domains(&cookies, spec.domains);
+                merge_cookies_by_name(&matched)
+            };
             let complete = baidu_cookie_complete(
                 deduped.iter().any(|(k, _)| k == "BDUSS"),
                 deduped.iter().any(|(k, _)| k == "STOKEN"),
@@ -370,5 +380,11 @@ mod tests {
         // 常量契约：宽限 3 秒、300ms 轮询——足够覆盖百度回调跳转，又不拖慢整体流程
         assert_eq!(BAIDU_STOKEN_GRACE, Duration::from_secs(3));
         assert_eq!(BAIDU_GRACE_POLL_INTERVAL, Duration::from_millis(300));
+    }
+
+    #[test]
+    fn pixiv_login_spec_uses_current_login_route() {
+        let spec = find_video_login_spec("PIXIV").unwrap();
+        assert_eq!(spec.url, "https://accounts.pixiv.net/login");
     }
 }

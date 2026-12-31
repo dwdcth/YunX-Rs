@@ -2277,6 +2277,16 @@ impl YunxApp {
     }
 
     pub fn open_share_subdir(&self, dir: ShareFile) {
+        // 防目录自引用无限循环（#115）
+        let current_dir_fid = self
+            .share_crumbs
+            .last()
+            .map(|(fid, _)| fid.as_str())
+            .or_else(|| self.share_detail.as_ref().map(|d| d.dir_fid.as_str()))
+            .unwrap_or("0");
+        if dir.fid == current_dir_fid {
+            return;
+        }
         if let (Some(c), Some(b)) = (self.core.clone(), self.bus.clone()) {
             let fid = dir.fid.clone();
             let name = dir.fname.clone();

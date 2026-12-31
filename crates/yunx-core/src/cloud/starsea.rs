@@ -135,6 +135,8 @@ fn describe_failure(code: u16, server_msg: &str) -> String {
         413 => "口令过长".into(),
         429 => "口令解析服务限流，请稍后再试".into(),
         404 => "口令解析服务地址不可用".into(),
+        // 5xx 是上游服务异常（如 502），不是口令本身有问题，统一提示稍后重试（#318）
+        500..=599 => "口令解析服务暂时不可用，请稍后重试".into(),
         _ => format!("口令解析失败（HTTP {code}）"),
     }
 }
@@ -221,7 +223,9 @@ mod tests {
         assert_eq!(describe_failure(401, ""), "口令解析服务鉴权失败（Key 无效或已轮换）");
         assert_eq!(describe_failure(413, ""), "口令过长");
         assert_eq!(describe_failure(404, ""), "口令解析服务地址不可用");
-        assert_eq!(describe_failure(502, ""), "口令解析失败（HTTP 502）");
+        assert_eq!(describe_failure(502, ""), "口令解析服务暂时不可用，请稍后重试");
+        assert_eq!(describe_failure(500, ""), "口令解析服务暂时不可用，请稍后重试");
+        assert_eq!(describe_failure(503, ""), "口令解析服务暂时不可用，请稍后重试");
         // 服务端有话说就用它的
         assert_eq!(describe_failure(502, "口令无效或已过期"), "口令无效或已过期");
     }

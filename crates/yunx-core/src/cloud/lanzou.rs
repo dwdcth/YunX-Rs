@@ -102,7 +102,7 @@ mod lanzou_crypto {
 fn re_cache() -> &'static ReCache {
     static CACHE: OnceLock<ReCache> = OnceLock::new();
     CACHE.get_or_init(|| ReCache {
-        host: regex::Regex::new(r"(?i)^(?:[a-z0-9-]+\.)*(?:lanzou[a-z]?|lan[zs]o[ux])\.(?:com|net|org|cn)$").unwrap(),
+        host: regex::Regex::new(r"(?i)^(?:[a-z0-9-]+\.)*(?:lanzou[a-z]?|lan[zs]o[ux]|lanzn)\.(?:com|net|org|cn)$").unwrap(),
         arg1: regex::Regex::new(r"arg1\s*=\s*'([0-9A-Fa-f]{40})'").unwrap(),
         uid: regex::Regex::new(r#"uid['"]?\s*[=:]\s*['"]?(\d{1,20})"#).unwrap(),
         vei: regex::Regex::new(r#"vei['"]?\s*[=:]\s*['"]?([A-Za-z0-9_\-+/=]{1,256})"#).unwrap(),
@@ -529,6 +529,7 @@ async fn list_cloud_files(cookie: &str, uid: &str, vei: &str, folder_id: &str) -
                 pdir_fid: folder_id.to_string(),
                 fid_token: String::new(),
                 modify_time: jstr(item, "time"),
+                source_fid: String::new(),
             });
         }
     }
@@ -563,6 +564,7 @@ async fn list_cloud_files(cookie: &str, uid: &str, vei: &str, folder_id: &str) -
                 pdir_fid: folder_id.to_string(),
                 fid_token: String::new(),
                 modify_time: jstr(item, "time"),
+                source_fid: String::new(),
             });
             added += 1;
         }
@@ -673,9 +675,20 @@ async fn create_folder_share(cookie: &str, uid: &str, vei: &str, folder_id: &str
 
 // ---------- 匿名分享 ----------
 
+/// 读取 JS 字符串变量的**最后一个非空赋值**（#353 / #343）。
+/// 变量名左侧加边界（Rust `regex` 不支持 lookbehind，改用 `(?:^|[^A-Za-z0-9_$])`），
+/// 避免把 `postsign = 'c'` 误匹配为 `sign`，并跳过先声明的空占位 `var x = '';`。
 fn js_var(html: &str, name: &str) -> Option<String> {
-    let re = regex::Regex::new(&format!(r#"(?:(?:var|let|const)\s+)?{name}\s*=\s*['"]([^'"]*)['"]"#)).ok()?;
-    re.captures(html).and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
+    let escaped = regex::escape(name);
+    let re = regex::Regex::new(&format!(
+        r#"(?:^|[^A-Za-z0-9_$])(?:(?:var|let|const)\s+)?{escaped}\s*=\s*['"]([^'"]*)['"]"#
+    ))
+    .ok()?;
+    re.captures_iter(html)
+        .filter_map(|c| c.get(1).map(|m| m.as_str()))
+        .filter(|s| !s.is_empty())
+        .last()
+        .map(str::to_string)
 }
 
 /// 读取未加引号的 JS 变量值（如 `var kdns = 0`）。
@@ -770,6 +783,7 @@ async fn resolve_share(share_url: &str, _pwd: Option<&str>) -> crate::ApiResult<
             pdir_fid: String::new(),
             fid_token: String::new(),
             modify_time: String::new(),
+            source_fid: String::new(),
         })
     } else {
         None
@@ -1001,6 +1015,7 @@ async fn list_share_folder(page: &SharePage, pwd: Option<&str>, _dir_fid: &str) 
                 pdir_fid: String::new(),
                 fid_token: String::new(),
                 modify_time: jstr(item, "time"),
+                source_fid: String::new(),
             });
             added += 1;
         }
@@ -1119,6 +1134,7 @@ async fn get_personal_download_link(
         pdir_fid: String::new(),
         fid_token: String::new(),
         modify_time: String::new(),
+        source_fid: String::new(),
     });
     share_download_from_page(&page, &file, Some(&info.passcode)).await
 }
@@ -1688,6 +1704,29 @@ mod tests {
         // domain 带 https 前缀
         let info = build_share_info("/file/1", "https://d.example.com", "");
         assert_eq!(info.share_url, "https://d.example.com/file/1");
+    }
+
+    #[test]
+    fn js_var_handles_empty_placeholder_and_word_boundary() {
+        // 1) 重复声明：先空后真值 → 取最后一个非空值
+        let html = "function down_p(){\n  var isngis = '';\n  var isngis = 'A2UFOwEwADFVXAY5BTVW';\n}";
+        assert_eq!(js_var(html, "isngis").as_deref(), Some("A2UFOwEwADFVXAY5BTVW"));
+        // 2) 随机变量名同样可取值
+        assert_eq!(
+            js_var("var vidksek = 'AGZbZQ08VWQGDwM8';", "vidksek").as_deref(),
+            Some("AGZbZQ08VWQGDwM8")
+        );
+        // 3) postsign / posign 不会被当作 sign
+        let html = "var postsign = 'c';\nvar posign = '?';";
+        assert_eq!(js_var(html, "sign"), None);
+        assert_eq!(js_var(html, "postsign").as_deref(), Some("c"));
+        // 4) 只有空占位 → None
+        assert_eq!(js_var("var isngis = '';", "isngis"), None);
+        // 5) 旧 wp_sign 写法保持可用
+        assert_eq!(js_var("var wp_sign = 'abc123';", "wp_sign").as_deref(), Some("abc123"));
+        // 域名族补 lanzn
+        assert!(is_lanzou_host("wwp.lanzn.com"));
+        assert!(is_lanzou_host("lanzn.cn"));
     }
 
     #[test]

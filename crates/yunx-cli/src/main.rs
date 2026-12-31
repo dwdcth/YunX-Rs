@@ -343,7 +343,7 @@ fn run_smoke() {
 
     let ver = core.version().expect("version failed");
     println!("VERSION {} preview={}", ver.version, ver.preview);
-    assert_eq!(ver.version, "1.3.4");
+    assert_eq!(ver.version, yunx_core::APP_VERSION);
 
     let share = core
         .parse_share("https://pan.quark.cn/s/abc123XYZ 提取码：a1b2")

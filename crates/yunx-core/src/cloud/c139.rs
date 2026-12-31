@@ -437,6 +437,7 @@ fn parse_share_files_response(resp: &Value, pca_id: &str) -> crate::ApiResult<Ve
                     let t = j_str(item, "udTime");
                     if t.is_empty() { j_str(item, "ctTime") } else { t }
                 },
+                source_fid: String::new(),
             });
         }
     }
@@ -459,6 +460,7 @@ fn parse_share_files_response(resp: &Value, pca_id: &str) -> crate::ApiResult<Ve
                     let t = j_str(item, "udTime");
                     if t.is_empty() { j_str(item, "ctTime") } else { t }
                 },
+                source_fid: String::new(),
             });
         }
     }
@@ -564,6 +566,7 @@ pub async fn list_cloud_files_page(
                     pdir_fid: parent_file_id.to_string(),
                     fid_token: j_str(item, "fileId"),
                     modify_time: j_str(item, "updatedAt"),
+                    source_fid: String::new(),
                 })
                 .collect()
         })

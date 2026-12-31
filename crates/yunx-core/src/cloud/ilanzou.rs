@@ -330,6 +330,7 @@ fn parse_item(item: &Value) -> Option<CloudFile> {
             pdir_fid: String::new(),
             fid_token: String::new(),
             modify_time: first_non_blank(&[&jstr(item, "updTime"), &jstr(item, "addTime")]),
+            source_fid: String::new(),
         })
     } else {
         let fid = first_non_blank(&[&jstr(item, "fileId")]);
@@ -344,6 +345,7 @@ fn parse_item(item: &Value) -> Option<CloudFile> {
             pdir_fid: String::new(),
             fid_token: String::new(),
             modify_time: first_non_blank(&[&jstr(item, "updTime"), &jstr(item, "addTime")]),
+            source_fid: String::new(),
         })
     }
 }

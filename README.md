@@ -1,6 +1,6 @@
 # 云析 YunX-Rs
 
-基于上游 [YunX-Desktop](https://github.com/tidain/YunX-Desktop)（`v1.3.4` / `8ee5495`）的 **100% 纯 Rust 原生跨平台重构版**。
+基于上游 [YunX-Desktop](https://github.com/tidain/YunX-Desktop)（`v1.3.5` / `503e737`）的 **100% 纯 Rust 原生跨平台重构版**。
 
 彻底移除 Go/Wails3、Vue/WebView 与 Kotlin/GraalVM/Gradle，将桌面客户端（`yunx`）、独立无头远程 WebUI 服务端（`yunx-web`）与本机 CDP 远程登录工具（`yunx-cli`）统一构建为自包含原生单二进制，覆盖 **Linux（x86_64 / ARM64 / LoongArch64 龙芯新世界）、Windows（x86_64）、macOS（Apple Silicon / Intel）** 6 大平台。
 
@@ -75,7 +75,7 @@
 | `crates/yunx-web/` | 远程 WebUI 服务端库与无图形依赖独立二进制 `yunx-web` |
 | `crates/yunx-app/` | CPUI 0.4.3 桌面主程序 `yunx`（含内置 WebUI 开关、`yunx serve` 无头模式与图标/`.desktop` 资源） |
 | `vendor/BaiduPCS-Rust/` | 上游 [BaiduPCS-Rust](https://github.com/komorebiCarry/BaiduPCS-Rust)（Apache-2.0）git submodule（保持只读干净，改动统一维护于 `patches/baidupcs-rust/`） |
-| `upstream/YunX-Desktop/` | 上游原版 git submodule（只读对照与同步源，当前 `8ee5495` / `v1.3.4`） |
+| `upstream/YunX-Desktop/` | 上游原版 git submodule（只读对照与同步源，当前 `503e737` / `v1.3.5`） |
 
 ---
 

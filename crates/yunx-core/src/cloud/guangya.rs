@@ -653,6 +653,34 @@ fn parse_file(item: &Value) -> CloudFile {
             &jstr(item, "createTime"),
             &jstr(item, "ctime"),
         ]),
+        source_fid: String::new(),
+    }
+}
+
+/// 分享列目录翻页判定三级回落（#229）：`hasMore` → `total`/游标偏移 → 满页且有游标。
+fn resolve_share_next_cursor(data: &Value, list_len: usize) -> Option<String> {
+    let next = jopt(data, "cursor");
+    let has_more = if data.get("hasMore").is_some() {
+        data.get("hasMore").and_then(Value::as_bool).unwrap_or(false)
+    } else if data.get("total").is_some() {
+        let total = data.get("total").and_then(Value::as_i64).unwrap_or(0);
+        let offset = next
+            .as_deref()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(list_len as i64);
+        list_len > 0 && total > 0 && offset < total
+    } else {
+        list_len >= PAGE_SIZE as usize && next.is_some()
+    };
+    if has_more { next } else { None }
+}
+
+/// 分享列目录请求体游标：网页端是数值偏移时原样发数字，非数字时按字符串发送（#229）。
+fn encode_share_cursor(cursor: &str) -> Value {
+    let trimmed = cursor.trim();
+    match trimmed.parse::<i64>() {
+        Ok(num) => json!(num),
+        Err(_) => json!(trimmed),
     }
 }
 
@@ -666,23 +694,17 @@ async fn list_share_files(access_token: &str, parent_id: &str, cursor: Option<&s
         "accessToken": access_token,
     });
     if let Some(cursor) = cursor.filter(|c| !c.trim().is_empty()) {
-        body["cursor"] = json!(cursor);
+        body["cursor"] = encode_share_cursor(cursor);
     }
     let json = business_request(SHARE_FILES, &body.to_string(), None, None).await?;
     check_business(&json, "获取分享文件列表失败")?;
     let Some(data) = data_of(&json) else {
         return Ok((Vec::new(), None));
     };
-    let list = list_array(data).map(|arr| arr.iter().map(parse_file).collect()).unwrap_or_default();
-    let has_more = data.get("hasMore").and_then(Value::as_bool).unwrap_or(false);
-    let next = jopt(data, "cursor");
-    let effective_next = if has_more && next.is_some() {
-        next
-    } else if !has_more {
-        None
-    } else {
-        next
-    };
+    let list: Vec<CloudFile> = list_array(data)
+        .map(|arr| arr.iter().map(parse_file).collect())
+        .unwrap_or_default();
+    let effective_next = resolve_share_next_cursor(data, list.len());
     Ok((list, effective_next))
 }
 
@@ -1393,5 +1415,44 @@ mod tests {
         // 兜底启发式：isFolder 布尔
         let dir2 = parse_file(&serde_json::json!({ "id": "f3", "name": "x", "isFolder": true }));
         assert!(dir2.isdir);
+    }
+
+    #[test]
+    fn share_cursor_fallback_and_numeric_encoding() {
+        // 1) 显式 hasMore
+        assert_eq!(
+            resolve_share_next_cursor(&serde_json::json!({ "hasMore": true, "cursor": "100" }), 100).as_deref(),
+            Some("100")
+        );
+        assert_eq!(
+            resolve_share_next_cursor(&serde_json::json!({ "hasMore": false, "cursor": "100" }), 100),
+            None
+        );
+        // 2) 无 hasMore 时回落 total / cursor 偏移
+        assert_eq!(
+            resolve_share_next_cursor(&serde_json::json!({ "total": 250, "cursor": "100" }), 100).as_deref(),
+            Some("100")
+        );
+        assert_eq!(
+            resolve_share_next_cursor(&serde_json::json!({ "total": 100, "cursor": "100" }), 100),
+            None
+        );
+        assert_eq!(
+            resolve_share_next_cursor(&serde_json::json!({ "total": 200, "cursor": "tok" }), 0),
+            None
+        );
+        // 3) 均无时回落满页 + 有游标
+        assert_eq!(
+            resolve_share_next_cursor(&serde_json::json!({ "cursor": "200" }), PAGE_SIZE as usize).as_deref(),
+            Some("200")
+        );
+        assert_eq!(
+            resolve_share_next_cursor(&serde_json::json!({ "cursor": "200" }), (PAGE_SIZE - 1) as usize),
+            None
+        );
+        assert_eq!(resolve_share_next_cursor(&serde_json::json!({}), PAGE_SIZE as usize), None);
+        // 游标序列化：纯数字保持 number，非数字保持 string
+        assert_eq!(encode_share_cursor("100"), serde_json::json!(100));
+        assert_eq!(encode_share_cursor("abc_tok"), serde_json::json!("abc_tok"));
     }
 }

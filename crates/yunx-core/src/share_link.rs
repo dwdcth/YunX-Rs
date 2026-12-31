@@ -109,7 +109,7 @@ pub struct ShareSession {
     pub title: String,
 }
 
-/// 分享文件/目录项（内部模型；含 DTO 没有的 pdir_fid）。
+/// 分享文件/目录项（内部模型；含 DTO 没有的 pdir_fid / source_fid）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CloudFile {
     pub fid: String,
@@ -119,6 +119,8 @@ pub struct CloudFile {
     pub pdir_fid: String,
     pub fid_token: String,
     pub modify_time: String,
+    /// 服务端原始文件 ID（如百度 `fs_id`）：当 `fid` 因导航需要被换成路径时保留原始 ID 供转存使用（#104）。
+    pub source_fid: String,
 }
 
 impl CloudFile {
@@ -131,6 +133,16 @@ impl CloudFile {
             pdir_fid: String::new(),
             fid_token: fid_token.to_string(),
             modify_time: String::new(),
+            source_fid: String::new(),
+        }
+    }
+
+    /// 返回用于转存/取链的服务端原始文件 ID；未单独填写 `source_fid` 时回退 `fid`。
+    pub fn effective_source_fid(&self) -> &str {
+        if !self.source_fid.trim().is_empty() {
+            self.source_fid.trim()
+        } else {
+            self.fid.trim()
         }
     }
 }
@@ -144,6 +156,7 @@ impl From<&CloudFile> for crate::types::ShareFile {
             isdir: f.isdir,
             fid_token: f.fid_token.clone(),
             modify_time: f.modify_time.clone(),
+            source_fid: f.source_fid.clone(),
         }
     }
 }
@@ -390,7 +403,7 @@ fn regexes() -> &'static ParserRegexes {
         pwd_in_115_url: Regex::new(r"[?&]password=([A-Za-z0-9]+)").unwrap(),
         guangya: Regex::new(r"(?i)guangyapan\.com/s/([A-Za-z0-9_-]+)").unwrap(),
         ilanzou: Regex::new(r"(?i)(?:^|[/.])ilanzou\.(?:com|net|org|cn)/s/([A-Za-z0-9_-]+)").unwrap(),
-        lanzou: Regex::new(r"(?i)(?:^|[/.])(?:lanzou[a-z0-9-]*|lan[zs]o[ux])\.(?:com|net|org|cn)/([A-Za-z0-9]+)").unwrap(),
+        lanzou: Regex::new(r"(?i)(?:^|[/.])(?:lanzou[a-z0-9-]*|lan[zs]o[ux]|lanzn)\.(?:com|net|org|cn)/([A-Za-z0-9]+)").unwrap(),
         pwd_in_lanzou_url: Regex::new(r"(?i)[?&](?:pwd|pass|passcode|password)=([A-Za-z0-9]+)").unwrap(),
         pwd_in_url: Regex::new(r"[?&]pwd=([A-Za-z0-9]+)").unwrap(),
         pwd_in_text: Regex::new(r"(?:提取码|访问码|密码)[：:]\s*([A-Za-z0-9]{4,8})").unwrap(),
@@ -525,6 +538,7 @@ mod tests {
             ("https://www.guangyapan.com/s/A_b-9", SharePlatform::Guangya, "A_b-9", None),
             ("https://www.ilanzou.com/s/ab12cd", SharePlatform::ILanzou, "ab12cd", None),
             ("https://wwap.lanzouj.com/iAB12c", SharePlatform::Lanzou, "iAB12c", None),
+            ("https://wwp.lanzn.com/iAB12c", SharePlatform::Lanzou, "iAB12c", None),
             ("https://www.lanzoux.com/iAB12c?pwd=xyz9", SharePlatform::Lanzou, "iAB12c", Some("xyz9")),
             (
                 "https://pan.baidu.com/share/init?surl=abcDEF12&pwd=9876",

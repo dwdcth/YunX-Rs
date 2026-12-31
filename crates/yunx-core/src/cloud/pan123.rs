@@ -270,6 +270,7 @@ fn parse_info_list(data: &Value) -> Vec<CloudFile> {
                     jstr(item, "StorageNode")
                 ),
                 modify_time: jstr(item, "UpdateAt"),
+                source_fid: String::new(),
             }
         })
         .collect()
@@ -624,6 +625,11 @@ pub async fn create_session(url: &str, pwd: Option<&str>, cred: &str) -> crate::
     })
 }
 
+/// 过滤自引用目录项，防止 123 整目录分享进入无限循环（#115）。
+fn drop_self_referencing_dirs(files: &mut Vec<CloudFile>, dir_fid: &str) {
+    files.retain(|f| !(f.isdir && f.fid == dir_fid));
+}
+
 pub async fn list_files(session: &ShareSession, dir_fid: &str, cred: &str) -> crate::ApiResult<Vec<CloudFile>> {
     let _ = cred;
     // alist 实证：next 参数始终固定 "0"，翻页靠 Page 递增；
@@ -639,6 +645,7 @@ pub async fn list_files(session: &ShareSession, dir_fid: &str, cred: &str) -> cr
             break;
         }
     }
+    drop_self_referencing_dirs(&mut all, dir_fid);
     Ok(all)
 }
 
@@ -1093,5 +1100,18 @@ mod tests {
         assert!(is_valid_token("eyJhbGciOi.abc"));
         assert!(!is_valid_token(""));
         assert!(!is_valid_token("bad\ntoken"));
+    }
+
+    #[test]
+    fn self_referencing_dir_is_filtered() {
+        let mut files = vec![
+            CloudFile::new("100", "self", 0, true, ""),
+            CloudFile::new("100", "same-id-file.txt", 12, false, ""),
+            CloudFile::new("200", "child", 0, true, ""),
+        ];
+        drop_self_referencing_dirs(&mut files, "100");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].fname, "same-id-file.txt");
+        assert_eq!(files[1].fid, "200");
     }
 }

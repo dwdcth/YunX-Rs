@@ -168,7 +168,8 @@ pub(crate) fn sanitize(relative_path: &str, fallback_name: &str) -> Option<SafeP
         return None;
     }
     let raw_parts: Vec<&str> = normalized.split('/').collect();
-    if raw_parts.iter().any(|p| *p == "." || *p == "..") {
+    // 按 trim 后判断：sanitize_name 会 trim 每一段，" .. " 净化后就是 ".."（#330）
+    if raw_parts.iter().any(|p| matches!(p.trim(), "." | "..")) {
         return None;
     }
     let parts: Vec<&str> = raw_parts.into_iter().filter(|p| !p.is_empty()).collect();
@@ -756,12 +757,26 @@ async fn get_total_size(url: &str, headers: &HashMap<String, String>) -> Option<
     probe_size(url, headers, false).await
 }
 
+/// 运行时注入动态鉴权头（目前仅对 `https://api.github.com/repos/...` 生效，凭证不落盘到 DB/URL）。
+fn apply_runtime_download_headers(url: &str, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    let token = if url.starts_with("https://api.github.com/repos/") {
+        crate::github::github_token_store::get_token()
+    } else {
+        None
+    };
+    for (k, v) in crate::github::github_download_auth_headers(url, token.as_deref()) {
+        req = req.header(k, v);
+    }
+    req
+}
+
 async fn probe_size(url: &str, headers: &HashMap<String, String>, with_range: bool) -> Option<i64> {
     let client = crate::http::download_client().await;
     let mut req = client.get(url);
     for (k, v) in headers {
         req = req.header(k, v);
     }
+    req = apply_runtime_download_headers(url, req);
     if with_range {
         req = req.header("Range", "bytes=0-0");
     }
@@ -972,6 +987,7 @@ async fn chunk_attempt(
     for (k, v) in headers {
         req = req.header(k, v);
     }
+    req = apply_runtime_download_headers(url, req);
     let range = if unknown_total {
         format!("bytes={from}-")
     } else {
@@ -1112,6 +1128,7 @@ async fn download_full(
     for (k, v) in headers {
         req = req.header(k, v);
     }
+    req = apply_runtime_download_headers(url, req);
     let response = match req.send().await {
         Ok(response) => response,
         Err(_) => return Ok(false),
@@ -1270,6 +1287,7 @@ async fn channel_attempt(
     for (k, v) in headers {
         req = req.header(k, v);
     }
+    req = apply_runtime_download_headers(url, req);
     req = req.header("Range", format!("bytes={from}-{end}"));
     let response = match req.send().await {
         Ok(response) => response,
@@ -1630,6 +1648,8 @@ struct TaskJob {
 
 struct EngineInner {
     force_cache: Mutex<std::collections::HashSet<i64>>,
+    /// 已进入终态提交（COMPLETED 落库）的任务集合：与 `pause()` 互斥，彻底消除 #320 窄窗 TOCTOU。
+    finalized: Mutex<std::collections::HashSet<i64>>,
     jobs: Mutex<HashMap<i64, TaskJob>>,
     stats: Mutex<HashMap<i64, TaskStats>>,
     chunk_maps: Mutex<HashMap<i64, Arc<Mutex<HashMap<String, Arc<InflightChunk>>>>>>,
@@ -1653,6 +1673,7 @@ fn engine() -> &'static Arc<EngineInner> {
     ENGINE.get_or_init(|| {
         Arc::new(EngineInner {
             force_cache: Mutex::new(std::collections::HashSet::new()),
+            finalized: Mutex::new(std::collections::HashSet::new()),
             jobs: Mutex::new(HashMap::new()),
             stats: Mutex::new(HashMap::new()),
             chunk_maps: Mutex::new(HashMap::new()),
@@ -1816,21 +1837,33 @@ pub async fn pause(task_id: i64) -> PauseResult {
     {
         return PauseResult::Paused;
     }
-    let Some(task) = crate::db::global().task_get(task_id).ok().flatten() else {
-        return PauseResult::Paused;
-    };
-    if task.status != DownloadTaskEntity::STATUS_DOWNLOADING
-        && task.status != DownloadTaskEntity::STATUS_PENDING
-    {
-        return PauseResult::Paused;
-    }
-    // 以磁盘 part/seg 真实大小为准回写进度（暂停瞬间最后一次 on_bytes 可能被取消丢弃）
+    // 先在锁外算磁盘已收字节数，再持 finalized 短锁与 finalize_completed_download 互斥（P2-2 / #320）
     let real = chunk_dir_size(&chunk_dir_of(task_id));
-    let db = crate::db::global();
-    if real > task.downloaded_size {
-        let _ = db.task_update_progress(task_id, DownloadTaskEntity::STATUS_PAUSED, real, task.total_size);
-    } else {
-        let _ = db.task_update_status(task_id, DownloadTaskEntity::STATUS_PAUSED);
+    {
+        let _finalized = engine().finalized.lock().unwrap_or_else(|e| e.into_inner());
+        if _finalized.contains(&task_id) {
+            debug_log::log(task_id, "暂停被忽略", "任务已完成，保持完成态");
+            return PauseResult::AlreadyCompleted;
+        }
+        let db = crate::db::global();
+        let Some(task) = db.task_get(task_id).ok().flatten() else {
+            return PauseResult::Paused;
+        };
+        if task.status == DownloadTaskEntity::STATUS_COMPLETED {
+            debug_log::log(task_id, "暂停被忽略", "任务已完成，保持完成态");
+            return PauseResult::AlreadyCompleted;
+        }
+        if task.status != DownloadTaskEntity::STATUS_DOWNLOADING
+            && task.status != DownloadTaskEntity::STATUS_PENDING
+        {
+            return PauseResult::Paused;
+        }
+        // 以磁盘 part/seg 真实大小为准回写进度（暂停瞬间最后一次 on_bytes 可能被取消丢弃）
+        if real > task.downloaded_size {
+            let _ = db.task_update_progress(task_id, DownloadTaskEntity::STATUS_PAUSED, real, task.total_size);
+        } else {
+            let _ = db.task_update_status(task_id, DownloadTaskEntity::STATUS_PAUSED);
+        }
     }
     debug_log::log(task_id, "已暂停", &format!("磁盘已收 {real} 字节"));
     PauseResult::Paused
@@ -1846,6 +1879,9 @@ pub async fn start(task_id: i64) -> ResumeResult {
     if task.status == DownloadTaskEntity::STATUS_COMPLETED {
         debug_log::log(task_id, "继续被忽略", "任务已完成，无需继续");
         return ResumeResult::AlreadyCompleted;
+    }
+    if let Ok(mut finalized) = engine().finalized.lock() {
+        finalized.remove(&task_id);
     }
     {
         let Ok(mut jobs) = engine().jobs.lock() else { return ResumeResult::Started };
@@ -1885,6 +1921,9 @@ pub async fn remove(task_id: i64, delete_local: bool) {
         guard.remove(&task_id);
     }
     if let Ok(mut guard) = engine().start_times.lock() {
+        guard.remove(&task_id);
+    }
+    if let Ok(mut guard) = engine().finalized.lock() {
         guard.remove(&task_id);
     }
     if delete_local
@@ -2109,6 +2148,26 @@ async fn run_task_with_retry(task_id: i64, cancel: Arc<AtomicBool>) {
                         return;
                     }
                 }
+                TaskFailure::ChunkVerification(message) => {
+                    // 校验失败的分片不可信：先清空分片目录并归零进度再重试，避免 100%→0%→100% 循环合并坏分片（#165）
+                    debug_log::log(
+                        task_id,
+                        "校验失败重下",
+                        &format!("丢弃分片目录重新下载：{message}"),
+                    );
+                    let _ = std::fs::remove_dir_all(chunk_dir_of(task_id));
+                    let db = crate::db::global();
+                    let cur_total = db.task_get(task_id).ok().flatten().map(|t| t.total_size).unwrap_or(0);
+                    let _ = db.task_update_progress(task_id, DownloadTaskEntity::STATUS_DOWNLOADING, 0, cur_total);
+                    attempts += 1;
+                    if !cancel.load(Ordering::SeqCst) && attempts <= max_retries {
+                        tokio::time::sleep(Duration::from_millis(1200 * attempts as u64)).await;
+                    } else {
+                        fail_task(task_id, &message);
+                        engine().remove_stats(task_id);
+                        return;
+                    }
+                }
                 TaskFailure::DirectFallback(reason) => {
                     // 直写回退缓存分片：清直写标记后立即重跑（不消耗重试次数）
                     debug_log::log(task_id, "直写回退", &reason);
@@ -2136,6 +2195,8 @@ fn fail_task(task_id: i64, message: &str) {
 enum TaskFailure {
     Cancelled { message: Option<String> },
     Failed(String),
+    /// 分片摘要 / 合并大小校验失败：重试前必须丢弃分片目录重新下载（#165）。
+    ChunkVerification(String),
     /// 实验性直写无法继续（服务器不支持 Range / 临时文件创建失败）：上层清直写状态后
     /// 立即按缓存分片重跑（不算一次失败重试，不消耗 retryCount）。
     DirectFallback(String),
@@ -2319,7 +2380,8 @@ async fn run_task(task_id: i64, cancel: &Arc<AtomicBool>) -> Result<(), TaskFail
     let (chunk_count, main_pool_count) = if can_reuse {
         (stored_chunks.unwrap() as i32, stored_main.unwrap() as i32)
     } else {
-        if !stored_plan.is_empty() {
+        let need_reset = !stored_plan.is_empty() || has_residual_chunks(&chunk_dir);
+        if need_reset {
             debug_log::log(
                 task_id,
                 "断点失效",
@@ -2387,55 +2449,16 @@ async fn run_task(task_id: i64, cancel: &Arc<AtomicBool>) -> Result<(), TaskFail
         report_scale: (1, 1),
     });
 
-    // ---------- 弹性区：完整 seg 登记为已完成区间；不完整 seg 删除重下 ----------
-    let mut completed_elastic: Vec<(i64, i64)> = Vec::new();
-    if elastic_start < total {
-        if let Ok(entries) = std::fs::read_dir(&chunk_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                if !name.starts_with("seg_") || !name.ends_with(".part") {
-                    continue;
-                }
-                if let Some(range) = parse_seg_range(&path) {
-                    let len = entry.metadata().map(|m| m.len() as i64).unwrap_or(0);
-                    if len < range.1 - range.0 + 1 {
-                        let _ = std::fs::remove_file(&path);
-                    } else if range.0 >= elastic_start {
-                        completed_elastic.push(range);
-                    }
-                }
-            }
-        }
-    }
+    // ---------- 续传净化：清理计划外/越界/不完整/重叠分片并计算真实已下载起点（#165/#126） ----------
+    let (completed_elastic, init) = sanitize_resume_chunks(
+        task_id,
+        &chunk_dir,
+        total,
+        chunk_size,
+        main_pool_count,
+        elastic_start,
+    );
     let allocator = Arc::new(ElasticAllocator::new(total, elastic_start, actual_workers, chunk_size, completed_elastic));
-
-    // 统计已有 part/seg 大小（断点续传起点）：按「当前计划」逐片校验，不能按磁盘长度求和
-    let mut init: i64 = 0;
-    for i in 0..main_pool_count {
-        let begin = i as i64 * chunk_size;
-        let end = (begin + chunk_size).min(total);
-        let len = chunk_dir.join(format!("part_{i}")).metadata().map(|m| m.len() as i64).unwrap_or(0);
-        init += len.clamp(0, (end - begin).max(0));
-    }
-    let seg_region_start = main_pool_count as i64 * chunk_size;
-    if let Ok(entries) = std::fs::read_dir(&chunk_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            if !name.starts_with("seg_") || !name.ends_with(".part") {
-                continue;
-            }
-            if let Some(range) = parse_seg_range(&path) {
-                // 落在主池区间里的 seg 属于旧计划残留：不计入
-                if range.0 >= seg_region_start {
-                    let len = entry.metadata().map(|m| m.len() as i64).unwrap_or(0);
-                    init += len.clamp(0, range.1 - range.0 + 1);
-                }
-            }
-        }
-    }
-    init = init.min(total);
     progress.downloaded.store(init, Ordering::SeqCst);
     // ★ 以磁盘真实长度为准双向回写 DB（避免进度回跳 / 残留 100% 卡死）
     if init != task.downloaded_size {
@@ -2817,7 +2840,99 @@ fn effective_save_dir(task: &DownloadTaskEntity) -> Option<String> {
     crate::settings::SettingsRepository::new().download_dir_uri()
 }
 
-/// 最终合并文件列表：主池 part_0..part_{n-1} + 弹性区 seg 按 start 排序。
+/// 目录内是否存在可干扰分片计划的残留分片（#165）。
+fn has_residual_chunks(chunk_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(chunk_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        s.starts_with("part_") || s == "full_single.bin" || (s.starts_with("seg_") && s.ends_with(".part"))
+    })
+}
+
+/// 续传前净化分片目录（#165 / #126）：
+/// - 删除越界、落在主池区、不完整、超长或与靠前已完成块重叠的弹性分片 `seg_*.part`；
+/// - 删除超长的 `part_i` 以及计划外/非法命名的 `part_*`；
+/// - 返回 `(completed_elastic, init_downloaded.min(total))`。
+fn sanitize_resume_chunks(
+    task_id: i64,
+    chunk_dir: &Path,
+    total: i64,
+    chunk_size: i64,
+    main_pool_count: i32,
+    elastic_start: i64,
+) -> (Vec<(i64, i64)>, i64) {
+    let mut elastic_candidates: Vec<(PathBuf, (i64, i64))> = Vec::new();
+    let mut part_files: Vec<(PathBuf, String)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(chunk_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("seg_") && name.ends_with(".part") {
+                let len = entry.metadata().map(|m| m.len() as i64).unwrap_or(0);
+                let range = parse_seg_range(&path);
+                let keep = range.is_some_and(|(s, e)| {
+                    e >= s
+                        && s >= elastic_start
+                        && e < total
+                        && len == e - s + 1
+                });
+                if keep && let Some(r) = range {
+                    elastic_candidates.push((path, r));
+                } else {
+                    debug_log::log(
+                        task_id,
+                        "清理残留分片",
+                        &format!("删除不可复用的弹性分片 {name}（长度={len}）"),
+                    );
+                    let _ = std::fs::remove_file(&path);
+                }
+            } else if name.starts_with("part_") {
+                part_files.push((path, name));
+            }
+        }
+    }
+    // 按起点排序，删除与前块重叠的靠后弹性块（#126）
+    elastic_candidates.sort_by_key(|(_, (s, _))| *s);
+    let mut completed_elastic: Vec<(i64, i64)> = Vec::new();
+    let mut covered_until = elastic_start - 1;
+    for (path, (s, e)) in elastic_candidates {
+        if s <= covered_until {
+            let _ = std::fs::remove_file(&path);
+        } else {
+            completed_elastic.push((s, e));
+            covered_until = e;
+        }
+    }
+    let mut downloaded: i64 = 0;
+    for i in 0..main_pool_count {
+        let begin = i as i64 * chunk_size;
+        let end = (begin + chunk_size).min(total);
+        let expected_len = (end - begin).max(0);
+        let part_file = chunk_dir.join(format!("part_{i}"));
+        let len = part_file.metadata().map(|m| m.len() as i64).unwrap_or(0);
+        if len > expected_len {
+            let _ = std::fs::remove_file(&part_file);
+        } else {
+            downloaded += len.clamp(0, expected_len);
+        }
+    }
+    for (path, name) in part_files {
+        let valid_idx = name
+            .strip_prefix("part_")
+            .and_then(|s| s.parse::<i32>().ok())
+            .is_some_and(|idx| (0..main_pool_count).contains(&idx));
+        if !valid_idx {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    for (s, e) in &completed_elastic {
+        downloaded += e - s + 1;
+    }
+    (completed_elastic, downloaded.min(total))
+}
 fn final_chunk_files(chunk_dir: &Path, main_pool_count: i32) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = (0..main_pool_count).map(|i| chunk_dir.join(format!("part_{i}"))).collect();
     let mut elastic: Vec<(i64, PathBuf)> = Vec::new();
@@ -2825,8 +2940,10 @@ fn final_chunk_files(chunk_dir: &Path, main_pool_count: i32) -> Vec<PathBuf> {
         for entry in entries.flatten() {
             let path = entry.path();
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            if name.starts_with("seg_") && name.ends_with(".part") {
-                let start = parse_seg_range(&path).map(|r| r.0).unwrap_or(i64::MAX);
+            // 只合并文件名可解析为合法区间的 seg 块（命名异常的残留不参与合并 #165）
+            if name.starts_with("seg_") && name.ends_with(".part")
+                && let Some((start, _)) = parse_seg_range(&path)
+            {
                 elastic.push((start, path));
             }
         }
@@ -3098,12 +3215,18 @@ async fn finish_download(
     let expected = expected_digests.clone();
     let stats_engine = engine().clone();
     let dest_path = dest.clone();
+    let chunk_dir_owned = chunk_dir.to_path_buf();
     // 预分配长度用分片实际字节数（sum of files），非远端声明 total
     let actual_bytes_for_alloc: u64 = files.iter().map(|f| f.metadata().map(|m| m.len()).unwrap_or(0)).sum();
-    let merge_result = tokio::task::spawn_blocking(move || {
+    enum MergeError {
+        Cancelled,
+        Verification(String),
+        Other(String),
+    }
+    let merge_result = tokio::task::spawn_blocking(move || -> Result<i64, MergeError> {
         let mut written: i64 = 0;
         let mut full_digest = if full_sha_enabled { Some(Sha256::new()) } else { None };
-        let file = std::fs::File::create(&dest_path).map_err(|e| e.to_string())?;
+        let file = std::fs::File::create(&dest_path).map_err(|e| MergeError::Other(e.to_string()))?;
         // ★ 预分配磁盘空间：大文件顺序写满前先 set_len，减少碎片与扩容重分配
         //   （失败静默忽略——不影响正确性，只是退化为普通创建）。
         //   合并全程顺序写满 merge_total 字节，最终长度与预分配一致、无空洞。
@@ -3120,21 +3243,21 @@ async fn finish_download(
                 let _ = out.flush();
                 drop(out);
                 let _ = std::fs::remove_file(&dest_path);
-                return Err("cancelled".to_string());
+                return Err(MergeError::Cancelled);
             }
             let mut digest = Sha256::new();
-            let mut file = std::fs::File::open(part).map_err(|e| e.to_string())?;
+            let mut file = std::fs::File::open(part).map_err(|e| MergeError::Other(e.to_string()))?;
             loop {
                 if cancel_flag.load(Ordering::SeqCst) {
                     drop(out);
                     let _ = std::fs::remove_file(&dest_path);
-                    return Err("cancelled".to_string());
+                    return Err(MergeError::Cancelled);
                 }
-                let read = file.read(&mut buffer).map_err(|e| e.to_string())?;
+                let read = file.read(&mut buffer).map_err(|e| MergeError::Other(e.to_string()))?;
                 if read == 0 {
                     break;
                 }
-                out.write_all(&buffer[..read]).map_err(|e| e.to_string())?;
+                out.write_all(&buffer[..read]).map_err(|e| MergeError::Other(e.to_string()))?;
                 digest.update(&buffer[..read]);
                 if let Some(full) = full_digest.as_mut() {
                     full.update(&buffer[..read]);
@@ -3158,11 +3281,13 @@ async fn finish_download(
                 if expected_hex != &hex {
                     drop(out);
                     let _ = std::fs::remove_file(&dest_path);
-                    return Err(format!("分片 {part_name} 校验失败：内容与下载时不一致（已拒绝保存损坏文件）"));
+                    return Err(MergeError::Verification(format!(
+                        "分片 {part_name} 校验失败：内容与下载时不一致（已拒绝保存损坏文件）"
+                    )));
                 }
             }
         }
-        out.flush().map_err(|e| e.to_string())?;
+        out.flush().map_err(|e| MergeError::Other(e.to_string()))?;
         drop(out);
         if let Some(full) = full_digest {
             let full_hex = hex::encode(full.finalize());
@@ -3170,30 +3295,36 @@ async fn finish_download(
         }
         if total > 0 && written != total {
             let _ = std::fs::remove_file(&dest_path);
-            return Err(format!("文件大小校验失败：期望 {total} 字节，实际 {written} 字节（已拒绝保存损坏文件）"));
+            return Err(MergeError::Verification(format!(
+                "文件大小校验失败：期望 {total} 字节，实际 {written} 字节（已拒绝保存损坏文件）"
+            )));
         }
+        // ★ 成品已完整落盘：在 spawn_blocking 内不可取消地完成 COMPLETED 记账、回调与分片清理（#320）
+        let saved = dest_path.to_string_lossy().to_string();
+        finalize_completed_download(merge_task_id, Some(&chunk_dir_owned), &files, &saved, total);
         Ok(written)
     })
     .await;
     match merge_result {
-        Ok(Ok(_)) => {}
-        Ok(Err(reason)) => {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(MergeError::Cancelled)) => {
             engine().remove_stats(task_id);
-            if reason == "cancelled" {
-                return Err(cancelled());
-            }
-            return Err(TaskFailure::Failed(reason));
+            Err(cancelled())
+        }
+        Ok(Err(MergeError::Verification(reason))) => {
+            engine().remove_stats(task_id);
+            Err(TaskFailure::ChunkVerification(reason))
+        }
+        Ok(Err(MergeError::Other(reason))) => {
+            engine().remove_stats(task_id);
+            Err(TaskFailure::Failed(reason))
         }
         Err(join_err) => {
             let _ = std::fs::remove_file(&dest);
             engine().remove_stats(task_id);
-            return Err(TaskFailure::Failed(format!("合并任务异常：{join_err}")));
+            Err(TaskFailure::Failed(format!("合并任务异常：{join_err}")))
         }
     }
-    // ★ 提交成功 = 成品已完整落盘，收尾一口气做完（COMPLETED / 回调 / 清分片）
-    let saved = dest.to_string_lossy().to_string();
-    finalize_completed_download(task_id, Some(chunk_dir), chunk_files, &saved, total);
-    Ok(())
 }
 
 /// 成品收尾：写 COMPLETED（含平均速度）、触发完成回调、清合并进度与分片目录。
@@ -3204,7 +3335,12 @@ fn finalize_completed_download(task_id: i64, cleanup_dir: Option<&Path>, chunk_f
     let elapsed_sec = ((now_millis() - start) as f64 / 1000.0).max(1.0);
     let avg = if total > 0 { (total as f64 / elapsed_sec) as i64 } else { 0 };
     debug_log::log(task_id, "完成", &format!("总大小={total} 平均速度={avg} B/s 保存={saved_path}"));
-    let _ = db.task_complete(task_id, DownloadTaskEntity::STATUS_COMPLETED, saved_path, avg);
+    {
+        // 与 pause() 互斥：在 finalized 短锁内原子登记并写 COMPLETED，随后立即放锁再做回调与删目录（P2-2）
+        let mut finalized = engine().finalized.lock().unwrap_or_else(|e| e.into_inner());
+        finalized.insert(task_id);
+        let _ = db.task_complete(task_id, DownloadTaskEntity::STATUS_COMPLETED, saved_path, avg);
+    }
     let callback = engine().callbacks.lock().ok().and_then(|mut g| g.remove(&task_id));
     engine().remove_stats(task_id);
     if let Some(dir) = cleanup_dir {
@@ -4103,6 +4239,8 @@ mod tests {
     #[test]
     fn sanitize_path_traversal_rejected() {
         assert!(sanitize("../etc/passwd", "fallback").is_none());
+        assert!(sanitize(" .. /etc/passwd", "fallback").is_none());
+        assert!(sanitize("a/ . /b.txt", "fallback").is_none());
         assert!(sanitize("/abs/path", "fallback").is_none());
         assert!(sanitize("a/./b", "fallback").is_none());
         let safe = sanitize("文件夹A/子/文件.mp4", "fallback").unwrap();
@@ -4179,6 +4317,49 @@ mod tests {
         assert_eq!(parse_seg_range(&bad), None);
         let not_seg = dir.path().join("part_0");
         assert_eq!(parse_seg_range(&not_seg), None);
+    }
+
+    #[test]
+    fn sanitize_resume_chunks_drops_invalid_overlapping_and_residual() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        assert!(!has_residual_chunks(d));
+        // 主池: 2 片 × 100 字节 → [0, 100), [100, 200); 弹性区: [200, 500)
+        std::fs::write(d.join("part_0"), vec![0u8; 60]).unwrap();
+        std::fs::write(d.join("part_1"), vec![0u8; 150]).unwrap(); // 超长（>100）应删除
+        std::fs::write(d.join("part_2"), vec![0u8; 10]).unwrap(); // 计划外应删除
+        std::fs::write(d.join("part_bad"), vec![0u8; 10]).unwrap(); // 非法命名应删除
+        // 弹性分片
+        std::fs::write(d.join("seg_100_199.part"), vec![0u8; 100]).unwrap(); // 落在主池区应删除
+        std::fs::write(d.join("seg_200_299.part"), vec![0u8; 100]).unwrap(); // 合法保留
+        std::fs::write(d.join("seg_250_349.part"), vec![0u8; 100]).unwrap(); // 与 200..299 重叠应删除
+        std::fs::write(d.join("seg_350_399.part"), vec![0u8; 20]).unwrap(); // 不完整应删除
+        std::fs::write(d.join("seg_400_599.part"), vec![0u8; 200]).unwrap(); // 越界应删除
+        std::fs::write(d.join("seg_bad.part"), vec![0u8; 10]).unwrap(); // 命名异常应删除
+        assert!(has_residual_chunks(d));
+
+        let (completed, downloaded) = sanitize_resume_chunks(1, d, 500, 100, 2, 200);
+        assert_eq!(completed, vec![(200, 299)]);
+        assert_eq!(downloaded, 160);
+        assert!(d.join("part_0").exists());
+        assert!(!d.join("part_1").exists());
+        assert!(!d.join("part_2").exists());
+        assert!(!d.join("part_bad").exists());
+        assert!(!d.join("seg_100_199.part").exists());
+        assert!(d.join("seg_200_299.part").exists());
+        assert!(!d.join("seg_250_349.part").exists());
+        assert!(!d.join("seg_350_399.part").exists());
+        assert!(!d.join("seg_400_599.part").exists());
+        assert!(!d.join("seg_bad.part").exists());
+
+        // final_chunk_files 忽略非法命名的 seg_bad.part
+        std::fs::write(d.join("seg_bad.part"), vec![0u8; 5]).unwrap();
+        let merged = final_chunk_files(d, 2);
+        let names: Vec<String> = merged
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["part_0", "part_1", "seg_200_299.part"]);
     }
 
     #[test]
@@ -5075,6 +5256,9 @@ mod tests {
         }
         if let Ok(mut forced) = engine().force_cache.lock() {
             forced.clear();
+        }
+        if let Ok(mut finalized) = engine().finalized.lock() {
+            finalized.clear();
         }
         if let Ok(mut alts) = engine().alt_sources.lock() {
             alts.clear();

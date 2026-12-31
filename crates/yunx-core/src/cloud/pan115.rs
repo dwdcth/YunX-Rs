@@ -572,6 +572,7 @@ fn parse_personal_files(json: &Value) -> Vec<CloudFile> {
                 pdir_fid: if is_dir { jstr(item, "pid") } else { jstr(item, "cid") },
                 fid_token: jstr(item, "pc"),
                 modify_time: jstr(item, "t"),
+                source_fid: String::new(),
             })
         })
         .collect()
@@ -599,6 +600,7 @@ fn parse_share_files(data: &Value) -> Vec<CloudFile> {
                 pdir_fid: if is_dir { jstr(item, "pid") } else { jstr(item, "cid") },
                 fid_token: String::new(),
                 modify_time: jstr(item, "t"),
+                source_fid: String::new(),
             })
         })
         .collect()
