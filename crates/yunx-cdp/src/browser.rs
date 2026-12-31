@@ -1,7 +1,7 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
@@ -163,8 +163,11 @@ impl CdpBrowser {
                 .arg("--disable-gpu")
                 .arg("--disable-blink-features=AutomationControlled");
             #[cfg(target_os = "linux")]
-            if is_root_user() {
-                cmd.arg("--no-sandbox");
+            {
+                cmd.arg("--disable-dev-shm-usage");
+                if is_root_user() || is_ci_or_container() {
+                    cmd.arg("--no-sandbox");
+                }
             }
         }
         if let Some(ua) = opts.user_agent.as_deref().filter(|s| !s.is_empty()) {
@@ -192,11 +195,23 @@ impl CdpBrowser {
             .take()
             .ok_or_else(|| "无法读取浏览器 stderr".to_string())?;
         let (ws_tx, ws_rx) = mpsc::channel::<String>();
+        let recent_stderr: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recent_stderr_reader = recent_stderr.clone();
         std::thread::Builder::new()
             .name("yunx-cdp-stderr".to_string())
             .spawn(move || {
                 let reader = BufReader::new(stderr);
                 for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let mut buf = recent_stderr_reader
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if buf.len() >= 12 {
+                            buf.remove(0);
+                        }
+                        buf.push(trimmed.to_string());
+                    }
                     if let Some(idx) = line.find("DevTools listening on ") {
                         let url = line[idx + "DevTools listening on ".len()..].trim().to_string();
                         if url.starts_with("ws://") {
@@ -216,12 +231,22 @@ impl CdpBrowser {
                 break u;
             }
             if let Ok(Some(status)) = child.try_wait() {
-                return Err(format!("浏览器提前退出（{status}）"));
+                let tail = format_stderr_tail(&recent_stderr.lock().unwrap_or_else(|e| e.into_inner()));
+                return Err(if tail.is_empty() {
+                    format!("浏览器提前退出（{status}）")
+                } else {
+                    format!("浏览器提前退出（{status}）：{tail}")
+                });
             }
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("等待浏览器 DevTools 端口超时（15 秒）".to_string());
+                let tail = format_stderr_tail(&recent_stderr.lock().unwrap_or_else(|e| e.into_inner()));
+                return Err(if tail.is_empty() {
+                    "等待浏览器 DevTools 端口超时（15 秒）".to_string()
+                } else {
+                    format!("等待浏览器 DevTools 端口超时（15 秒）：{tail}")
+                });
             }
             std::thread::sleep(Duration::from_millis(50));
         };
@@ -275,6 +300,30 @@ fn read_devtools_active_port(profile_dir: &Path) -> Option<String> {
     }
 }
 
+fn format_stderr_tail(lines: &[String]) -> String {
+    let joined = lines
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    const MAX_CHARS: usize = 600;
+    if joined.chars().count() <= MAX_CHARS {
+        joined
+    } else {
+        let mut out: String = joined.chars().take(MAX_CHARS).collect();
+        out.push('…');
+        out
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_ci_or_container() -> bool {
+    std::env::var_os("CI").is_some()
+        || std::env::var_os("GITHUB_ACTIONS").is_some()
+        || Path::new("/.dockerenv").exists()
+}
+
 #[cfg(target_os = "linux")]
 fn is_root_user() -> bool {
     std::fs::read_to_string("/proc/self/status")
@@ -286,4 +335,22 @@ fn is_root_user() -> bool {
                 .map(|uid| uid == "0")
         })
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_stderr_tail_handles_empty_whitespace_and_long_input() {
+        assert_eq!(format_stderr_tail(&[]), "");
+        assert_eq!(
+            format_stderr_tail(&["  ".into(), "line1 ".into(), " line2".into()]),
+            "line1 | line2"
+        );
+        let long = vec!["字".repeat(400), "a".repeat(400)];
+        let truncated = format_stderr_tail(&long);
+        assert!(truncated.ends_with('…'));
+        assert_eq!(truncated.chars().count(), 601);
+    }
 }
